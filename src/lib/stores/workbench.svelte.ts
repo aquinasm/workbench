@@ -3,8 +3,12 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
 	AppUpdateProgressEvent,
 	CleanupStats,
+	CloneRepoPayload,
+	CloneResult,
 	DbTransferProgressEvent,
 	DeleteMode,
+	GitHubRepo,
+	GitHubStatus,
 	GlobalCacheInfo,
 	LocalSite,
 	NetworkStatus,
@@ -88,6 +92,12 @@ class WorkbenchStore {
 	networkStatus = $state<NetworkStatus | null>(null);
 	syncingDns = $state(false);
 	trustingCa = $state(false);
+
+	// GitHub Integration
+	githubStatus = $state<GitHubStatus | null>(null);
+	githubRepos = $state<GitHubRepo[]>([]);
+	loadingGitHub = $state(false);
+	cloningRepoFullName = $state<string | null>(null);
 
 	// Database export / import live progress & result banner
 	dbTransfer = $state<DbTransferProgressEvent | null>(null);
@@ -234,7 +244,8 @@ class WorkbenchStore {
 			this.refreshRustup(),
 			this.refreshCaches(),
 			this.checkForUpdates(false),
-			this.refreshNetworkStatus()
+			this.refreshNetworkStatus(),
+			this.loadGitHubStatus()
 		]);
 	}
 
@@ -267,6 +278,78 @@ class WorkbenchStore {
 			this.showToast(`Trust CA failed: ${e}`, 'error');
 		} finally {
 			this.trustingCa = false;
+		}
+	}
+
+	async loadGitHubStatus() {
+		try {
+			const res = await api.getGitHubStatus();
+			this.githubStatus = res;
+			return res;
+		} catch (e) {
+			console.error('Failed loading GitHub status:', e);
+			return null;
+		}
+	}
+
+	async loadGitHubRepos(search?: string) {
+		this.loadingGitHub = true;
+		try {
+			const repos = await api.listGitHubRepos(search);
+			this.githubRepos = repos;
+			return repos;
+		} catch (e) {
+			this.showToast(`Failed loading GitHub repositories: ${e}`, 'error');
+			return [];
+		} finally {
+			this.loadingGitHub = false;
+		}
+	}
+
+	async cloneGitHubRepo(payload: CloneRepoPayload) {
+		this.cloningRepoFullName = payload.repo_full_name;
+		try {
+			const res = await api.cloneGitHubRepo(payload);
+			this.showToast(`Cloned ${payload.repo_full_name} successfully!`, 'success');
+			await this.loadGitHubRepos();
+			await this.scanProjects();
+			return res;
+		} catch (e) {
+			this.showToast(`Clone failed: ${e}`, 'error');
+			throw e;
+		} finally {
+			this.cloningRepoFullName = null;
+		}
+	}
+
+	async saveGitHubToken(token: string) {
+		try {
+			const status = await api.saveGitHubToken(token);
+			this.githubStatus = status;
+			this.showToast('GitHub token verified and saved.', 'success');
+			await this.loadGitHubRepos();
+			return status;
+		} catch (e) {
+			this.showToast(`Token verification failed: ${e}`, 'error');
+			throw e;
+		}
+	}
+
+	async disconnectGitHub() {
+		try {
+			await api.disconnectGitHub();
+			this.githubStatus = {
+				connected: false,
+				user_login: null,
+				user_name: null,
+				user_avatar: null,
+				auth_source: null,
+				total_repos_count: null
+			};
+			this.githubRepos = [];
+			this.showToast('GitHub disconnected.', 'info');
+		} catch (e) {
+			this.showToast(`Disconnect failed: ${e}`, 'error');
 		}
 	}
 

@@ -1645,6 +1645,37 @@ pub async fn get_system_stats_cmd(
     .map_err(|e| format!("Telemetry sampling failed: {}", e))
 }
 
+#[tauri::command]
+pub async fn get_github_status_cmd() -> Result<crate::github::GitHubStatus, String> {
+    crate::github::get_github_status().await
+}
+
+#[tauri::command]
+pub async fn list_github_repos_cmd(
+    search: Option<String>,
+) -> Result<Vec<crate::github::GitHubRepo>, String> {
+    crate::github::list_github_repos(search).await
+}
+
+#[tauri::command]
+pub async fn clone_github_repo_cmd(
+    payload: crate::github::CloneRepoPayload,
+) -> Result<crate::github::CloneResult, String> {
+    let res = crate::github::clone_github_repo(payload).await?;
+    let _ = scan_projects().await;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn save_github_token_cmd(token: String) -> Result<crate::github::GitHubStatus, String> {
+    crate::github::save_github_token(token).await
+}
+
+#[tauri::command]
+pub async fn disconnect_github_cmd() -> Result<(), String> {
+    crate::github::disconnect_github().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

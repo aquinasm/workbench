@@ -45,6 +45,51 @@ export interface WorkbenchConfig {
 	service_ports?: Record<string, number>;
 	sites?: LocalSite[];
 	db_servers?: DbServerProfile[];
+	github_token?: string | null;
+}
+
+export interface GitHubStatus {
+	connected: boolean;
+	user_login: string | null;
+	user_name: string | null;
+	user_avatar: string | null;
+	auth_source: 'gh-cli' | 'token' | null;
+	total_repos_count?: number | null;
+}
+
+export interface GitHubRepo {
+	id: number;
+	name: string;
+	full_name: string;
+	owner: string;
+	description: string | null;
+	html_url: string;
+	clone_url: string;
+	ssh_url: string;
+	default_branch: string;
+	language: string | null;
+	is_private: boolean;
+	is_fork: boolean;
+	stars_count: number;
+	updated_at: string;
+	is_cloned: boolean;
+	local_path: string | null;
+}
+
+export interface CloneRepoPayload {
+	repo_full_name: string;
+	clone_url: string;
+	ssh_url: string;
+	target_parent_dir: string;
+	custom_folder_name?: string | null;
+	use_ssh?: boolean;
+}
+
+export interface CloneResult {
+	success: boolean;
+	project_path: string;
+	repo_name: string;
+	error?: string | null;
 }
 
 export interface ArtifactInfo {

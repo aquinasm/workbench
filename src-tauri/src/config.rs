@@ -70,6 +70,8 @@ pub struct WorkbenchConfig {
     pub sites: Vec<LocalSite>,
     #[serde(default = "default_db_servers")]
     pub db_servers: Vec<DbServerProfile>,
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 fn default_db_servers() -> Vec<DbServerProfile> {
@@ -104,6 +106,7 @@ impl Default for WorkbenchConfig {
             service_ports: HashMap::new(),
             sites: Vec::new(),
             db_servers: default_db_servers(),
+            github_token: None,
         }
     }
 }

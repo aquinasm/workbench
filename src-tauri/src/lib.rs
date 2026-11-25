@@ -3,6 +3,7 @@ pub mod config;
 pub mod databases;
 pub mod db;
 pub mod dns;
+pub mod github;
 pub mod prebuilt;
 pub mod runtimes;
 pub mod services;
@@ -109,6 +110,11 @@ pub fn run() {
             commands::check_for_updates_cmd,
             commands::install_app_update_cmd,
             commands::get_system_stats_cmd,
+            commands::get_github_status_cmd,
+            commands::list_github_repos_cmd,
+            commands::clone_github_repo_cmd,
+            commands::save_github_token_cmd,
+            commands::disconnect_github_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Workbench");

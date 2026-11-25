@@ -11,6 +11,10 @@ import type {
 	DbTransferProgressEvent,
 	DeleteMode,
 	DetectedTool,
+	GitHubStatus,
+	GitHubRepo,
+	CloneRepoPayload,
+	CloneResult,
 	GlobalCacheInfo,
 	HibernateResult,
 	LocalSite,
@@ -226,5 +230,15 @@ export const api = {
 		listen<AppUpdateProgressEvent>('app-update-progress', (e) => cb(e.payload)),
 
 	// Live host system telemetry (CPU, RAM, Network)
-	getSystemStats: () => invoke<SystemStats>('get_system_stats_cmd')
+	getSystemStats: () => invoke<SystemStats>('get_system_stats_cmd'),
+
+	// GitHub Integration
+	getGitHubStatus: () => invoke<GitHubStatus>('get_github_status_cmd'),
+	listGitHubRepos: (search?: string) =>
+		invoke<GitHubRepo[]>('list_github_repos_cmd', { search: search ?? null }),
+	cloneGitHubRepo: (payload: CloneRepoPayload) =>
+		invoke<CloneResult>('clone_github_repo_cmd', { payload }),
+	saveGitHubToken: (token: string) =>
+		invoke<GitHubStatus>('save_github_token_cmd', { token }),
+	disconnectGitHub: () => invoke<void>('disconnect_github_cmd')
 };

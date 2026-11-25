@@ -57,3 +57,21 @@ export function kindBadgeClass(kind: ProjectKind): string {
 	}
 	return 'border-zinc-500/25 bg-zinc-500/10 text-zinc-600 dark:text-zinc-300';
 }
+
+export function formatRelativeTime(isoString: string): string {
+	if (!isoString) return '';
+	const date = new Date(isoString);
+	const now = new Date();
+	const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
+	if (diffSec < 60) return 'just now';
+	const diffMin = Math.floor(diffSec / 60);
+	if (diffMin < 60) return `${diffMin}m ago`;
+	const diffHour = Math.floor(diffMin / 60);
+	if (diffHour < 24) return `${diffHour}h ago`;
+	const diffDays = Math.floor(diffHour / 24);
+	if (diffDays < 30) return `${diffDays}d ago`;
+	const diffMonths = Math.floor(diffDays / 30);
+	if (diffMonths < 12) return `${diffMonths}mo ago`;
+	const diffYears = Math.floor(diffDays / 365);
+	return `${diffYears}y ago`;
+}
