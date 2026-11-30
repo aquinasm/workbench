@@ -2,6 +2,7 @@ import { api } from '$lib/api';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
 	AppUpdateProgressEvent,
+	CatalogSyncStatus,
 	CleanupStats,
 	CloneRepoPayload,
 	CloneResult,
@@ -48,6 +49,10 @@ class WorkbenchStore {
 
 	shellStatus = $state<ShellIntegrationStatus | null>(null);
 
+	// Remote signed catalog sync status
+	catalogStatus = $state<CatalogSyncStatus | null>(null);
+	syncingCatalog = $state(false);
+
 	// Phase 2: Multi-version runtimes & rustup
 	runtimes = $state<RuntimeVersionEntry[]>([]);
 	loadingRuntimes = $state(false);
@@ -77,7 +82,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0',
+		current_version: '0.1.0-beta.6',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
@@ -211,6 +216,16 @@ class WorkbenchStore {
 			})
 		])
 			.then((fns) => {
+				if (!this.initialized) {
+					for (const fn of fns) {
+						try {
+							fn();
+						} catch {
+							// Ignore
+						}
+					}
+					return;
+				}
 				this.unlisteners = fns;
 			})
 			.catch(() => {
@@ -237,16 +252,41 @@ class WorkbenchStore {
 			this.refreshServices()
 		]);
 
-		// Stage 2: Heavy disk-size & toolchain scans run in background without blocking initial render
+		// Stage 2: Heavy disk-size, catalog sync & toolchain scans run in background without blocking initial render
 		void Promise.all([
 			this.config.scan_roots.length > 0 ? this.scanProjects() : Promise.resolve(),
-			this.refreshRuntimes(),
+			this.refreshCatalog(false),
 			this.refreshRustup(),
 			this.refreshCaches(),
 			this.checkForUpdates(false),
 			this.refreshNetworkStatus(),
 			this.loadGitHubStatus()
 		]);
+	}
+
+	async refreshCatalog(notify = false) {
+		this.syncingCatalog = true;
+		try {
+			const status = await api.refreshCatalog();
+			this.catalogStatus = status;
+			if (notify) {
+				if (status.synced) {
+					this.showToast(
+						`Catalog synced (${status.runtimes_count} runtimes, ${status.services_count} services)`,
+						'success'
+					);
+				} else if (status.error) {
+					this.showToast(`Catalog sync offline/failed: ${status.error}`, 'info');
+				}
+			}
+		} catch (e) {
+			if (notify) {
+				this.showToast(`Catalog sync failed: ${e}`, 'error');
+			}
+		} finally {
+			this.syncingCatalog = false;
+			await Promise.all([this.refreshRuntimes(), this.refreshServices()]);
+		}
 	}
 
 	async refreshNetworkStatus() {
@@ -638,9 +678,9 @@ class WorkbenchStore {
 		}
 	}
 
-	async installService(serviceId: string) {
+	async installService(serviceId: string, version?: string) {
 		try {
-			await api.installService(serviceId);
+			await api.installService(serviceId, version);
 			this.showToast(`Installed ${serviceId}`, 'success');
 			await this.refreshServices();
 		} catch (e) {
@@ -651,13 +691,36 @@ class WorkbenchStore {
 		}
 	}
 
-	async uninstallService(serviceId: string) {
+	async uninstallService(serviceId: string, version?: string) {
 		try {
-			await api.uninstallService(serviceId);
+			await api.uninstallService(serviceId, version);
 			this.showToast(`Uninstalled managed ${serviceId}`, 'info');
 			await this.refreshServices();
 		} catch (e) {
 			this.showToast(`Uninstall failed: ${e}`, 'error');
+		}
+	}
+
+	async switchServiceVersion(serviceId: string, version: string) {
+		try {
+			await api.switchServiceVersion(serviceId, version);
+			this.showToast(`Switched ${serviceId} to v${version}`, 'success');
+			await this.refreshServices();
+		} catch (e) {
+			this.showToast(`Switch failed: ${e}`, 'error');
+		}
+	}
+
+	async upgradeService(serviceId: string) {
+		try {
+			const info = await api.upgradeService(serviceId);
+			this.showToast(`Upgraded ${info.name} to v${info.version}`, 'success');
+			await this.refreshServices();
+		} catch (e) {
+			const next = { ...this.serviceProgress };
+			delete next[serviceId];
+			this.serviceProgress = next;
+			this.showToast(`Upgrade failed: ${e}`, 'error');
 		}
 	}
 

@@ -171,14 +171,14 @@
 			</button>
 			<button
 				type="button"
-				disabled={wb.loadingRuntimes}
+				disabled={wb.loadingRuntimes || wb.syncingCatalog}
 				onclick={() => {
-					wb.refreshRuntimes();
+					wb.refreshCatalog(true);
 					wb.refreshRustup();
 				}}
 				class="wb-btn"
 			>
-				<RefreshCw class="h-3.5 w-3.5 {wb.loadingRuntimes ? 'animate-spin' : ''}" />
+				<RefreshCw class="h-3.5 w-3.5 {wb.loadingRuntimes || wb.syncingCatalog ? 'animate-spin' : ''}" />
 				Refresh
 			</button>
 		</div>

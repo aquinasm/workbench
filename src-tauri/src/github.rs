@@ -1,7 +1,7 @@
-use crate::config::{load_config, save_config};
+use crate::config::{load_config, modify_config};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,8 +140,15 @@ pub fn resolve_github_token() -> Option<(String, String)> {
     None
 }
 
+async fn resolve_github_token_async() -> Option<(String, String)> {
+    tokio::task::spawn_blocking(resolve_github_token)
+        .await
+        .ok()
+        .flatten()
+}
+
 pub async fn get_github_status() -> Result<GitHubStatus, String> {
-    let Some((token, source)) = resolve_github_token() else {
+    let Some((token, source)) = resolve_github_token_async().await else {
         return Ok(GitHubStatus {
             connected: false,
             user_login: None,
@@ -197,54 +204,63 @@ pub async fn get_github_status() -> Result<GitHubStatus, String> {
     })
 }
 
-fn check_is_cloned_locally(full_name: &str, repo_name: &str, scan_roots: &[String]) -> Option<String> {
-    let lower_full = full_name.to_lowercase();
-    let lower_name = repo_name.to_lowercase();
+struct LocalRepoIndex {
+    /// Immediate subdirectories across all scan_roots: (folder_name_lower, full_path, git_config_lower)
+    entries: Vec<(String, String, Option<String>)>,
+}
 
-    for root in scan_roots {
-        let root_dir = Path::new(root);
-        if !root_dir.is_dir() {
-            continue;
-        }
-
-        // 1. Direct folder matching repository name
-        let direct = root_dir.join(repo_name);
-        if direct.is_dir() {
-            let git_config = direct.join(".git").join("config");
-            if git_config.is_file() {
-                if let Ok(content) = fs::read_to_string(&git_config) {
-                    let lower_content = content.to_lowercase();
-                    if lower_content.contains(&lower_full) || lower_content.contains(&lower_name) {
-                        return Some(direct.to_string_lossy().to_string());
-                    }
-                }
+impl LocalRepoIndex {
+    fn build(scan_roots: &[String]) -> Self {
+        let mut entries = Vec::new();
+        for root in scan_roots {
+            let root_dir = Path::new(root);
+            if !root_dir.is_dir() {
+                continue;
             }
-            return Some(direct.to_string_lossy().to_string());
-        }
-
-        // 2. Scan immediate subdirectories in scan root
-        if let Ok(entries) = fs::read_dir(root_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
+            if let Ok(read_dir) = fs::read_dir(root_dir) {
+                for entry in read_dir.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let folder_lower = entry.file_name().to_string_lossy().to_lowercase();
                     let git_config = p.join(".git").join("config");
-                    if git_config.is_file() {
-                        if let Ok(content) = fs::read_to_string(&git_config) {
-                            let lower_content = content.to_lowercase();
-                            if lower_content.contains(&lower_full) {
-                                return Some(p.to_string_lossy().to_string());
-                            }
-                        }
-                    }
+                    let cfg_lower = if git_config.is_file() {
+                        fs::read_to_string(&git_config).ok().map(|s| s.to_lowercase())
+                    } else {
+                        None
+                    };
+                    entries.push((folder_lower, p.to_string_lossy().to_string(), cfg_lower));
                 }
             }
         }
+        Self { entries }
     }
-    None
+
+    fn find_local_clone(&self, full_name: &str, repo_name: &str) -> Option<String> {
+        let lower_full = full_name.to_lowercase();
+        let lower_name = repo_name.to_lowercase();
+
+        // 1. Exact remote match in .git/config (owner/repo)
+        for (_, path, cfg_opt) in &self.entries {
+            if let Some(cfg) = cfg_opt {
+                if cfg.contains(&lower_full) {
+                    return Some(path.clone());
+                }
+            }
+        }
+        // 2. Direct folder matching repository name
+        for (folder, path, _) in &self.entries {
+            if folder == &lower_name {
+                return Some(path.clone());
+            }
+        }
+        None
+    }
 }
 
 pub async fn list_github_repos(search: Option<String>) -> Result<Vec<GitHubRepo>, String> {
-    let (token, _) = resolve_github_token().ok_or_else(|| {
+    let (token, _) = resolve_github_token_async().await.ok_or_else(|| {
         "GitHub is not connected. Authenticate with GitHub CLI ('gh auth login') or enter a Personal Access Token in Settings."
             .to_string()
     })?;
@@ -256,27 +272,43 @@ pub async fn list_github_repos(search: Option<String>) -> Result<Vec<GitHubRepo>
         .build()
         .map_err(|e| format!("Failed creating HTTP client: {}", e))?;
 
-    let url = "https://api.github.com/user/repos?sort=updated&per_page=100&type=all";
-    let resp = client
-        .get(url)
-        .header("Authorization", format!("Bearer {}", token))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed fetching GitHub repositories: {}", e))?;
+    let mut raw_repos: Vec<GitHubRepoApiResp> = Vec::new();
+    for page in 1..=5u32 {
+        let url = format!(
+            "https://api.github.com/user/repos?sort=updated&per_page=100&type=all&page={}",
+            page
+        );
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| format!("Failed fetching GitHub repositories: {}", e))?;
 
-    if !resp.status().is_success() {
-        let err_txt = resp.text().await.unwrap_or_default();
-        return Err(format!("GitHub API returned error: {}", err_txt));
+        if !resp.status().is_success() {
+            let err_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("GitHub API returned error: {}", err_txt));
+        }
+
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading GitHub response: {}", e))?;
+
+        let batch: Vec<GitHubRepoApiResp> = serde_json::from_str(&text)
+            .map_err(|e| format!("Failed parsing GitHub repositories response: {}", e))?;
+        let count = batch.len();
+        raw_repos.extend(batch);
+        if count < 100 {
+            break;
+        }
     }
 
-    let text = resp
-        .text()
+    let scan_roots = cfg.scan_roots;
+    let local_index = tokio::task::spawn_blocking(move || LocalRepoIndex::build(&scan_roots))
         .await
-        .map_err(|e| format!("Failed reading GitHub response: {}", e))?;
-
-    let raw_repos: Vec<GitHubRepoApiResp> = serde_json::from_str(&text)
-        .map_err(|e| format!("Failed parsing GitHub repositories response: {}", e))?;
+        .map_err(|e| format!("Failed indexing local repositories: {}", e))?;
 
     let q = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
 
@@ -302,7 +334,7 @@ pub async fn list_github_repos(search: Option<String>) -> Result<Vec<GitHubRepo>
             }
         }
 
-        let local_match = check_is_cloned_locally(&r.full_name, &r.name, &cfg.scan_roots);
+        let local_match = local_index.find_local_clone(&r.full_name, &r.name);
         let is_cloned = local_match.is_some();
         let fallback_ssh = format!("git@github.com:{}.git", r.full_name);
 
@@ -329,8 +361,90 @@ pub async fn list_github_repos(search: Option<String>) -> Result<Vec<GitHubRepo>
     Ok(repos)
 }
 
+fn validate_folder_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '\0'])
+    {
+        return Err(format!("Invalid destination folder name: '{}'", raw));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(format!("Invalid destination folder name: '{}'", raw)),
+    }
+}
+
+fn validate_github_repo_full_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(format!("Invalid GitHub repository name: '{}'", raw));
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && !s.starts_with('-')
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if !valid_part(owner) || !valid_part(repo) {
+        return Err(format!("Invalid GitHub repository name: '{}'", raw));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_github_clone_url(url: &str, use_ssh: bool) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c == '\0')
+    {
+        return Err("Invalid repository clone URL.".to_string());
+    }
+    let allowed = if use_ssh {
+        trimmed.starts_with("git@github.com:") || trimmed.starts_with("ssh://git@github.com/")
+    } else {
+        trimmed.starts_with("https://github.com/")
+    };
+    if !allowed {
+        return Err(format!("Refusing untrusted clone URL: {}", trimmed));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult, String> {
     let cfg = load_config()?;
+    let repo_full_name = validate_github_repo_full_name(&payload.repo_full_name)?;
+
     let target_parent = if payload.target_parent_dir.trim().is_empty() {
         cfg.scan_roots
             .first()
@@ -346,17 +460,17 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
             .map_err(|e| format!("Failed creating workspace directory {}: {}", target_parent, e))?;
     }
 
-    let default_folder = payload
-        .repo_full_name
+    let default_folder = repo_full_name
         .split('/')
         .next_back()
-        .unwrap_or(&payload.repo_full_name)
+        .unwrap_or(&repo_full_name)
         .to_string();
 
-    let folder_name = payload
+    let raw_folder_name = payload
         .custom_folder_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_folder);
+    let folder_name = validate_folder_name(&raw_folder_name)?;
 
     let dest = parent_path.join(&folder_name);
     if dest.exists() {
@@ -366,43 +480,64 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
         ));
     }
 
-    let dest_str = dest.to_string_lossy().to_string();
-    let repo_full_name = payload.repo_full_name.clone();
+    let clone_url = validate_github_clone_url(
+        if payload.use_ssh {
+            &payload.ssh_url
+        } else {
+            &payload.clone_url
+        },
+        payload.use_ssh,
+    )?;
 
-    // Check if gh CLI is available and authenticated
-    let has_gh = {
-        let mut cmd = std::process::Command::new("gh");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        cmd.args(["auth", "status"]).output().map(|o| o.status.success()).unwrap_or(false)
+    let dest_str = dest.to_string_lossy().to_string();
+    let repo_full_name_clone = repo_full_name.clone();
+    let use_ssh = payload.use_ssh;
+    let auth_token = if !use_ssh {
+        resolve_github_token_async().await.map(|(t, _)| t)
+    } else {
+        None
     };
 
     let clone_status = tokio::task::spawn_blocking(move || {
-        if has_gh {
+        // Check if gh CLI is available and authenticated
+        let has_gh = {
             let mut cmd = std::process::Command::new("gh");
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000);
             }
-            cmd.args(["repo", "clone", &repo_full_name, &dest_str])
+            cmd.args(["auth", "status"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+
+        if !use_ssh && has_gh {
+            let mut cmd = std::process::Command::new("gh");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd.args(["repo", "clone", &repo_full_name_clone, &dest_str])
                 .output()
         } else {
-            let url = if payload.use_ssh {
-                &payload.ssh_url
-            } else {
-                &payload.clone_url
-            };
             let mut cmd = std::process::Command::new("git");
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x08000000);
             }
-            cmd.args(["clone", url, &dest_str]).output()
+            cmd.env("GIT_TERMINAL_PROMPT", "0");
+            // Pass PAT via Git's env-scoped extraheader (never in argv or .git/config) for private HTTPS clones
+            if let Some(tok) = auth_token {
+                let basic = encode_base64(format!("x-access-token:{}", tok).as_bytes());
+                cmd.env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+                    .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {}", basic));
+            }
+            cmd.args(["clone", "--", &clone_url, &dest_str]).output()
         }
     })
     .await
@@ -423,7 +558,7 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
     Ok(CloneResult {
         success: true,
         project_path: dest.to_string_lossy().to_string(),
-        repo_name: payload.repo_full_name,
+        repo_name: repo_full_name,
         error: None,
     })
 }
@@ -461,9 +596,10 @@ pub async fn save_github_token(token: String) -> Result<GitHubStatus, String> {
     let user: GitHubUserApiResp = serde_json::from_str(&text)
         .map_err(|e| format!("Failed parsing GitHub user profile: {}", e))?;
 
-    let mut cfg = load_config()?;
-    cfg.github_token = Some(trimmed);
-    save_config(&cfg)?;
+    modify_config(|cfg| {
+        cfg.github_token = Some(trimmed);
+        Ok(((), true))
+    })?;
 
     let total = user.public_repos.unwrap_or(0) + user.total_private_repos.unwrap_or(0);
 
@@ -478,8 +614,8 @@ pub async fn save_github_token(token: String) -> Result<GitHubStatus, String> {
 }
 
 pub async fn disconnect_github() -> Result<(), String> {
-    let mut cfg = load_config()?;
-    cfg.github_token = None;
-    save_config(&cfg)?;
-    Ok(())
+    modify_config(|cfg| {
+        cfg.github_token = None;
+        Ok(((), true))
+    })
 }

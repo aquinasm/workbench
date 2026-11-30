@@ -1,0 +1,53 @@
+name: Update Signed Remote Manifests
+
+on:
+  schedule:
+    - cron: '0 3 * * *' # Daily at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Refresh & sign manifests
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.MANIFEST_SIGNING_PRIVATE_KEY }}
+        run: node scripts/update-manifests.mjs --out-dir dist-manifests
+
+      - name: Publish to manifests branch
+        run: |
+          git config user.name "workbench-manifest-bot[bot]"
+          git config user.email "workbench-manifest-bot[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin manifests >/dev/null 2>&1; then
+            git fetch origin manifests
+            git checkout -B manifests origin/manifests
+          else
+            git checkout --orphan manifests
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp dist-manifests/runtimes.json ./runtimes.json
+          cp dist-manifests/services.json ./services.json
+          [ -f dist-manifests/runtimes.json.sig ] && cp dist-manifests/runtimes.json.sig ./runtimes.json.sig
+          [ -f dist-manifests/services.json.sig ] && cp dist-manifests/services.json.sig ./services.json.sig
+          rm -rf dist-manifests
+          git add runtimes.json services.json
+          [ -f runtimes.json.sig ] && git add runtimes.json.sig
+          [ -f services.json.sig ] && git add services.json.sig
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(manifests): refresh signed runtime & service catalogs"
+            git push origin manifests
+          else
+            echo "No manifest changes to publish."
+          fi

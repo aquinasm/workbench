@@ -1,5 +1,12 @@
-use crate::config::{load_config, save_config, shims_dir, workbench_home, DbServerProfile, LocalSite};
-use crate::runtimes::current_platform_key;
+use crate::config::{
+    load_config, modify_config, shims_dir, workbench_home, DbServerProfile, LocalSite,
+    WorkbenchConfig,
+};
+use crate::manifests::{
+    compare_semver, load_cached_services_manifest, series_of, ManifestService, ServicesManifestFile,
+    BUILTIN_SERVICES,
+};
+use crate::runtimes::{current_platform_key, validate_runtime_version};
 use crate::storage::dir_size_bytes;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
@@ -19,34 +26,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-const BUNDLED_SERVICES_MANIFEST: &str = include_str!("../../../manifests/services.json");
 const MAX_LOG_LINES: usize = 250;
-
-#[derive(Debug, Clone, Deserialize)]
-struct ServicesManifestFile {
-    services: Vec<ManifestService>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ManifestService {
-    id: String,
-    name: String,
-    version: String,
-    description: String,
-    default_port: u16,
-    size_hint_mb: u64,
-    targets: HashMap<String, ServiceTarget>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ServiceTarget {
-    url: String,
-    format: String,
-    #[serde(default)]
-    strip_components: usize,
-    #[serde(default)]
-    sha256: Option<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatusInfo {
@@ -55,9 +35,13 @@ pub struct ServiceStatusInfo {
     pub version: String,
     pub description: String,
     pub port: u16,
-    pub status: String, // "running" | "stopped"
+    pub status: String, // "running" | "stopped" | "external_running"
     pub pid: Option<u32>,
     pub installed_managed: bool,
+    pub installed_versions: Vec<String>,
+    pub active_version: Option<String>,
+    pub available_version: Option<String>,
+    pub update_available: bool,
     pub host_binary: Option<String>,
     pub host_source: Option<String>,
     pub downloadable: bool,
@@ -115,9 +99,8 @@ impl ServiceSupervisor {
 
 pub type SharedSupervisor = Arc<Mutex<ServiceSupervisor>>;
 
-fn load_services_manifest() -> Result<ServicesManifestFile, String> {
-    serde_json::from_str(BUNDLED_SERVICES_MANIFEST)
-        .map_err(|e| format!("Failed parsing bundled services manifest: {}", e))
+fn load_services_manifest() -> ServicesManifestFile {
+    load_cached_services_manifest()
 }
 
 pub fn service_install_dir(id: &str, version: &str) -> PathBuf {
@@ -128,8 +111,71 @@ pub fn service_install_dir(id: &str, version: &str) -> PathBuf {
         .join(version)
 }
 
+/// Returns the data directory for a service:
+/// - Stateful services (`mariadb`) are keyed by release series (`12.3`) so patch upgrades
+///   (`12.3.4` -> `12.3.5`) share databases seamlessly while major/minor lines stay isolated.
+///   If a legacy exact-version datadir (`data/mariadb/12.3.4/mysql`) already exists, it is reused.
+/// - Stateless services (`caddy`, `apache`, `redis`, `phpmyadmin`) use a stable `data/<id>/` dir.
 pub fn service_data_dir(id: &str, version: &str) -> PathBuf {
-    workbench_home().join("data").join(id).join(version)
+    let base = workbench_home().join("data").join(id);
+    if id == "mariadb" {
+        if !version.is_empty() {
+            let legacy = base.join(version);
+            if legacy.join("mysql").is_dir() {
+                return legacy;
+            }
+            return base.join(series_of(id, version));
+        }
+        return base.join("default");
+    }
+    base
+}
+
+/// Discovers all managed versions of `service_id` currently installed on disk, sorted descending.
+pub fn list_installed_service_versions(id: &str) -> Vec<String> {
+    let root = workbench_home().join("runtimes").join("services").join(id);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|v| !v.starts_with('.') && managed_binary_for_service(id, v).is_some())
+        .collect();
+    versions.sort_by(|a, b| compare_semver(b, a));
+    versions
+}
+
+fn resolve_active_service_version(
+    id: &str,
+    cfg: &WorkbenchConfig,
+    installed: &[String],
+) -> Option<String> {
+    if let Some(active) = cfg.active_service_versions.get(id) {
+        if installed.iter().any(|v| v == active) {
+            return Some(active.clone());
+        }
+    }
+    installed.first().cloned()
+}
+
+fn find_manifest_service_entry(
+    manifest: &ServicesManifestFile,
+    service_id: &str,
+    requested_version: Option<&str>,
+) -> Option<ManifestService> {
+    let mut matches: Vec<ManifestService> = manifest
+        .services
+        .iter()
+        .filter(|s| s.id == service_id)
+        .cloned()
+        .collect();
+    if let Some(ver) = requested_version {
+        return matches.into_iter().find(|s| s.version == ver);
+    }
+    matches.sort_by(|a, b| compare_semver(&b.version, &a.version));
+    matches.into_iter().next()
 }
 
 fn find_host_binary(names: &[&str]) -> Option<String> {
@@ -295,7 +341,7 @@ pub fn check_port_available(port: u16) -> bool {
 }
 
 pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusInfo>, String> {
-    let manifest = load_services_manifest()?;
+    let manifest = load_services_manifest();
     let cfg = load_config()?;
     let platform = current_platform_key();
 
@@ -317,35 +363,37 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
             .iter()
             .map(|(k, v)| (k.clone(), v.pid))
             .collect();
-        let logs = manifest
-            .services
+        let logs = BUILTIN_SERVICES
             .iter()
-            .map(|s| (s.id.clone(), guard.get_logs(&s.id)))
+            .map(|s| (s.id.to_string(), guard.get_logs(s.id)))
             .collect();
         (pids, logs)
     };
 
     tokio::task::spawn_blocking(move || {
-        manifest
-            .services
-            .into_iter()
-            .map(|svc| {
-                let install_dir = service_install_dir(&svc.id, &svc.version);
-                let installed_managed = managed_binary_for_service(&svc.id, &svc.version).is_some();
-                let disk_bytes = if install_dir.is_dir() {
-                    dir_size_bytes(&install_dir)
-                } else {
-                    0
-                };
-                let port = cfg
-                    .service_ports
-                    .get(&svc.id)
-                    .copied()
-                    .unwrap_or(svc.default_port);
+        BUILTIN_SERVICES
+            .iter()
+            .map(|meta| {
+                let id = meta.id;
+                let manifest_entry = find_manifest_service_entry(&manifest, id, None);
+                let installed_versions = list_installed_service_versions(id);
+                let active_version = resolve_active_service_version(id, &cfg, &installed_versions);
+                let installed_managed = active_version.is_some();
 
-                let (status, pid) = match running_pids.get(&svc.id) {
+                let disk_bytes: u64 = installed_versions
+                    .iter()
+                    .map(|v| dir_size_bytes(&service_install_dir(id, v)))
+                    .sum();
+
+                let default_port = manifest_entry
+                    .as_ref()
+                    .map(|m| m.default_port)
+                    .unwrap_or(meta.default_port);
+                let port = cfg.service_ports.get(id).copied().unwrap_or(default_port);
+
+                let (status, pid) = match running_pids.get(id) {
                     Some(&r_pid) => ("running".to_string(), r_pid),
-                    None => match find_external_service_pid(&svc.id, port) {
+                    None => match find_external_service_pid(id, port) {
                         Some(ext_pid) => (
                             "external_running".to_string(),
                             if ext_pid > 0 { Some(ext_pid) } else { None },
@@ -354,10 +402,11 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
                     },
                 };
 
-                let url = match svc.id.as_str() {
+                let url = match id {
                     "phpmyadmin" => {
                         let caddy_port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
-                        if is_portless_routing_active(caddy_port) && running_pids.contains_key("caddy")
+                        if is_portless_routing_active(caddy_port)
+                            && running_pids.contains_key("caddy")
                         {
                             Some("https://phpmyadmin.test".to_string())
                         } else {
@@ -368,35 +417,67 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
                     _ => None,
                 };
 
-                let host_binary = host_binary_for_service(&svc.id);
+                let host_binary = host_binary_for_service(id);
                 let host_source = host_binary
                     .as_ref()
                     .map(|p| crate::shell::classify_source(Path::new(p)));
 
-                let display_version = if !installed_managed {
-                    host_binary
-                        .as_deref()
-                        .and_then(|bin| probe_service_version(&svc.id, bin))
-                        .unwrap_or_else(|| svc.version.clone())
-                } else {
-                    svc.version.clone()
+                let available_version = manifest_entry
+                    .as_ref()
+                    .filter(|m| m.targets.contains_key(platform))
+                    .map(|m| m.version.clone());
+
+                let update_available = match (&active_version, &available_version) {
+                    (Some(inst), Some(avail)) => {
+                        compare_semver(avail, inst) == std::cmp::Ordering::Greater
+                    }
+                    _ => false,
                 };
 
-                let logs = logs_snapshot.get(&svc.id).cloned().unwrap_or_default();
+                let display_version = if let Some(ref active) = active_version {
+                    active.clone()
+                } else if let Some(host_ver) = host_binary
+                    .as_deref()
+                    .and_then(|bin| probe_service_version(id, bin))
+                {
+                    host_ver
+                } else if let Some(ref avail) = available_version {
+                    avail.clone()
+                } else {
+                    "—".to_string()
+                };
+
+                let logs = logs_snapshot.get(id).cloned().unwrap_or_default();
 
                 ServiceStatusInfo {
-                    id: svc.id.clone(),
-                    name: svc.name,
+                    id: id.to_string(),
+                    name: manifest_entry
+                        .as_ref()
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| meta.name.to_string()),
                     version: display_version,
-                    description: svc.description,
+                    description: manifest_entry
+                        .as_ref()
+                        .map(|m| m.description.clone())
+                        .unwrap_or_else(|| meta.description.to_string()),
                     port,
                     status,
                     pid,
                     installed_managed,
+                    installed_versions,
+                    active_version,
+                    available_version,
+                    update_available,
                     host_binary,
                     host_source,
-                    downloadable: svc.targets.contains_key(platform),
-                    size_hint_mb: svc.size_hint_mb,
+                    downloadable: manifest_entry
+                        .as_ref()
+                        .map(|m| m.targets.contains_key(platform))
+                        .unwrap_or(false),
+                    size_hint_mb: manifest_entry
+                        .as_ref()
+                        .map(|m| m.size_hint_mb)
+                        .unwrap_or(0),
                     disk_bytes,
                     url,
                     logs,
@@ -469,15 +550,23 @@ fn link_target_stays_within_dest(link_target: &Path, rel_entry: &Path, is_hardli
     true
 }
 
-pub async fn install_service(app: &AppHandle, service_id: &str) -> Result<(), String> {
-    let manifest = load_services_manifest()?;
+pub async fn install_service(
+    app: &AppHandle,
+    service_id: &str,
+    version: Option<&str>,
+) -> Result<String, String> {
+    let manifest = load_services_manifest();
     let platform = current_platform_key();
 
-    let svc = manifest
-        .services
-        .into_iter()
-        .find(|s| s.id == service_id)
-        .ok_or_else(|| format!("Unknown service: {}", service_id))?;
+    let svc = find_manifest_service_entry(&manifest, service_id, version).ok_or_else(|| {
+        if manifest.services.is_empty() {
+            "Remote service catalog not synced yet. Connect to the internet and click Refresh."
+                .to_string()
+        } else {
+            format!("Service '{}' not found in remote catalog", service_id)
+        }
+    })?;
+    validate_runtime_version(&svc.version)?;
 
     let target = svc
         .targets
@@ -762,14 +851,41 @@ pub async fn install_service(app: &AppHandle, service_id: &str) -> Result<(), St
         }
     }
 
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir).map_err(|e| format!("Replace error: {}", e))?;
-    }
     if let Some(p) = final_dir.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Parent dir error: {}", e))?;
     }
-    fs::rename(&extract_dir, &final_dir).map_err(|e| format!("Finalize error: {}", e))?;
+    let backup_dir = workbench_home()
+        .join("runtimes")
+        .join("services")
+        .join(&svc.id)
+        .join(format!(".backup-{}", svc.version));
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    let had_existing = final_dir.exists();
+    if had_existing {
+        fs::rename(&final_dir, &backup_dir).map_err(|e| format!("Backup error: {}", e))?;
+    }
+    if let Err(e) = fs::rename(&extract_dir, &final_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &final_dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("Finalize error: {}", e));
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
     let _ = fs::remove_dir_all(&staging);
+
+    let _ = modify_config(|cfg| {
+        if !cfg.active_service_versions.contains_key(service_id) {
+            cfg.active_service_versions
+                .insert(service_id.to_string(), svc.version.clone());
+            return Ok(((), true));
+        }
+        Ok(((), false))
+    });
 
     let _ = app.emit(
         "service-progress",
@@ -780,28 +896,136 @@ pub async fn install_service(app: &AppHandle, service_id: &str) -> Result<(), St
         },
     );
 
-    Ok(())
+    Ok(svc.version)
 }
 
-pub async fn uninstall_service(sup: &SharedSupervisor, service_id: &str) -> Result<(), String> {
-    let manifest = load_services_manifest()?;
-    let svc = manifest
-        .services
-        .into_iter()
-        .find(|s| s.id == service_id)
-        .ok_or_else(|| format!("Unknown service: {}", service_id))?;
+pub async fn uninstall_service(
+    sup: &SharedSupervisor,
+    service_id: &str,
+    version: Option<&str>,
+) -> Result<(), String> {
+    let installed = list_installed_service_versions(service_id);
+    if installed.is_empty() {
+        return Ok(());
+    }
+    let cfg = load_config()?;
+    let active = resolve_active_service_version(service_id, &cfg, &installed);
+    let target_ver = match version {
+        Some(v) => {
+            validate_runtime_version(v)?;
+            v.to_string()
+        }
+        None => active
+            .clone()
+            .ok_or_else(|| format!("No managed version installed for {}", service_id))?,
+    };
 
-    // Stop managed process first if running
-    let _ = stop_service(sup, service_id).await;
+    // Stop managed process first if removing the currently active version
+    if active.as_deref() == Some(target_ver.as_str()) {
+        let _ = stop_service(sup, service_id).await;
+    }
 
-    let install_dir = service_install_dir(&svc.id, &svc.version);
+    let install_dir = service_install_dir(service_id, &target_ver);
     if install_dir.exists() {
+        let svc_id_owned = service_id.to_string();
         tokio::task::spawn_blocking(move || fs::remove_dir_all(&install_dir))
             .await
             .map_err(|e| format!("Uninstall task failed: {}", e))?
-            .map_err(|e| format!("Failed removing managed {} binaries: {}", svc.name, e))?;
+            .map_err(|e| format!("Failed removing managed {} binaries: {}", svc_id_owned, e))?;
     }
+
+    let remaining = list_installed_service_versions(service_id);
+    let _ = modify_config(|c| {
+        if c.active_service_versions.get(service_id).map(|v| v.as_str())
+            == Some(target_ver.as_str())
+        {
+            if let Some(next_ver) = remaining.first() {
+                c.active_service_versions
+                    .insert(service_id.to_string(), next_ver.clone());
+            } else {
+                c.active_service_versions.remove(service_id);
+            }
+            return Ok(((), true));
+        }
+        Ok(((), false))
+    });
     Ok(())
+}
+
+/// Switches the active managed version of a service.
+/// If the service is running, gracefully stops it, activates `target_version`, and restarts it —
+/// automatically rolling back to the previous version if the new version fails to start.
+pub async fn switch_service_version(
+    app: &AppHandle,
+    sup: &SharedSupervisor,
+    service_id: &str,
+    target_version: &str,
+) -> Result<ServiceStatusInfo, String> {
+    validate_runtime_version(target_version)?;
+    if managed_binary_for_service(service_id, target_version).is_none() {
+        return Err(format!(
+            "{} {} is not installed in Workbench.",
+            service_id, target_version
+        ));
+    }
+
+    let prev_version = {
+        let cfg = load_config()?;
+        let installed = list_installed_service_versions(service_id);
+        resolve_active_service_version(service_id, &cfg, &installed)
+    };
+
+    let was_running = {
+        let guard = sup.lock().await;
+        guard.running.contains_key(service_id)
+    };
+
+    if was_running {
+        stop_service(sup, service_id).await?;
+    }
+
+    modify_config(|cfg| {
+        cfg.active_service_versions
+            .insert(service_id.to_string(), target_version.to_string());
+        Ok(((), true))
+    })?;
+
+    if was_running {
+        match start_service(app, sup, service_id, None).await {
+            Ok(info) => return Ok(info),
+            Err(start_err) => {
+                // Auto-rollback to previous version on startup failure
+                if let Some(prev) = prev_version {
+                    let _ = modify_config(|cfg| {
+                        cfg.active_service_versions
+                            .insert(service_id.to_string(), prev.clone());
+                        Ok(((), true))
+                    });
+                    let _ = start_service(app, sup, service_id, None).await;
+                }
+                return Err(format!(
+                    "Failed starting {} {} (rolled back): {}",
+                    service_id, target_version, start_err
+                ));
+            }
+        }
+    }
+
+    let list = list_services(sup).await?;
+    list.into_iter()
+        .find(|s| s.id == service_id)
+        .ok_or_else(|| format!("Service '{}' not found", service_id))
+}
+
+/// Downloads the latest version of `service_id` from the remote manifest while the current
+/// version stays running, then performs a clean version switch with automatic rollback.
+pub async fn upgrade_service(
+    app: &AppHandle,
+    sup: &SharedSupervisor,
+    service_id: &str,
+) -> Result<ServiceStatusInfo, String> {
+    let installed_ver = install_service(app, service_id, None).await?;
+    switch_service_version(app, sup, service_id, &installed_ver).await
 }
 
 // --- Pure Config Generators (Caddyfile, Apache, phpMyAdmin, Redis) ---
@@ -980,23 +1204,20 @@ fn php_site_worker_ports(sites: &[LocalSite]) -> HashMap<String, u16> {
 }
 
 fn resolve_project_php_binary(project_path: &str) -> Option<PathBuf> {
-    // 1. Respect per-project .workbench.json PHP pin first
-    let pin_file = Path::new(project_path).join(".workbench.json");
-    if let Ok(raw) = fs::read_to_string(&pin_file) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(ver) = val
-                .get("runtimes")
-                .and_then(|r| r.get("php"))
-                .and_then(|v| v.as_str())
-            {
-                let base = crate::runtimes::runtime_install_dir("php", ver);
-                for cand in [
-                    base.join("php"),
-                    base.join("bin/php"),
-                    base.join("php.exe"),
-                ] {
-                    if cand.is_file() {
-                        return Some(cand);
+    // 1. Respect per-project .workbench.toml PHP pin first
+    if let Ok(pins) = crate::runtimes::get_project_pins(project_path) {
+        if let Some(ver) = pins.get("php").map(|v| v.trim().trim_start_matches('v')) {
+            if !ver.is_empty() {
+                if let Ok(base) = crate::runtimes::safe_runtime_install_dir("php", ver) {
+                    for cand in [
+                        base.join("php"),
+                        base.join("bin/php"),
+                        base.join("php.exe"),
+                        base.join("bin/php.exe"),
+                    ] {
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
                     }
                 }
             }
@@ -1063,13 +1284,15 @@ if (strtolower($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') {
     $_SERVER['SERVER_PORT'] = '443';
 }
 $uri = urldecode(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?? '/');
-$docRoot = $_SERVER['DOCUMENT_ROOT'] ?? getcwd();
-$file = $docRoot . $uri;
-if ($uri !== '/' && is_file($file)) {
-    return false;
+$docRoot = realpath($_SERVER['DOCUMENT_ROOT'] ?? getcwd());
+if ($docRoot !== false && $uri !== '/') {
+    $file = realpath($docRoot . $uri);
+    if ($file !== false && str_starts_with($file, $docRoot . DIRECTORY_SEPARATOR) && is_file($file)) {
+        return false;
+    }
 }
 $_SERVER['SCRIPT_NAME'] = '/index.php';
-require $docRoot . '/index.php';
+require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())) . '/index.php';
 "#;
     let _ = fs::write(&router_path, router_src);
 
@@ -1191,11 +1414,11 @@ pub fn generate_caddyfile(
     }
 
     out.push_str(&format!(
-        "http://phpmyadmin.test:{} {{\n\treverse_proxy 127.0.0.1:{}\n}}\n\n",
+        "http://phpmyadmin.test:{} {{\n\tbind 127.0.0.1 ::1\n\treverse_proxy 127.0.0.1:{}\n}}\n\n",
         port, pma_port
     ));
     out.push_str(&format!(
-        "https://phpmyadmin.test:{} {{\n\ttls internal\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+        "https://phpmyadmin.test:{} {{\n\tbind 127.0.0.1 ::1\n\ttls internal\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
         https_port, pma_port
     ));
 
@@ -1444,27 +1667,27 @@ pub async fn start_service(
     service_id: &str,
     override_port: Option<u16>,
 ) -> Result<ServiceStatusInfo, String> {
-    let manifest = load_services_manifest()?;
-    let svc = manifest
-        .services
-        .into_iter()
+    let meta = BUILTIN_SERVICES
+        .iter()
         .find(|s| s.id == service_id)
         .ok_or_else(|| format!("Unknown service: {}", service_id))?;
 
-    let mut cfg = load_config()?;
+    let cfg = if let Some(p) = override_port {
+        modify_config(|c| {
+            c.service_ports.insert(service_id.to_string(), p);
+            Ok((c.clone(), true))
+        })?
+    } else {
+        load_config()?
+    };
     let port = override_port
         .or_else(|| cfg.service_ports.get(service_id).copied())
-        .unwrap_or(svc.default_port);
-
-    if override_port.is_some() {
-        cfg.service_ports.insert(service_id.to_string(), port);
-        let _ = save_config(&cfg);
-    }
+        .unwrap_or(meta.default_port);
 
     {
         let guard = sup.lock().await;
         if guard.running.contains_key(service_id) {
-            return Err(format!("{} is already running", svc.name));
+            return Err(format!("{} is already running", meta.name));
         }
     }
 
@@ -1475,12 +1698,17 @@ pub async fn start_service(
         ));
     }
 
-    let data_dir = service_data_dir(&svc.id, &svc.version);
+    let installed_versions = list_installed_service_versions(service_id);
+    let active_ver = resolve_active_service_version(service_id, &cfg, &installed_versions);
+    let data_ver_hint = active_ver.as_deref().unwrap_or("");
+    let data_dir = service_data_dir(service_id, data_ver_hint);
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating data dir: {}", e))?;
 
     let mut cmd = match service_id {
         "caddy" => {
-            let bin = managed_binary_for_service("caddy", &svc.version)
+            let bin = active_ver
+                .as_deref()
+                .and_then(|v| managed_binary_for_service("caddy", v))
                 .or_else(|| host_binary_for_service("caddy").map(PathBuf::from))
                 .ok_or_else(|| "Caddy is not installed. Click Install first.".to_string())?;
             sync_php_site_workers(sup, &cfg.sites).await;
@@ -1497,7 +1725,10 @@ pub async fn start_service(
             c
         }
         "phpmyadmin" => {
-            let pma_dir = service_install_dir("phpmyadmin", &svc.version);
+            let pma_ver = active_ver
+                .as_deref()
+                .ok_or_else(|| "phpMyAdmin is not installed. Click Install first.".to_string())?;
+            let pma_dir = service_install_dir("phpmyadmin", pma_ver);
             if !pma_dir.join("index.php").is_file() {
                 return Err("phpMyAdmin is not installed. Click Install first.".to_string());
             }
@@ -1531,7 +1762,9 @@ pub async fn start_service(
             c
         }
         "redis" => {
-            let bin = managed_binary_for_service("redis", &svc.version)
+            let bin = active_ver
+                .as_deref()
+                .and_then(|v| managed_binary_for_service("redis", v))
                 .or_else(|| host_binary_for_service("redis").map(PathBuf::from))
                 .ok_or_else(|| {
                     "Redis binary not found. Install Redis via Workbench or Homebrew/apt."
@@ -1552,10 +1785,13 @@ pub async fn start_service(
             c
         }
         "mariadb" => {
-            let managed_bin = managed_binary_for_service("mariadb", &svc.version);
+            let managed_bin = active_ver
+                .as_deref()
+                .and_then(|v| managed_binary_for_service("mariadb", v));
             let managed_basedir = managed_bin
                 .as_ref()
-                .map(|_| service_install_dir("mariadb", &svc.version));
+                .and(active_ver.as_deref())
+                .map(|v| service_install_dir("mariadb", v));
             let bin = managed_bin
                 .or_else(|| host_binary_for_service("mariadb").map(PathBuf::from))
                 .ok_or_else(|| {
@@ -1578,29 +1814,39 @@ pub async fn start_service(
                 }
                 let init_bin = bin
                     .parent()
-                    .map(|p| p.join("mariadb-install-db"))
-                    .filter(|p| p.is_file())
+                    .and_then(|p| {
+                        #[cfg(target_os = "windows")]
+                        let names = ["mariadb-install-db.exe", "mysql_install_db.exe"];
+                        #[cfg(not(target_os = "windows"))]
+                        let names = ["mariadb-install-db", "mysql_install_db"];
+                        names.into_iter().map(|n| p.join(n)).find(|c| c.is_file())
+                    })
                     .or_else(|| {
                         find_host_binary(&["mariadb-install-db", "mysql_install_db"])
                             .map(PathBuf::from)
                     });
                 if let Some(init) = init_bin {
-                    let mut init_cmd = std::process::Command::new(init);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        init_cmd.creation_flags(0x08000000);
-                    }
-                    if let Some(ref base) = managed_basedir {
-                        init_cmd.arg(format!("--basedir={}", base.display()));
-                    }
-                    init_cmd
-                        .arg(format!("--datadir={}", data_dir.display()))
-                        .arg("--auth-root-authentication-method=normal")
-                        .arg("--skip-test-db");
-                    let out = init_cmd
-                        .output()
-                        .map_err(|e| format!("Failed running mariadb-install-db: {}", e))?;
+                    let base_clone = managed_basedir.clone();
+                    let data_clone = data_dir.clone();
+                    let out = tokio::task::spawn_blocking(move || {
+                        let mut init_cmd = std::process::Command::new(init);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            init_cmd.creation_flags(0x08000000);
+                        }
+                        if let Some(ref base) = base_clone {
+                            init_cmd.arg(format!("--basedir={}", base.display()));
+                        }
+                        init_cmd
+                            .arg(format!("--datadir={}", data_clone.display()))
+                            .arg("--auth-root-authentication-method=normal")
+                            .arg("--skip-test-db");
+                        init_cmd.output()
+                    })
+                    .await
+                    .map_err(|e| format!("MariaDB init task failed: {}", e))?
+                    .map_err(|e| format!("Failed running mariadb-install-db: {}", e))?;
                     if !out.status.success() {
                         let err = format!(
                             "{}\n{}",
@@ -1616,35 +1862,35 @@ pub async fn start_service(
             }
 
             // Auto-configure Workbench's Databases tab so managed MariaDB connects automatically
-            let mut db_cfg_changed = false;
-            if let Some(local) = cfg.db_servers.iter_mut().find(|s| s.id == "local-mariadb") {
-                if local.port != port {
-                    local.port = port;
-                    local.name = format!("Local MariaDB ({})", port);
-                    db_cfg_changed = true;
+            let _ = modify_config(|c| {
+                let mut changed = false;
+                if let Some(local) = c.db_servers.iter_mut().find(|s| s.id == "local-mariadb") {
+                    if local.port != port {
+                        local.port = port;
+                        local.name = format!("Local MariaDB ({})", port);
+                        changed = true;
+                    }
+                } else if !c.db_servers.iter().any(|s| {
+                    s.engine == "mariadb"
+                        && (s.host == "127.0.0.1" || s.host == "localhost")
+                        && s.port == port
+                }) {
+                    c.db_servers.insert(
+                        0,
+                        DbServerProfile {
+                            id: "local-mariadb".to_string(),
+                            name: format!("Local MariaDB ({})", port),
+                            engine: "mariadb".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            port,
+                            username: "root".to_string(),
+                            password: String::new(),
+                        },
+                    );
+                    changed = true;
                 }
-            } else if !cfg
-                .db_servers
-                .iter()
-                .any(|s| s.engine == "mariadb" && (s.host == "127.0.0.1" || s.host == "localhost") && s.port == port)
-            {
-                cfg.db_servers.insert(
-                    0,
-                    DbServerProfile {
-                        id: "local-mariadb".to_string(),
-                        name: format!("Local MariaDB ({})", port),
-                        engine: "mariadb".to_string(),
-                        host: "127.0.0.1".to_string(),
-                        port,
-                        username: "root".to_string(),
-                        password: String::new(),
-                    },
-                );
-                db_cfg_changed = true;
-            }
-            if db_cfg_changed {
-                let _ = save_config(&cfg);
-            }
+                Ok(((), changed))
+            });
 
             let mut c = Command::new(bin);
             if let Some(ref base) = managed_basedir {
@@ -1659,7 +1905,9 @@ pub async fn start_service(
             c
         }
         "apache" => {
-            let bin = managed_binary_for_service("apache", &svc.version)
+            let bin = active_ver
+                .as_deref()
+                .and_then(|v| managed_binary_for_service("apache", v))
                 .or_else(|| host_binary_for_service("apache").map(PathBuf::from))
                 .ok_or_else(|| {
                     "Apache (httpd) not found on this machine. Install via Homebrew/apt or use Caddy."
@@ -1699,7 +1947,7 @@ pub async fn start_service(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed starting {}: {}", svc.name, e))?;
+        .map_err(|e| format!("Failed starting {}: {}", meta.name, e))?;
     let pid = child.id();
 
     let stdout = child.stdout.take();
@@ -1709,7 +1957,7 @@ pub async fn start_service(
         let mut guard = sup.lock().await;
         guard.push_log(
             service_id,
-            format!("Started {} on 127.0.0.1:{} (PID {:?})", svc.name, port, pid),
+            format!("Started {} on 127.0.0.1:{} (PID {:?})", meta.name, port, pid),
         );
         guard.running.insert(
             service_id.to_string(),
@@ -1783,7 +2031,7 @@ pub async fn start_service(
                         .collect();
                     Some(format!(
                         "{} exited immediately ({}): {}",
-                        svc.name,
+                        meta.name,
                         status,
                         tail.join(" | ")
                     ))
@@ -1807,13 +2055,17 @@ pub async fn start_service(
 /// Gracefully terminates a supervised service (SIGTERM on Unix / polite taskkill on Windows),
 /// waiting up to 5 seconds for clean database/cache flush before falling back to force-kill.
 pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<(), String> {
-    if service_id == "caddy" {
+    let (mut proc_opt, should_stop_php_workers) = {
+        let mut guard = sup.lock().await;
+        let removed = guard.running.remove(service_id);
+        let stop_workers = (service_id == "caddy" || service_id == "apache")
+            && !guard.running.contains_key("caddy")
+            && !guard.running.contains_key("apache");
+        (removed, stop_workers)
+    };
+    if should_stop_php_workers {
         stop_php_site_workers(sup).await;
     }
-    let mut proc_opt = {
-        let mut guard = sup.lock().await;
-        guard.running.remove(service_id)
-    };
     if let Some(ref mut proc_info) = proc_opt {
         if let Some(pid) = proc_info.pid {
             {
@@ -1853,30 +2105,32 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
     }
 
     // If not supervised by Workbench, check if an external process is listening on this service's port
-    if let Ok(manifest) = load_services_manifest() {
-        if let Some(svc) = manifest.services.into_iter().find(|s| s.id == service_id) {
-            let cfg = load_config().unwrap_or_default();
-            let port = cfg
-                .service_ports
-                .get(service_id)
-                .copied()
-                .unwrap_or(svc.default_port);
-            if let Some(ext_pid) = find_external_service_pid(service_id, port).filter(|&p| p > 0) {
-                #[cfg(unix)]
-                {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &ext_pid.to_string()])
-                        .status();
-                }
-                let mut guard = sup.lock().await;
-                guard.push_log(
-                    service_id,
-                    format!(
-                        "Sent graceful SIGTERM to external {} process (PID {}).",
-                        svc.name, ext_pid
-                    ),
-                );
+    if let Some(meta) = BUILTIN_SERVICES.iter().find(|s| s.id == service_id) {
+        let cfg = load_config().unwrap_or_default();
+        let port = cfg
+            .service_ports
+            .get(service_id)
+            .copied()
+            .unwrap_or(meta.default_port);
+        // Prefer the exact PID listening on this service's configured port to avoid killing unrelated instances
+        let ext_pid = find_pid_listening_on_port(port)
+            .or_else(|| find_external_service_pid(service_id, port))
+            .filter(|&p| p > 0);
+        if let Some(ext_pid) = ext_pid {
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &ext_pid.to_string()])
+                    .status();
             }
+            let mut guard = sup.lock().await;
+            guard.push_log(
+                service_id,
+                format!(
+                    "Sent graceful SIGTERM to external {} process (PID {}).",
+                    meta.name, ext_pid
+                ),
+            );
         }
     }
     Ok(())
@@ -1885,22 +2139,14 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
 /// Gracefully reloads Caddy with the latest Caddyfile + PHP workers (zero dropped connections),
 /// falling back to a clean restart if Caddy's admin reload endpoint is unavailable.
 pub async fn reload_caddy_or_restart(app: &AppHandle, sup: &SharedSupervisor) -> Result<(), String> {
-    let manifest = load_services_manifest()?;
-    let Some(svc) = manifest.services.into_iter().find(|s| s.id == "caddy") else {
-        return Ok(());
-    };
     let cfg = load_config()?;
-    let port = cfg
-        .service_ports
-        .get("caddy")
-        .copied()
-        .unwrap_or(svc.default_port);
+    let port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
     let pma_port = cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088);
     let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
 
     sync_php_site_workers(sup, &cfg.sites).await;
 
-    let data_dir = service_data_dir(&svc.id, &svc.version);
+    let data_dir = service_data_dir("caddy", "");
     fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating data dir: {}", e))?;
     let caddyfile = data_dir.join("Caddyfile");
     fs::write(
@@ -2161,41 +2407,40 @@ pub fn add_local_site(mut site: LocalSite) -> Result<Vec<LocalSite>, String> {
         ));
     }
 
-    let mut cfg = load_config()?;
+    modify_config(|cfg| {
+        // Duplicate check: block assigning a domain that is already linked to a different project
+        if let Some(conflict) = cfg
+            .sites
+            .iter()
+            .find(|s| s.domain.eq_ignore_ascii_case(&site.domain) && s.project_path != site.project_path)
+        {
+            return Err(format!(
+                "Domain '{}' is already linked to another project ({}). Unlink it first or choose a different domain.",
+                site.domain, conflict.project_path
+            ));
+        }
 
-    // Duplicate check: block assigning a domain that is already linked to a different project
-    if let Some(conflict) = cfg
-        .sites
-        .iter()
-        .find(|s| s.domain.eq_ignore_ascii_case(&site.domain) && s.project_path != site.project_path)
-    {
-        return Err(format!(
-            "Domain '{}' is already linked to another project ({}). Unlink it first or choose a different domain.",
-            site.domain, conflict.project_path
-        ));
-    }
-
-    // If enabling LAN exposure on this Caddy site, ensure only one site claims the LAN port
-    if site.expose_lan && site.server == "caddy" {
-        for existing in cfg.sites.iter_mut() {
-            if existing.server == "caddy" && !existing.domain.eq_ignore_ascii_case(&site.domain) {
-                existing.expose_lan = false;
+        // If enabling LAN exposure on this Caddy site, ensure only one site claims the LAN port
+        if site.expose_lan && site.server == "caddy" {
+            for existing in cfg.sites.iter_mut() {
+                if existing.server == "caddy" && !existing.domain.eq_ignore_ascii_case(&site.domain) {
+                    existing.expose_lan = false;
+                }
             }
         }
-    }
 
-    cfg.sites
-        .retain(|s| !s.domain.eq_ignore_ascii_case(&site.domain));
-    cfg.sites.push(site);
-    save_config(&cfg)?;
-    Ok(cfg.sites)
+        cfg.sites
+            .retain(|s| !s.domain.eq_ignore_ascii_case(&site.domain));
+        cfg.sites.push(site);
+        Ok((cfg.sites.clone(), true))
+    })
 }
 
 pub fn remove_local_site(domain: &str) -> Result<Vec<LocalSite>, String> {
-    let mut cfg = load_config()?;
-    cfg.sites.retain(|s| !s.domain.eq_ignore_ascii_case(domain));
-    save_config(&cfg)?;
-    Ok(cfg.sites)
+    modify_config(|cfg| {
+        cfg.sites.retain(|s| !s.domain.eq_ignore_ascii_case(domain));
+        Ok((cfg.sites.clone(), true))
+    })
 }
 
 // --- Local DNS (/etc/hosts), SSL CA Trust, and LAN IP Detection ---
@@ -2295,11 +2540,11 @@ fn desired_hosts_domains(sites: &[LocalSite]) -> Vec<String> {
 }
 
 fn find_caddy_binary() -> Option<PathBuf> {
-    if let Ok(manifest) = load_services_manifest() {
-        if let Some(svc) = manifest.services.into_iter().find(|s| s.id == "caddy") {
-            if let Some(managed) = managed_binary_for_service("caddy", &svc.version) {
-                return Some(managed);
-            }
+    let cfg = load_config().unwrap_or_default();
+    let installed = list_installed_service_versions("caddy");
+    if let Some(ver) = resolve_active_service_version("caddy", &cfg, &installed) {
+        if let Some(managed) = managed_binary_for_service("caddy", &ver) {
+            return Some(managed);
         }
     }
     host_binary_for_service("caddy").map(PathBuf::from)
@@ -2389,6 +2634,9 @@ fn patch_macos_pf_conf(existing: &str) -> String {
 fn is_wildcard_dns_active() -> bool {
     #[cfg(target_os = "macos")]
     {
+        if !crate::dns::is_local_test_dns_running() {
+            return false;
+        }
         if let Ok(content) = fs::read_to_string("/etc/resolver/test") {
             let port_str = crate::dns::LOCAL_DNS_PORT.to_string();
             return content.contains("127.0.0.1") && content.contains(&port_str);
@@ -2591,18 +2839,26 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
 
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         let script_path =
             tmp_dir.join(format!(".dns-sync-{}-{}.sh", std::process::id(), unique_ts));
         let sh_body = format!(
-            "#!/bin/sh\nset -e\ncp \"{hosts}\" /etc/hosts\nchmod 644 /etc/hosts\nif command -v iptables >/dev/null 2>&1; then\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp}\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp}\n  touch /etc/workbench-portless\nfi\n",
-            hosts = staged_str,
+            "#!/bin/sh\nset -e\nHOSTS_SRC=\"$1\"\ncp \"$HOSTS_SRC\" /etc/hosts\nchmod 644 /etc/hosts\nif command -v iptables >/dev/null 2>&1; then\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp}\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp}\n  if command -v ip6tables >/dev/null 2>&1; then\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || true\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || true\n  fi\n  touch /etc/workbench-portless\nfi\n",
             cp = caddy_port,
             chp = caddy_https_port,
         );
-        let _ = fs::write(&script_path, sh_body);
+        let mut sf = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&script_path)
+            .map_err(|e| format!("Failed creating DNS sync script: {}", e))?;
+        sf.write_all(sh_body.as_bytes())
+            .map_err(|e| format!("Failed writing DNS sync script: {}", e))?;
+        drop(sf);
         let script_str = script_path.to_string_lossy().to_string();
         let out = std::process::Command::new("pkexec")
-            .args(["sh", &script_str])
+            .args(["sh", &script_str, &staged_str])
             .output()
             .map_err(|e| format!("Failed launching pkexec: {}", e))?;
         let _ = fs::remove_file(&staged);
@@ -2650,6 +2906,10 @@ try {{
     netsh interface portproxy add v4tov4 listenport=80 listenaddress=127.0.0.1 connectport={cp} connectaddress=127.0.0.1
     netsh interface portproxy delete v4tov4 listenport=443 listenaddress=127.0.0.1 2>$null
     netsh interface portproxy add v4tov4 listenport=443 listenaddress=127.0.0.1 connectport={chp} connectaddress=127.0.0.1
+    netsh interface portproxy delete v6tov6 listenport=80 listenaddress=::1 2>$null
+    netsh interface portproxy add v6tov6 listenport=80 listenaddress=::1 connectport={cp} connectaddress=::1
+    netsh interface portproxy delete v6tov6 listenport=443 listenaddress=::1 2>$null
+    netsh interface portproxy add v6tov6 listenport=443 listenaddress=::1 connectport={chp} connectaddress=::1
 }} catch {{}}
 
 ipconfig /flushdns
@@ -2774,7 +3034,9 @@ pub async fn trust_local_ca(app: &AppHandle, sup: &SharedSupervisor) -> Result<S
                                 }
                             }
                             if !written {
-                                let fallback = std::env::temp_dir().join("workbench-caddy-local-root.crt");
+                                let fallback_dir = workbench_home().join("data");
+                                let _ = fs::create_dir_all(&fallback_dir);
+                                let fallback = fallback_dir.join("workbench-caddy-local-root.crt");
                                 if fs::write(&fallback, pem).is_ok() {
                                     cert_path = Some(fallback);
                                 }
@@ -2839,18 +3101,20 @@ pub async fn trust_local_ca(app: &AppHandle, sup: &SharedSupervisor) -> Result<S
             ));
         }
 
+        use std::os::unix::fs::OpenOptionsExt;
         let cert_str = cert.to_string_lossy().to_string();
         let unique_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis();
-        let tmp_dir = std::env::temp_dir();
+            .as_nanos();
+        let tmp_dir = workbench_home().join("data");
+        fs::create_dir_all(&tmp_dir)
+            .map_err(|e| format!("Failed creating staging dir for CA script: {}", e))?;
         let script_path = tmp_dir.join(format!(".ca-trust-{}-{}.sh", std::process::id(), unique_ts));
 
-        let sh_body = format!(
-            r#"#!/bin/sh
+        let sh_body = r#"#!/bin/sh
 set -e
-CERT="{cert}"
+CERT="$1"
 
 if [ ! -f "$CERT" ]; then
     echo "Certificate file not found: $CERT" >&2
@@ -2888,17 +3152,23 @@ if [ "$installed" -eq 0 ]; then
     echo "Could not find a supported system CA trust directory." >&2
     exit 1
 fi
-"#,
-            cert = cert_str
-        );
+"#;
 
-        fs::write(&script_path, &sh_body)
+        let mut sf = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&script_path)
+            .map_err(|e| format!("Failed creating CA install script: {}", e))?;
+        sf.write_all(sh_body.as_bytes())
             .map_err(|e| format!("Failed writing CA install script: {}", e))?;
+        drop(sf);
         let script_str = script_path.to_string_lossy().to_string();
+        let cert_arg = cert_str.clone();
 
         let out = tokio::task::spawn_blocking(move || {
             std::process::Command::new("pkexec")
-                .args(["sh", &script_str])
+                .args(["sh", &script_str, &cert_arg])
                 .output()
         })
         .await
@@ -3061,13 +3331,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn services_manifest_parses_cleanly() {
-        let m = load_services_manifest().expect("services.json should parse");
-        assert!(m.services.iter().any(|s| s.id == "caddy"));
-        assert!(m.services.iter().any(|s| s.id == "phpmyadmin"));
-        assert!(m.services.iter().any(|s| s.id == "mariadb"));
-        assert!(m.services.iter().any(|s| s.id == "redis"));
-        assert!(m.services.iter().any(|s| s.id == "apache"));
+    fn builtin_services_cover_core_stack() {
+        assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "caddy"));
+        assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "phpmyadmin"));
+        assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "mariadb"));
+        assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "redis"));
+        assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "apache"));
     }
 
     #[test]

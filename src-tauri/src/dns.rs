@@ -1,7 +1,14 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::UdpSocket;
 
 pub const LOCAL_DNS_PORT: u16 = 15353;
+
+static DNS_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_local_test_dns_running() -> bool {
+    DNS_RUNNING.load(Ordering::Relaxed)
+}
 
 /// Spawns a lightweight, zero-dependency UDP DNS responder on `127.0.0.1:15353`
 /// that answers every `*.test` query with `127.0.0.1` (A) and `::1` (AAAA).
@@ -11,8 +18,11 @@ pub fn spawn_local_test_dns() {
     tauri::async_runtime::spawn(async {
         let addr: SocketAddr = ([127, 0, 0, 1], LOCAL_DNS_PORT).into();
         let Ok(socket) = UdpSocket::bind(addr).await else {
+            DNS_RUNNING.store(false, Ordering::Relaxed);
+            eprintln!("workbench-dns: failed to bind UDP {}", addr);
             return;
         };
+        DNS_RUNNING.store(true, Ordering::Relaxed);
         let mut buf = [0u8; 512];
         loop {
             let Ok((len, peer)) = socket.recv_from(&mut buf).await else {

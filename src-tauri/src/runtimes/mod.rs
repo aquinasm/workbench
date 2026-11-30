@@ -1,6 +1,9 @@
 pub mod php_ext;
 
-use crate::config::{load_config, save_config, shims_dir, workbench_home};
+use crate::config::{load_config, modify_config, shims_dir, workbench_home};
+use crate::manifests::{
+    compare_semver, load_cached_runtimes_manifest, series_of, RuntimesManifestFile,
+};
 use crate::storage::dir_size_bytes;
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
@@ -15,38 +18,10 @@ use tar::Archive;
 use tauri::{AppHandle, Emitter};
 use xz2::read::XzDecoder;
 
-const BUNDLED_MANIFEST: &str = include_str!("../../../manifests/runtimes.json");
-
-#[derive(Debug, Clone, Deserialize)]
-struct ManifestFile {
-    runtimes: Vec<ManifestRuntime>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ManifestRuntime {
-    tool: String,
-    version: String,
-    label: String,
-    channel: String,
-    size_hint_mb: u64,
-    targets: HashMap<String, ManifestTarget>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ManifestTarget {
-    url: String,
-    format: String,
-    #[serde(default)]
-    filename: Option<String>,
-    #[serde(default)]
-    strip_components: usize,
-    #[serde(default)]
-    sha256: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeVersionEntry {
     pub tool: String,
+    pub series: String,
     pub version: String,
     pub label: String,
     pub channel: String,
@@ -58,6 +33,7 @@ pub struct RuntimeVersionEntry {
     pub disk_bytes: u64,
     pub available_on_platform: bool,
     pub install_path: Option<String>,
+    pub update_available: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,9 +94,8 @@ pub fn current_platform_key() -> &'static str {
     }
 }
 
-fn load_manifest() -> Result<ManifestFile, String> {
-    serde_json::from_str(BUNDLED_MANIFEST)
-        .map_err(|e| format!("Failed to parse bundled runtimes manifest: {}", e))
+fn load_manifest() -> RuntimesManifestFile {
+    load_cached_runtimes_manifest()
 }
 
 pub fn validate_runtime_tool(tool: &str) -> Result<(), String> {
@@ -174,9 +149,29 @@ fn extract_semver_token(raw: &str) -> Option<String> {
 }
 
 pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
-    let manifest = load_manifest()?;
+    let manifest = load_manifest();
     let mut cfg = load_config()?;
     let platform = current_platform_key();
+
+    // Index latest remote version per (tool, series) so older disk-installed patch versions show update_available
+    let mut latest_by_series: HashMap<(String, String), String> = HashMap::new();
+    for rt in &manifest.runtimes {
+        if !rt.targets.contains_key(platform) {
+            continue;
+        }
+        let ser = rt
+            .series
+            .clone()
+            .unwrap_or_else(|| series_of(&rt.tool, &rt.version));
+        let key = (rt.tool.clone(), ser);
+        let replace = latest_by_series
+            .get(&key)
+            .map(|cur| compare_semver(&rt.version, cur) == std::cmp::Ordering::Greater)
+            .unwrap_or(true);
+        if replace {
+            latest_by_series.insert(key, rt.version.clone());
+        }
+    }
 
     let mut items: Vec<RuntimeVersionEntry> = manifest
         .runtimes
@@ -195,9 +190,13 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
                 .map(|d| d == &rt.version)
                 .unwrap_or(false);
             let available_on_platform = rt.targets.contains_key(platform);
+            let ser = rt
+                .series
+                .unwrap_or_else(|| series_of(&rt.tool, &rt.version));
 
             RuntimeVersionEntry {
                 tool: rt.tool,
+                series: ser,
                 version: rt.version,
                 label: rt.label,
                 channel: rt.channel,
@@ -217,18 +216,16 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
                 } else {
                     None
                 },
+                update_available: None,
             }
         })
         .collect();
 
     // Auto-detect already-installed external runtimes (Homebrew, ServBay, Herd, FVM, System)
     // and integrate them as first-class selectable runtimes marked as External.
-    let detected = crate::shell::detect_system_tools();
-    let mut cfg_changed = false;
-    for tool_info in detected
-        .into_iter()
-        .filter(|t| t.installed && matches!(t.id.as_str(), "php" | "composer" | "node" | "flutter"))
-    {
+    let detected = crate::shell::detect_runtime_tools();
+    let mut new_external_paths: Vec<(String, String)> = Vec::new();
+    for tool_info in detected.into_iter().filter(|t| t.installed) {
         let Some(bin_path) = tool_info.binary_path else {
             continue;
         };
@@ -240,8 +237,8 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
         let ext_ver = format!("ext-{}", semver);
         let map_key = format!("{}:{}", tool_info.id, ext_ver);
         if cfg.external_paths.get(&map_key).map(|s| s.as_str()) != Some(bin_path.as_str()) {
-            cfg.external_paths.insert(map_key, bin_path.clone());
-            cfg_changed = true;
+            cfg.external_paths.insert(map_key.clone(), bin_path.clone());
+            new_external_paths.push((map_key, bin_path.clone()));
         }
         let is_default = cfg
             .defaults
@@ -257,6 +254,7 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
             0,
             RuntimeVersionEntry {
                 tool: tool_info.id.clone(),
+                series: series_of(&tool_info.id, &semver),
                 version: ext_ver,
                 label: format!("{} {} ({})", tool_info.name, semver, src_label),
                 channel: "external".to_string(),
@@ -268,11 +266,21 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
                 disk_bytes: 0,
                 available_on_platform: true,
                 install_path: Some(bin_path),
+                update_available: None,
             },
         );
     }
-    if cfg_changed {
-        let _ = save_config(&cfg);
+    if !new_external_paths.is_empty() {
+        let _ = modify_config(|c| {
+            let mut changed = false;
+            for (k, v) in new_external_paths {
+                if c.external_paths.get(&k).map(|s| s.as_str()) != Some(v.as_str()) {
+                    c.external_paths.insert(k, v);
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
+        });
     }
 
     // Also include any manually-placed or older managed versions found on disk not in the manifest
@@ -297,11 +305,17 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
                     .get(tool)
                     .map(|d| d == &ver)
                     .unwrap_or(false);
+                let ser = series_of(tool, &ver);
+                let update_available = latest_by_series
+                    .get(&(tool.to_string(), ser.clone()))
+                    .filter(|latest| compare_semver(latest, &ver) == std::cmp::Ordering::Greater)
+                    .cloned();
                 items.push(RuntimeVersionEntry {
                     tool: tool.to_string(),
+                    series: ser,
                     version: ver.clone(),
                     label: format!("{} {}", tool.to_uppercase(), ver),
-                    channel: "custom".to_string(),
+                    channel: "installed".to_string(),
                     size_hint_mb: 0,
                     installed: true,
                     is_default,
@@ -310,6 +324,7 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
                     disk_bytes: dir_size_bytes(&path),
                     available_on_platform: true,
                     install_path: Some(path.to_string_lossy().to_string()),
+                    update_available,
                 });
             }
         }
@@ -521,14 +536,22 @@ pub async fn install_runtime(
     tool: &str,
     version: &str,
 ) -> Result<RuntimeVersionEntry, String> {
-    let manifest = load_manifest()?;
+    let manifest = load_manifest();
+    let catalog_empty = manifest.runtimes.is_empty();
     let platform = current_platform_key();
 
     let entry = manifest
         .runtimes
         .into_iter()
         .find(|r| r.tool == tool && r.version == version)
-        .ok_or_else(|| format!("Runtime {} {} not found in manifest", tool, version))?;
+        .ok_or_else(|| {
+            if catalog_empty {
+                "Remote runtime catalog not synced yet. Connect to the internet and click Refresh."
+                    .to_string()
+            } else {
+                format!("Runtime {} {} not found in remote catalog", tool, version)
+            }
+        })?;
 
     let target = entry
         .targets
@@ -757,27 +780,44 @@ pub async fn install_runtime(
     #[cfg(unix)]
     ensure_executable_bins(&extract_dir);
 
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir)
-            .map_err(|e| format!("Failed replacing existing version: {}", e))?;
-    }
     if let Some(parent) = final_dir.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating runtime dir: {}", e))?;
     }
-    fs::rename(&extract_dir, &final_dir)
-        .map_err(|e| format!("Failed finalizing runtime install: {}", e))?;
+    let backup_dir = workbench_home()
+        .join("runtimes")
+        .join(tool)
+        .join(format!(".backup-{}", version));
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    let had_existing = final_dir.exists();
+    if had_existing {
+        fs::rename(&final_dir, &backup_dir)
+            .map_err(|e| format!("Failed backing up existing version: {}", e))?;
+    }
+    if let Err(e) = fs::rename(&extract_dir, &final_dir) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &final_dir);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(format!("Failed finalizing runtime install: {}", e));
+    }
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
     let _ = fs::remove_dir_all(&staging_dir);
 
     // If no default is set for this tool yet, set this newly installed version as default
-    let mut cfg = load_config()?;
-    let is_default = if !cfg.defaults.contains_key(tool) {
-        cfg.defaults.insert(tool.to_string(), version.to_string());
-        save_config(&cfg)?;
-        true
-    } else {
-        cfg.defaults.get(tool).map(|v| v == version).unwrap_or(false)
-    };
+    let is_default = modify_config(|cfg| {
+        if !cfg.defaults.contains_key(tool) {
+            cfg.defaults.insert(tool.to_string(), version.to_string());
+            Ok((true, true))
+        } else {
+            let already = cfg.defaults.get(tool).map(|v| v == version).unwrap_or(false);
+            Ok((already, false))
+        }
+    })?;
 
     let _ = sync_shims();
 
@@ -795,6 +835,9 @@ pub async fn install_runtime(
 
     Ok(RuntimeVersionEntry {
         tool: tool.to_string(),
+        series: entry
+            .series
+            .unwrap_or_else(|| series_of(tool, version)),
         version: version.to_string(),
         label: entry.label,
         channel: entry.channel,
@@ -806,6 +849,7 @@ pub async fn install_runtime(
         disk_bytes: dir_size_bytes(&final_dir),
         available_on_platform: true,
         install_path: Some(final_dir.to_string_lossy().to_string()),
+        update_available: None,
     })
 }
 
@@ -829,23 +873,25 @@ pub fn uninstall_runtime(tool: &str, version: &str) -> Result<u64, String> {
     fs::remove_dir_all(&canonical_dir)
         .map_err(|e| format!("Failed removing {} {}: {}", tool, version, e))?;
 
-    let mut cfg = load_config()?;
-    if cfg.defaults.get(tool).map(|d| d == version).unwrap_or(false) {
-        cfg.defaults.remove(tool);
-        // Promote another installed version if available
-        let tool_dir = workbench_home().join("runtimes").join(tool);
-        if let Ok(entries) = fs::read_dir(&tool_dir) {
-            if let Some(next_ver) = entries
-                .flatten()
-                .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .find(|v| !v.starts_with('.'))
-            {
-                cfg.defaults.insert(tool.to_string(), next_ver);
+    modify_config(|cfg| {
+        if cfg.defaults.get(tool).map(|d| d == version).unwrap_or(false) {
+            cfg.defaults.remove(tool);
+            // Promote another installed version if available
+            let tool_dir = workbench_home().join("runtimes").join(tool);
+            if let Ok(entries) = fs::read_dir(&tool_dir) {
+                if let Some(next_ver) = entries
+                    .flatten()
+                    .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .find(|v| !v.starts_with('.'))
+                {
+                    cfg.defaults.insert(tool.to_string(), next_ver);
+                }
             }
+            return Ok(((), true));
         }
-        save_config(&cfg)?;
-    }
+        Ok(((), false))
+    })?;
 
     let _ = sync_shims();
     Ok(bytes)
@@ -854,20 +900,22 @@ pub fn uninstall_runtime(tool: &str, version: &str) -> Result<u64, String> {
 pub fn set_default_runtime(tool: &str, version: &str) -> Result<(), String> {
     validate_runtime_tool(tool)?;
     validate_runtime_version(version)?;
-    let mut cfg = load_config()?;
-    if version.starts_with("ext-") {
-        let key = format!("{}:{}", tool, version);
-        if !cfg.external_paths.contains_key(&key) {
-            return Err(format!("External runtime {} {} was not found", tool, version));
-        }
-    } else {
+    if !version.starts_with("ext-") {
         let dir = safe_runtime_install_dir(tool, version)?;
         if !dir.is_dir() {
             return Err(format!("{} {} is not installed", tool, version));
         }
     }
-    cfg.defaults.insert(tool.to_string(), version.to_string());
-    save_config(&cfg)?;
+    modify_config(|cfg| {
+        if version.starts_with("ext-") {
+            let key = format!("{}:{}", tool, version);
+            if !cfg.external_paths.contains_key(&key) {
+                return Err(format!("External runtime {} {} was not found", tool, version));
+            }
+        }
+        cfg.defaults.insert(tool.to_string(), version.to_string());
+        Ok(((), true))
+    })?;
     let _ = sync_shims();
     Ok(())
 }
@@ -993,8 +1041,25 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                 let phar = base.join("composer.phar");
                 format!("@echo off\r\n\"{}\\php.cmd\" \"{}\" %*\r\n", sdir.display(), phar.display())
             } else {
-                let bin = base.join(format!("{}.exe", name));
-                format!("@echo off\r\n\"{}\" %*\r\n", bin.display())
+                let candidates = match name {
+                    "npm" | "npx" | "corepack" => vec![
+                        base.join(format!("{}.cmd", name)),
+                        base.join("bin").join(format!("{}.cmd", name)),
+                    ],
+                    "flutter" | "dart" => vec![
+                        base.join("bin").join(format!("{}.bat", name)),
+                        base.join("flutter/bin").join(format!("{}.bat", name)),
+                    ],
+                    _ => vec![
+                        base.join(format!("{}.exe", name)),
+                        base.join("bin").join(format!("{}.exe", name)),
+                    ],
+                };
+                let bin = candidates
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| base.join(format!("{}.exe", name)));
+                format!("@echo off\r\ncall \"{}\" %*\r\n", bin.display())
             };
             let target = sdir.join(format!("{}.cmd", name));
             fs::write(&target, script)
@@ -1139,12 +1204,9 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn bundled_manifest_parses_cleanly() {
-        let manifest = load_manifest().expect("manifest should parse");
-        assert!(manifest.runtimes.iter().any(|r| r.tool == "php"));
-        assert!(manifest.runtimes.iter().any(|r| r.tool == "node"));
-        assert!(manifest.runtimes.iter().any(|r| r.tool == "composer"));
-        assert!(manifest.runtimes.iter().any(|r| r.tool == "flutter"));
+    fn manifest_cache_defaults_cleanly_when_absent() {
+        let manifest = load_manifest();
+        assert!(manifest.schema_version <= crate::manifests::MAX_SUPPORTED_SCHEMA_VERSION);
     }
 
     #[test]

@@ -406,6 +406,8 @@ fn probe_tool(bins: &[&str], args: &[&str]) -> (bool, Option<String>, Option<Str
 type ToolSpec<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
 
 pub fn detect_system_tools() -> Vec<DetectedTool> {
+    use rayon::prelude::*;
+
     let specs: &[ToolSpec<'_>] = &[
         ("php", "PHP", "runtime", &["php"], &["-v"]),
         ("composer", "Composer", "runtime", &["composer"], &["--version"]),
@@ -422,7 +424,35 @@ pub fn detect_system_tools() -> Vec<DetectedTool> {
     ];
 
     specs
-        .iter()
+        .par_iter()
+        .map(|(id, name, category, bins, args)| {
+            let (installed, version, binary_path, source) = probe_tool(bins, args);
+            DetectedTool {
+                id: id.to_string(),
+                name: name.to_string(),
+                category: category.to_string(),
+                installed,
+                version,
+                binary_path,
+                source,
+            }
+        })
+        .collect()
+}
+
+/// Probes only the 4 external runtime tools managed in the Runtimes catalog in parallel.
+pub fn detect_runtime_tools() -> Vec<DetectedTool> {
+    use rayon::prelude::*;
+
+    let specs: &[ToolSpec<'_>] = &[
+        ("php", "PHP", "runtime", &["php"], &["-v"]),
+        ("composer", "Composer", "runtime", &["composer"], &["--version"]),
+        ("node", "Node.js", "runtime", &["node"], &["-v"]),
+        ("flutter", "Flutter", "runtime", &["flutter"], &["--version"]),
+    ];
+
+    specs
+        .par_iter()
         .map(|(id, name, category, bins, args)| {
             let (installed, version, binary_path, source) = probe_tool(bins, args);
             DetectedTool {

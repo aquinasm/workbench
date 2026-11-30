@@ -220,6 +220,7 @@ fn resolve_binary_path(wb_home: &Path, tool: &str, version: &str, bin_name: &str
         "node" => vec![base.join("node.exe"), base.join("bin/node.exe")],
         "npm" => vec![base.join("npm.cmd"), base.join("bin/npm.cmd")],
         "npx" => vec![base.join("npx.cmd"), base.join("bin/npx.cmd")],
+        "corepack" => vec![base.join("corepack.cmd"), base.join("bin/corepack.cmd")],
         "flutter" => vec![base.join("bin/flutter.bat"), base.join("flutter/bin/flutter.bat")],
         "dart" => vec![base.join("bin/dart.bat"), base.join("flutter/bin/dart.bat")],
         "composer" => vec![base.join("composer.phar")],
@@ -248,11 +249,20 @@ fn find_host_fallback(bin_name: &str, shims_dir: &Path) -> Option<PathBuf> {
             }
         }
         #[cfg(target_os = "windows")]
-        let candidate = dir.join(format!("{}.exe", bin_name));
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = dir.join(format!("{}.{}", bin_name, ext));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
         #[cfg(not(target_os = "windows"))]
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None

@@ -271,6 +271,44 @@ fn sanitize_bottle_rel(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn has_symlink_ancestor(dest: &Path, rel: &Path) -> bool {
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn link_target_stays_within_dest(link_target: &Path, rel_entry: &Path, is_hardlink: bool) -> bool {
+    let mut depth: isize = if is_hardlink {
+        0
+    } else {
+        rel_entry
+            .parent()
+            .map(|p| p.components().count() as isize)
+            .unwrap_or(0)
+    };
+    for comp in link_target.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) => return false,
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
     let file = File::open(archive_path)
         .map_err(|e| format!("Failed opening bottle {}: {}", archive_path.display(), e))?;
@@ -299,6 +337,14 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
         if rel.starts_with(".brew") {
             continue;
         }
+        if let Some(parent_rel) = rel.parent() {
+            if has_symlink_ancestor(dest, parent_rel) {
+                return Err(format!(
+                    "Blocked bottle extraction through symlinked parent directory: {}",
+                    rel.display()
+                ));
+            }
+        }
 
         let out_path = dest.join(&rel);
         if let Some(parent) = out_path.parent() {
@@ -311,8 +357,12 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
             let _ = fs::remove_file(&out_path);
             if let Ok(Some(link_target)) = entry.link_name() {
                 let target_owned = link_target.into_owned();
-                if target_owned.is_absolute() {
-                    continue;
+                if !link_target_stays_within_dest(&target_owned, &rel, entry_type.is_hard_link()) {
+                    return Err(format!(
+                        "Blocked unsafe bottle link escaping archive root: {} -> {}",
+                        rel.display(),
+                        target_owned.display()
+                    ));
                 }
                 #[cfg(unix)]
                 {

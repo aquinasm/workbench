@@ -1,5 +1,5 @@
 use crate::config::{
-    db_path, is_valid_dir, load_config, save_config, shims_dir, DbServerProfile, DeleteMode,
+    db_path, is_valid_dir, load_config, modify_config, shims_dir, DbServerProfile, DeleteMode,
     LocalSite, WorkbenchConfig,
 };
 use crate::databases::{
@@ -21,9 +21,9 @@ use crate::runtimes::{
 use crate::services::{
     add_local_site, generate_apache_conf, generate_caddyfile, get_network_status, get_service_logs,
     install_service, list_services, reload_caddy_or_restart, remove_local_site, restart_service,
-    start_all_services, start_service, stop_all_services, stop_service, sync_hosts_file,
-    trust_local_ca, uninstall_service, NetworkStatus, ServiceLogsResponse, ServiceStatusInfo,
-    SharedSupervisor,
+    start_all_services, start_service, stop_all_services, stop_service, switch_service_version,
+    sync_hosts_file, trust_local_ca, uninstall_service, upgrade_service, NetworkStatus,
+    ServiceLogsResponse, ServiceStatusInfo, SharedSupervisor,
 };
 use crate::shell::{
     clean_uninstall_workbench, detect_system_tools, get_shell_status, install_shell_integration,
@@ -63,12 +63,12 @@ pub fn get_config() -> Result<WorkbenchConfig, String> {
 
 #[tauri::command]
 pub fn update_config(mut config: WorkbenchConfig) -> Result<WorkbenchConfig, String> {
-    // Preserve backend-managed executable paths so frontend cannot inject arbitrary shim binaries
-    if let Ok(existing) = load_config() {
-        config.external_paths = existing.external_paths;
-    }
-    save_config(&config)?;
-    Ok(config)
+    modify_config(|existing| {
+        // Preserve backend-managed executable paths so frontend cannot inject arbitrary shim binaries
+        config.external_paths = existing.external_paths.clone();
+        *existing = config.clone();
+        Ok((config, true))
+    })
 }
 
 #[tauri::command]
@@ -93,20 +93,23 @@ pub fn add_scan_root(path: String) -> Result<WorkbenchConfig, String> {
     if !is_valid_dir(&path) {
         return Err(format!("Directory does not exist: {}", path));
     }
-    let mut cfg = load_config()?;
-    if !cfg.scan_roots.contains(&path) {
-        cfg.scan_roots.push(path);
-        save_config(&cfg)?;
-    }
-    Ok(cfg)
+    modify_config(|cfg| {
+        let mut changed = false;
+        if !cfg.scan_roots.contains(&path) {
+            cfg.scan_roots.push(path);
+            changed = true;
+        }
+        Ok((cfg.clone(), changed))
+    })
 }
 
 #[tauri::command]
 pub fn remove_scan_root(path: String) -> Result<WorkbenchConfig, String> {
-    let mut cfg = load_config()?;
-    cfg.scan_roots.retain(|r| r != &path);
-    save_config(&cfg)?;
-    Ok(cfg)
+    modify_config(|cfg| {
+        let before = cfg.scan_roots.len();
+        cfg.scan_roots.retain(|r| r != &path);
+        Ok((cfg.clone(), cfg.scan_roots.len() != before))
+    })
 }
 
 #[tauri::command]
@@ -529,8 +532,33 @@ pub async fn uninstall_runtime_cmd(tool: String, version: String) -> Result<u64,
 }
 
 #[tauri::command]
-pub fn set_default_runtime_cmd(tool: String, version: String) -> Result<(), String> {
-    set_default_runtime(&tool, &version)
+pub async fn refresh_catalog_cmd() -> crate::manifests::CatalogSyncStatus {
+    crate::manifests::refresh_remote_manifests().await
+}
+
+#[tauri::command]
+pub async fn set_default_runtime_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
+    tool: String,
+    version: String,
+) -> Result<(), String> {
+    set_default_runtime(&tool, &version)?;
+    if tool == "php" {
+        let (caddy_running, apache_running) = {
+            let guard = sup.lock().await;
+            (
+                guard.running.contains_key("caddy"),
+                guard.running.contains_key("apache"),
+            )
+        };
+        if caddy_running {
+            let _ = reload_caddy_or_restart(&app, &sup).await;
+        } else if apache_running {
+            let _ = restart_service(&app, &sup, "apache", None).await;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -589,12 +617,29 @@ pub fn get_project_pins_cmd(project_path: String) -> Result<HashMap<String, Stri
 }
 
 #[tauri::command]
-pub fn set_project_pin_cmd(
+pub async fn set_project_pin_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
     project_path: String,
     tool: String,
     version: Option<String>,
 ) -> Result<HashMap<String, String>, String> {
-    set_project_pin(&project_path, &tool, version.as_deref())
+    let pins = set_project_pin(&project_path, &tool, version.as_deref())?;
+    if tool == "php" {
+        let (caddy_running, apache_running) = {
+            let guard = sup.lock().await;
+            (
+                guard.running.contains_key("caddy"),
+                guard.running.contains_key("apache"),
+            )
+        };
+        if caddy_running {
+            let _ = reload_caddy_or_restart(&app, &sup).await;
+        } else if apache_running {
+            let _ = restart_service(&app, &sup, "apache", None).await;
+        }
+    }
+    Ok(pins)
 }
 
 // --- Phase 3: Local Services Supervisor, Web Servers & phpMyAdmin ---
@@ -611,8 +656,9 @@ pub async fn install_service_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
     service_id: String,
-) -> Result<(), String> {
-    let res = install_service(&app, &service_id).await;
+    version: Option<String>,
+) -> Result<String, String> {
+    let res = install_service(&app, &service_id, version.as_deref()).await;
     let _ = app.emit("services-changed", ());
     crate::tray::refresh_tray_menu(&app, &sup).await;
     res
@@ -623,8 +669,34 @@ pub async fn uninstall_service_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
     service_id: String,
+    version: Option<String>,
 ) -> Result<(), String> {
-    let res = uninstall_service(&sup, &service_id).await;
+    let res = uninstall_service(&sup, &service_id, version.as_deref()).await;
+    let _ = app.emit("services-changed", ());
+    crate::tray::refresh_tray_menu(&app, &sup).await;
+    res
+}
+
+#[tauri::command]
+pub async fn switch_service_version_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
+    service_id: String,
+    version: String,
+) -> Result<ServiceStatusInfo, String> {
+    let res = switch_service_version(&app, &sup, &service_id, &version).await;
+    let _ = app.emit("services-changed", ());
+    crate::tray::refresh_tray_menu(&app, &sup).await;
+    res
+}
+
+#[tauri::command]
+pub async fn upgrade_service_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
+    service_id: String,
+) -> Result<ServiceStatusInfo, String> {
+    let res = upgrade_service(&app, &sup, &service_id).await;
     let _ = app.emit("services-changed", ());
     crate::tray::refresh_tray_menu(&app, &sup).await;
     res
@@ -1661,9 +1733,7 @@ pub async fn list_github_repos_cmd(
 pub async fn clone_github_repo_cmd(
     payload: crate::github::CloneRepoPayload,
 ) -> Result<crate::github::CloneResult, String> {
-    let res = crate::github::clone_github_repo(payload).await?;
-    let _ = scan_projects().await;
-    Ok(res)
+    crate::github::clone_github_repo(payload).await
 }
 
 #[tauri::command]

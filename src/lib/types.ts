@@ -43,6 +43,7 @@ export interface WorkbenchConfig {
 	theme: 'system' | 'light' | 'dark' | string;
 	defaults?: Record<string, string>;
 	service_ports?: Record<string, number>;
+	active_service_versions?: Record<string, string>;
 	sites?: LocalSite[];
 	db_servers?: DbServerProfile[];
 	github_token?: string | null;
@@ -191,8 +192,18 @@ export interface WakeDoneEvent {
 	message: string;
 }
 
+export interface CatalogSyncStatus {
+	synced: boolean;
+	runtimes_count: number;
+	services_count: number;
+	generated_at: string | null;
+	signature_verified: boolean;
+	error: string | null;
+}
+
 export interface RuntimeVersionEntry {
 	tool: string;
+	series: string;
 	version: string;
 	label: string;
 	channel: string;
@@ -204,6 +215,7 @@ export interface RuntimeVersionEntry {
 	disk_bytes: number;
 	available_on_platform: boolean;
 	install_path: string | null;
+	update_available: string | null;
 }
 
 export interface RuntimeProgressEvent {
@@ -237,9 +249,13 @@ export interface ServiceStatusInfo {
 	version: string;
 	description: string;
 	port: number;
-	status: 'running' | 'stopped' | string;
+	status: 'running' | 'stopped' | 'external_running' | string;
 	pid: number | null;
 	installed_managed: boolean;
+	installed_versions: string[];
+	active_version: string | null;
+	available_version: string | null;
+	update_available: boolean;
 	host_binary: string | null;
 	host_source: string | null;
 	downloadable: boolean;

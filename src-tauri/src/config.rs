@@ -67,6 +67,8 @@ pub struct WorkbenchConfig {
     #[serde(default)]
     pub service_ports: HashMap<String, u16>,
     #[serde(default)]
+    pub active_service_versions: HashMap<String, String>,
+    #[serde(default)]
     pub sites: Vec<LocalSite>,
     #[serde(default = "default_db_servers")]
     pub db_servers: Vec<DbServerProfile>,
@@ -104,6 +106,7 @@ impl Default for WorkbenchConfig {
             defaults: HashMap::new(),
             external_paths: HashMap::new(),
             service_ports: HashMap::new(),
+            active_service_versions: HashMap::new(),
             sites: Vec::new(),
             db_servers: default_db_servers(),
             github_token: None,
@@ -142,7 +145,7 @@ pub fn db_path() -> PathBuf {
 
 pub fn ensure_layout() -> Result<PathBuf, String> {
     let home = workbench_home();
-    for sub in ["", "shims", "runtimes", "data", "logs"] {
+    for sub in ["", "shims", "runtimes", "data", "logs", "cache/manifests"] {
         let dir = if sub.is_empty() {
             home.clone()
         } else {
@@ -160,11 +163,18 @@ pub fn ensure_layout() -> Result<PathBuf, String> {
 }
 
 pub fn load_config() -> Result<WorkbenchConfig, String> {
+    let _guard = config_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_config_unlocked()
+}
+
+fn load_config_unlocked() -> Result<WorkbenchConfig, String> {
     ensure_layout()?;
     let path = config_path();
     if !path.exists() {
         let cfg = WorkbenchConfig::default();
-        save_config(&cfg)?;
+        save_config_unlocked(&cfg)?;
         return Ok(cfg);
     }
     let raw = fs::read_to_string(&path)
@@ -176,6 +186,27 @@ pub fn save_config(cfg: &WorkbenchConfig) -> Result<(), String> {
     let _guard = config_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    save_config_unlocked(cfg)
+}
+
+/// Atomically loads, mutates, and saves `config.toml` while holding `CONFIG_LOCK`
+/// so concurrent commands cannot clobber each other's updates.
+pub fn modify_config<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut WorkbenchConfig) -> Result<(R, bool), String>,
+{
+    let _guard = config_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cfg = load_config_unlocked()?;
+    let (res, changed) = f(&mut cfg)?;
+    if changed {
+        save_config_unlocked(&cfg)?;
+    }
+    Ok(res)
+}
+
+fn save_config_unlocked(cfg: &WorkbenchConfig) -> Result<(), String> {
     ensure_layout()?;
     let path = config_path();
     let content = toml::to_string_pretty(cfg)

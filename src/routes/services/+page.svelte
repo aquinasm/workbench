@@ -14,7 +14,8 @@
 		RefreshCw,
 		RotateCw,
 		FileCode2,
-		X
+		X,
+		ArrowUpCircle
 	} from 'lucide-svelte';
 
 	let selectedLogServiceId = $state<string | null>(null);
@@ -132,11 +133,11 @@
 			</button>
 			<button
 				type="button"
-				disabled={wb.loadingServices}
-				onclick={() => wb.refreshServices()}
+				disabled={wb.loadingServices || wb.syncingCatalog}
+				onclick={() => wb.refreshCatalog(true)}
 				class="wb-btn"
 			>
-				<RefreshCw class="h-3.5 w-3.5 {wb.loadingServices ? 'animate-spin' : ''}" />
+				<RefreshCw class="h-3.5 w-3.5 {wb.loadingServices || wb.syncingCatalog ? 'animate-spin' : ''}" />
 				Refresh
 			</button>
 		</div>
@@ -166,12 +167,28 @@
 								<span class="text-sm font-semibold" style="color: var(--text-primary);">
 									{svc.name}
 								</span>
-								<span
-									class="rounded-full px-2 py-0.5 font-mono text-[10.5px]"
-									style="background-color: var(--bg-elevated); color: var(--text-secondary);"
-								>
-									v{svc.version}
-								</span>
+								{#if svc.installed_versions.length > 1}
+									<select
+										aria-label="Switch {svc.name} version"
+										value={svc.active_version ?? svc.version}
+										disabled={!!prog}
+										onchange={(e) =>
+											wb.switchServiceVersion(svc.id, (e.currentTarget as HTMLSelectElement).value)}
+										class="rounded-full px-2 py-0.5 font-mono text-[10.5px] cursor-pointer"
+										style="background-color: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle);"
+									>
+										{#each svc.installed_versions as ver (ver)}
+											<option value={ver}>v{ver}</option>
+										{/each}
+									</select>
+								{:else}
+									<span
+										class="rounded-full px-2 py-0.5 font-mono text-[10.5px]"
+										style="background-color: var(--bg-elevated); color: var(--text-secondary);"
+									>
+										v{svc.version}
+									</span>
+								{/if}
 								{#if !svc.installed_managed && svc.host_binary && svc.id !== 'phpmyadmin'}
 									<span
 										class="rounded-full px-2 py-0.5 font-mono text-[10px] font-medium uppercase"
@@ -294,6 +311,19 @@
 						>
 							<Terminal class="h-3.5 w-3.5" />
 						</button>
+
+						{#if svc.installed_managed && svc.update_available && svc.available_version && !prog}
+							<button
+								type="button"
+								title="Upgrade {svc.name} to v{svc.available_version}"
+								onclick={() => wb.upgradeService(svc.id)}
+								class="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition hover:opacity-85"
+								style="background-color: var(--accent-soft); color: var(--accent);"
+							>
+								<ArrowUpCircle class="h-3.5 w-3.5" />
+								Update v{svc.available_version}
+							</button>
+						{/if}
 
 						{#if !svc.installed_managed && svc.downloadable && !prog}
 							<button

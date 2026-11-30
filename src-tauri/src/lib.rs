@@ -4,6 +4,7 @@ pub mod databases;
 pub mod db;
 pub mod dns;
 pub mod github;
+pub mod manifests;
 pub mod prebuilt;
 pub mod runtimes;
 pub mod services;
@@ -64,6 +65,7 @@ pub fn run() {
             commands::detect_system_tools_cmd,
             commands::open_in_terminal,
             commands::list_runtimes_cmd,
+            commands::refresh_catalog_cmd,
             commands::install_runtime_cmd,
             commands::uninstall_runtime_cmd,
             commands::set_default_runtime_cmd,
@@ -77,6 +79,8 @@ pub fn run() {
             commands::list_services_cmd,
             commands::install_service_cmd,
             commands::uninstall_service_cmd,
+            commands::switch_service_version_cmd,
+            commands::upgrade_service_cmd,
             commands::start_service_cmd,
             commands::stop_service_cmd,
             commands::restart_service_cmd,

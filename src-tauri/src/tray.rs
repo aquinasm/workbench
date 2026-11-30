@@ -39,22 +39,12 @@ pub fn hide_to_tray(app: &AppHandle, window: &tauri::Window) {
     }
 }
 
-fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+fn open_url_in_browser(app: &AppHandle, url: &str) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.creation_flags(0x08000000);
-        let _ = cmd.args(["/C", "start", "", url]).spawn();
-    }
+    use tauri_plugin_opener::OpenerExt;
+    let _ = app.opener().open_url(url, None::<&str>);
 }
 
 fn build_site_url_for_tray(
@@ -281,9 +271,9 @@ pub fn init_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         format!("http://127.0.0.1:{}", pma_port)
                     };
-                    open_url_in_browser(&url);
+                    open_url_in_browser(app, &url);
                 } else if let Some(url) = id.strip_prefix("open_url:") {
-                    open_url_in_browser(url);
+                    open_url_in_browser(app, url);
                 } else if let Some(route) = id.strip_prefix("nav:") {
                     show_main_window(app);
                     let _ = app.emit("tray-navigate", route.to_string());

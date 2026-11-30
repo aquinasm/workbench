@@ -1,4 +1,4 @@
-use crate::config::{load_config, save_config, workbench_home, DbServerProfile};
+use crate::config::{load_config, modify_config, workbench_home, DbServerProfile};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -253,6 +253,7 @@ fn build_base_args(server: &DbServerProfile) -> Vec<String> {
 }
 
 fn run_sql_stdin(server: &DbServerProfile, sql: &str) -> Result<String, String> {
+    ensure_mysql_compatible(server)?;
     let bin = find_mysql_client()?;
     let _creds_file = if !server.password.is_empty() {
         Some(TempMysqlDefaultsFile::create(&server.password)?)
@@ -299,6 +300,7 @@ fn run_sql_stdin(server: &DbServerProfile, sql: &str) -> Result<String, String> 
 }
 
 fn run_sql_query(server: &DbServerProfile, sql: &str) -> Result<String, String> {
+    ensure_mysql_compatible(server)?;
     let bin = find_mysql_client()?;
     let _creds_file = if !server.password.is_empty() {
         Some(TempMysqlDefaultsFile::create(&server.password)?)
@@ -355,25 +357,46 @@ pub fn save_db_server(mut profile: DbServerProfile) -> Result<Vec<DbServerProfil
         return Err("Port must be between 1 and 65535.".to_string());
     }
 
-    let mut cfg = load_config()?;
-    if let Some(existing) = cfg.db_servers.iter_mut().find(|s| s.id == profile.id) {
-        *existing = profile;
-    } else {
-        cfg.db_servers.push(profile);
-    }
-    save_config(&cfg)?;
-    Ok(cfg.db_servers)
+    modify_config(|cfg| {
+        if let Some(existing) = cfg.db_servers.iter_mut().find(|s| s.id == profile.id) {
+            *existing = profile;
+        } else {
+            cfg.db_servers.push(profile);
+        }
+        Ok((cfg.db_servers.clone(), true))
+    })
 }
 
 pub fn remove_db_server(server_id: &str) -> Result<Vec<DbServerProfile>, String> {
-    let mut cfg = load_config()?;
-    cfg.db_servers.retain(|s| s.id != server_id);
-    save_config(&cfg)?;
-    Ok(cfg.db_servers)
+    modify_config(|cfg| {
+        cfg.db_servers.retain(|s| s.id != server_id);
+        Ok((cfg.db_servers.clone(), true))
+    })
+}
+
+fn ensure_mysql_compatible(server: &DbServerProfile) -> Result<(), String> {
+    if matches!(server.engine.as_str(), "mariadb" | "mysql") {
+        Ok(())
+    } else {
+        Err(format!(
+            "Engine '{}' is not yet supported for SQL inspection/management (only MariaDB and MySQL are currently supported).",
+            server.engine
+        ))
+    }
 }
 
 pub fn inspect_db_server(server_id: &str) -> Result<DbServerInspection, String> {
     let server = get_server_by_id(server_id)?;
+    if let Err(err) = ensure_mysql_compatible(&server) {
+        return Ok(DbServerInspection {
+            server,
+            connected: false,
+            server_version: None,
+            error: Some(err),
+            databases: vec![],
+            users: vec![],
+        });
+    }
 
     let version = match run_sql_query(&server, "SELECT VERSION();") {
         Ok(v) => v.lines().next().map(|l| l.trim().to_string()),

@@ -115,5 +115,6 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          WORKBENCH_MANIFEST_PUBKEY: ${{ secrets.WORKBENCH_MANIFEST_PUBKEY || vars.WORKBENCH_MANIFEST_PUBKEY }}
         with:
           releaseId: ${{ needs.prepare-release.outputs.release_id }}

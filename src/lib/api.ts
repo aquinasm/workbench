@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
 import type {
 	AppUpdateProgressEvent,
+	CatalogSyncStatus,
 	CleanupStats,
 	DbServerInspection,
 	DbServerProfile,
@@ -87,6 +88,7 @@ export const api = {
 		listen<WakeDoneEvent>('wake-done', (e) => cb(e.payload)),
 
 	// Phase 2: Multi-version runtimes, shims, rustup & .workbench.toml
+	refreshCatalog: () => invoke<CatalogSyncStatus>('refresh_catalog_cmd'),
 	listRuntimes: () => invoke<RuntimeVersionEntry[]>('list_runtimes_cmd'),
 	installRuntime: (tool: string, version: string) =>
 		invoke<RuntimeVersionEntry>('install_runtime_cmd', { tool, version }),
@@ -114,8 +116,14 @@ export const api = {
 
 	// Phase 3: Services supervisor, local sites & phpMyAdmin
 	listServices: () => invoke<ServiceStatusInfo[]>('list_services_cmd'),
-	installService: (serviceId: string) => invoke<void>('install_service_cmd', { serviceId }),
-	uninstallService: (serviceId: string) => invoke<void>('uninstall_service_cmd', { serviceId }),
+	installService: (serviceId: string, version?: string) =>
+		invoke<string>('install_service_cmd', { serviceId, version: version ?? null }),
+	uninstallService: (serviceId: string, version?: string) =>
+		invoke<void>('uninstall_service_cmd', { serviceId, version: version ?? null }),
+	switchServiceVersion: (serviceId: string, version: string) =>
+		invoke<ServiceStatusInfo>('switch_service_version_cmd', { serviceId, version }),
+	upgradeService: (serviceId: string) =>
+		invoke<ServiceStatusInfo>('upgrade_service_cmd', { serviceId }),
 	startService: (serviceId: string, port?: number) =>
 		invoke<ServiceStatusInfo>('start_service_cmd', { serviceId, port: port ?? null }),
 	stopService: (serviceId: string) => invoke<void>('stop_service_cmd', { serviceId }),

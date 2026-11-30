@@ -38,6 +38,7 @@ impl Database {
         self.conn
             .execute_batch(
                 "
+                PRAGMA busy_timeout = 5000;
                 PRAGMA journal_mode = WAL;
                 CREATE TABLE IF NOT EXISTS cleanup_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

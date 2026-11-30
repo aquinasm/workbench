@@ -1002,6 +1002,9 @@
 								{#each wb.config.scan_roots as root (root)}
 									<option value={root}>{root}</option>
 								{/each}
+								{#if cloneTargetParent && !wb.config.scan_roots.includes(cloneTargetParent)}
+									<option value={cloneTargetParent}>{cloneTargetParent}</option>
+								{/if}
 							</select>
 						{:else}
 							<input
