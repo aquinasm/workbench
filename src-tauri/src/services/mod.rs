@@ -1205,21 +1205,38 @@ fn load_or_create_pma_secret() -> String {
     secret
 }
 
+/// Assigns a deterministic, reorder-invariant loopback port in `19100..29099` for each PHP site
+/// based on a stable hash of its domain, so adding/editing/removing one site never shifts another site's port.
 fn php_site_worker_ports(sites: &[LocalSite]) -> HashMap<String, u16> {
+    const BASE_PORT: u16 = 19100;
+    const SPAN: u16 = 10_000;
+
+    let mut domains: Vec<String> = sites
+        .iter()
+        .filter(|s| {
+            (s.server == "caddy" || s.server == "apache")
+                && s.mode == "php"
+                && validate_local_site(s).is_ok()
+        })
+        .map(|s| s.domain.to_ascii_lowercase())
+        .collect();
+    domains.sort();
+    domains.dedup();
+
     let mut map = HashMap::new();
-    let mut idx = 0u16;
-    for s in sites {
-        if (s.server == "caddy" || s.server == "apache")
-            && s.mode == "php"
-            && validate_local_site(s).is_ok()
-        {
-            let key = s.domain.to_ascii_lowercase();
-            map.entry(key).or_insert_with(|| {
-                let p = 19100u16.saturating_add(idx);
-                idx = idx.saturating_add(1);
-                p
-            });
+    let mut used = std::collections::HashSet::new();
+    for dom in domains {
+        // FNV-1a 32-bit hash for stability across Rust versions & platforms
+        let mut h: u32 = 0x811c_9dc5;
+        for b in dom.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(0x0100_0193);
         }
+        let mut offset = (h % (SPAN as u32)) as u16;
+        while !used.insert(BASE_PORT + offset) {
+            offset = (offset + 1) % SPAN;
+        }
+        map.insert(dom, BASE_PORT + offset);
     }
     map
 }
@@ -1268,20 +1285,45 @@ async fn stop_php_site_workers(sup: &SharedSupervisor) {
         if let Some(pid) = proc_info.pid {
             #[cfg(unix)]
             {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
+                // Signal the entire process group (-pid) so forked PHP_CLI_SERVER_WORKERS children exit too
+                let pgid = format!("-{}", pid);
+                let _ = tokio::process::Command::new("kill")
+                    .args(["-TERM", &pgid])
+                    .status()
+                    .await;
             }
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new("taskkill");
+                let mut cmd = tokio::process::Command::new("taskkill");
                 cmd.creation_flags(0x08000000);
-                let _ = cmd.args(["/PID", &pid.to_string(), "/F"]).status();
+                let _ = cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status().await;
             }
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), proc_info.child.wait()).await;
-        let _ = proc_info.child.kill().await;
+        if tokio::time::timeout(Duration::from_secs(2), proc_info.child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(unix)]
+            if let Some(pid) = proc_info.pid {
+                let pgid = format!("-{}", pid);
+                let _ = tokio::process::Command::new("kill")
+                    .args(["-KILL", &pgid])
+                    .status()
+                    .await;
+            }
+            let _ = proc_info.child.kill().await;
+            let _ = proc_info.child.wait().await;
+        }
+    }
+
+    // Sweep any orphaned Workbench PHP workers (e.g. from a prior crash or update)
+    // so stale workers never squat on 19100+ ports and serve the wrong site.
+    #[cfg(unix)]
+    {
+        let _ = tokio::process::Command::new("pkill")
+            .args(["-f", "workbench-php-router.php"])
+            .status()
+            .await;
     }
 }
 
@@ -1345,6 +1387,8 @@ require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())
         }
 
         let mut cmd = Command::new(&php_bin);
+        #[cfg(unix)]
+        cmd.process_group(0);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         cmd.env("PHP_CLI_SERVER_WORKERS", "4")
@@ -1417,21 +1461,19 @@ pub fn generate_caddyfile(
     let lan_ip = get_local_lan_ip();
     let lan_exposed_site = valid_caddy_sites.iter().find(|s| s.expose_lan).copied();
 
+    out.push_str(&format!(
+        "http://127.0.0.1:{} {{\n\trespond \"Workbench Caddy is running ({} sites linked)\" 200\n}}\n\n",
+        port,
+        valid_caddy_sites.len() + valid_apache_sites.len()
+    ));
+
     if let Some(lan_site) = lan_exposed_site {
-        let lan_addr = match &lan_ip {
-            Some(ip) => format!("http://{}:{}, :{}", ip, port, port),
-            None => format!(":{}", port),
-        };
-        out.push_str(&format!("# LAN-exposed site: {}\n", lan_site.domain));
-        out.push_str(&format!("{} {{\n", lan_addr));
-        write_caddy_site_body(&mut out, lan_site, &php_ports, false);
-        out.push_str("}\n\n");
-    } else {
-        out.push_str(&format!(
-            "http://127.0.0.1:{} {{\n\trespond \"Workbench Caddy is running ({} sites linked)\" 200\n}}\n\n",
-            port,
-            valid_caddy_sites.len() + valid_apache_sites.len()
-        ));
+        if let Some(ref ip) = lan_ip {
+            out.push_str(&format!("# LAN-exposed site: {}\n", lan_site.domain));
+            out.push_str(&format!("http://{}:{} {{\n", ip, port));
+            write_caddy_site_body(&mut out, lan_site, &php_ports, false);
+            out.push_str("}\n\n");
+        }
     }
 
     out.push_str(&format!(
@@ -1610,6 +1652,15 @@ pub fn generate_apache_conf_for_runtime(
     out.push_str(&format!("Listen {}:{}\n", bind_addr, port));
     out.push_str("ServerName localhost\n");
     out.push_str("DirectoryIndex index.php index.html\n\n");
+
+    // Default catch-all vhost so unmatched Host headers never silently fall back to the first project
+    out.push_str(&format!("<VirtualHost {}:{}>\n", vhost_addr, port));
+    out.push_str("    ServerName _default_\n");
+    out.push_str("    ErrorDocument 403 \"Workbench: No Apache site matched this host.\"\n");
+    out.push_str("    <Location />\n");
+    out.push_str("        Require all denied\n");
+    out.push_str("    </Location>\n");
+    out.push_str("</VirtualHost>\n\n");
 
     let php_ports = php_site_worker_ports(sites);
     let has_proxy_mods = modules_dir
@@ -2452,6 +2503,22 @@ pub fn add_local_site(mut site: LocalSite) -> Result<Vec<LocalSite>, String> {
                 "Domain '{}' is already linked to another project ({}). Unlink it first or choose a different domain.",
                 site.domain, conflict.project_path
             ));
+        }
+
+        // Proxy port conflict check: block two proxy sites from silently sharing the same dev port
+        if site.mode == "proxy" {
+            if let Some(target_port) = site.proxy_port {
+                if let Some(port_conflict) = cfg.sites.iter().find(|s| {
+                    s.mode == "proxy"
+                        && s.proxy_port == Some(target_port)
+                        && !s.domain.eq_ignore_ascii_case(&site.domain)
+                }) {
+                    return Err(format!(
+                        "Proxy port {} is already assigned to '{}'. Use a distinct dev server port to avoid cross-project routing conflicts.",
+                        target_port, port_conflict.domain
+                    ));
+                }
+            }
         }
 
         // If enabling LAN exposure on this Caddy site, ensure only one site claims the LAN port
@@ -3409,19 +3476,31 @@ mod tests {
         ];
 
         let caddy = generate_caddyfile(8080, &sites, 8088, 8081);
+        let php_ports = php_site_worker_ports(&sites);
+        let shop_port = php_ports["shop.test"];
         assert!(caddy.contains("http://shop.test:8080"));
         assert!(caddy.contains("https://shop.test:8443"));
         assert!(caddy.contains("tls internal"));
-        assert!(caddy.contains("reverse_proxy 127.0.0.1:19100"));
+        assert!(caddy.contains(&format!("reverse_proxy 127.0.0.1:{}", shop_port)));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:5173"));
+
+        // Reordering sites must NOT change any domain's assigned PHP worker port
+        let mut reversed = sites.clone();
+        reversed.reverse();
+        assert_eq!(php_site_worker_ports(&reversed)["shop.test"], shop_port);
         assert!(caddy.contains("http://phpmyadmin.test:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("https://phpmyadmin.test:8443 {\n\ttls internal\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("http://legacy.test:8080"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:8081"));
 
         let apache = generate_apache_conf(8081, &sites);
+        assert!(apache.contains("ServerName _default_"));
+        assert!(apache.contains("Require all denied"));
         assert!(apache.contains("ServerName legacy.test"));
         assert!(apache.contains("AllowOverride All"));
+        // Caddy must not emit a bare `:8080` catch-all that hijacks unlinked *.test domains
+        assert!(!caddy.contains(", :8080 {"));
+        assert!(!caddy.contains("\n:8080 {"));
 
         let pma = generate_phpmyadmin_config(&[
             ("MariaDB 11.4".to_string(), 3306),
