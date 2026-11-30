@@ -82,7 +82,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0-beta.8',
+		current_version: '0.1.0-beta.9',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
@@ -693,8 +693,8 @@ class WorkbenchStore {
 
 	async installService(serviceId: string, version?: string) {
 		try {
-			await api.installService(serviceId, version);
-			this.showToast(`Installed ${serviceId}`, 'success');
+			const installedVer = await api.installService(serviceId, version);
+			this.showToast(`Installed ${serviceId} v${installedVer}`, 'success');
 			await this.refreshServices();
 		} catch (e) {
 			const next = { ...this.serviceProgress };
@@ -707,10 +707,60 @@ class WorkbenchStore {
 	async uninstallService(serviceId: string, version?: string) {
 		try {
 			await api.uninstallService(serviceId, version);
-			this.showToast(`Uninstalled managed ${serviceId}`, 'info');
+			this.showToast(
+				version ? `Uninstalled ${serviceId} v${version}` : `Uninstalled managed ${serviceId}`,
+				'info'
+			);
 			await this.refreshServices();
 		} catch (e) {
 			this.showToast(`Uninstall failed: ${e}`, 'error');
+		}
+	}
+
+	isServiceDisabled(serviceId: string): boolean {
+		return (this.config.disabled_services ?? []).includes(serviceId);
+	}
+
+	isRuntimeDisabled(tool: string): boolean {
+		return (this.config.disabled_runtimes ?? []).includes(tool);
+	}
+
+	async toggleServiceDisabled(serviceId: string, disable: boolean) {
+		try {
+			const svc = this.services.find((s) => s.id === serviceId);
+			if (disable && svc?.status === 'running') {
+				await api.stopService(serviceId);
+			}
+			const current = new Set(this.config.disabled_services ?? []);
+			if (disable) {
+				current.add(serviceId);
+			} else {
+				current.delete(serviceId);
+			}
+			await this.saveConfig({ disabled_services: Array.from(current) });
+			await this.refreshServices();
+			const label = svc?.name ?? serviceId;
+			this.showToast(disable ? `Disabled ${label}` : `Enabled ${label}`, 'info');
+		} catch (e) {
+			this.showToast(`Failed updating service state: ${e}`, 'error');
+		}
+	}
+
+	async toggleRuntimeDisabled(tool: string, disable: boolean) {
+		try {
+			const current = new Set(this.config.disabled_runtimes ?? []);
+			if (disable) {
+				current.add(tool);
+			} else {
+				current.delete(tool);
+			}
+			await this.saveConfig({ disabled_runtimes: Array.from(current) });
+			this.showToast(
+				disable ? `Disabled ${tool} runtime` : `Enabled ${tool} runtime`,
+				'info'
+			);
+		} catch (e) {
+			this.showToast(`Failed updating runtime state: ${e}`, 'error');
 		}
 	}
 
@@ -773,7 +823,7 @@ class WorkbenchStore {
 			this.showToast(
 				started.length > 0
 					? `Started ${started.length} ${started.length === 1 ? 'service' : 'services'}`
-					: 'All available services are already running',
+					: 'No stopped installed services to start',
 				'success'
 			);
 			await this.refreshServices();

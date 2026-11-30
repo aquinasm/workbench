@@ -69,6 +69,10 @@ pub struct WorkbenchConfig {
     #[serde(default)]
     pub active_service_versions: HashMap<String, String>,
     #[serde(default)]
+    pub disabled_services: Vec<String>,
+    #[serde(default)]
+    pub disabled_runtimes: Vec<String>,
+    #[serde(default)]
     pub sites: Vec<LocalSite>,
     #[serde(default = "default_db_servers")]
     pub db_servers: Vec<DbServerProfile>,
@@ -107,6 +111,8 @@ impl Default for WorkbenchConfig {
             external_paths: HashMap::new(),
             service_ports: HashMap::new(),
             active_service_versions: HashMap::new(),
+            disabled_services: Vec::new(),
+            disabled_runtimes: Vec::new(),
             sites: Vec::new(),
             db_servers: default_db_servers(),
             github_token: None,

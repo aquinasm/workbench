@@ -15,10 +15,15 @@
 		RotateCw,
 		FileCode2,
 		X,
-		ArrowUpCircle
+		ArrowUpCircle,
+		Layers,
+		EyeOff,
+		Eye,
+		CheckCircle2
 	} from 'lucide-svelte';
 
 	let selectedLogServiceId = $state<string | null>(null);
+	let expandedVersionsServiceId = $state<string | null>(null);
 	let logSourcePath = $state<string | null>(null);
 	let fetchedLogLines = $state<string[]>([]);
 	let loadingLogs = $state(false);
@@ -59,8 +64,15 @@
 		}
 	}
 
-	const runningCount = $derived(
-		wb.services.filter((s) => s.status === 'running' || s.status === 'external_running').length
+	const enabledServices = $derived(wb.services.filter((s) => !s.disabled));
+	const disabledServices = $derived(wb.services.filter((s) => s.disabled));
+
+	const managedRunningCount = $derived(
+		enabledServices.filter((s) => s.status === 'running').length
+	);
+
+	const startableCount = $derived(
+		enabledServices.filter((s) => s.installed_managed && s.status === 'stopped').length
 	);
 
 	const activeLogService = $derived(
@@ -107,7 +119,8 @@
 		<div class="flex flex-wrap items-center gap-2">
 			<button
 				type="button"
-				disabled={bulkBusy}
+				disabled={bulkBusy || startableCount === 0}
+				title={startableCount === 0 ? 'No stopped installed services to start' : `Start ${startableCount} installed service(s)`}
 				onclick={async () => {
 					bulkBusy = true;
 					await wb.startAllServices();
@@ -116,11 +129,12 @@
 				class="wb-btn-primary"
 			>
 				<Play class="h-3.5 w-3.5" />
-				Start All
+				Start All{startableCount > 0 ? ` (${startableCount})` : ''}
 			</button>
 			<button
 				type="button"
-				disabled={bulkBusy || runningCount === 0}
+				disabled={bulkBusy || managedRunningCount === 0}
+				title={managedRunningCount === 0 ? 'No running managed services to stop' : `Stop ${managedRunningCount} running service(s)`}
 				onclick={async () => {
 					bulkBusy = true;
 					await wb.stopAllServices();
@@ -129,7 +143,7 @@
 				class="wb-btn-danger"
 			>
 				<Square class="h-3.5 w-3.5" />
-				Stop All ({runningCount})
+				Stop All ({managedRunningCount})
 			</button>
 			<button
 				type="button"
@@ -145,11 +159,12 @@
 
 	<!-- Services Cards -->
 	<section class="wb-grid-services">
-		{#each wb.services as svc (svc.id)}
+		{#each enabledServices as svc (svc.id)}
 			{@const isRunning = svc.status === 'running' || svc.status === 'external_running'}
 			{@const isExtRunning = svc.status === 'external_running'}
 			{@const prog = wb.serviceProgress[svc.id]}
 			{@const canRun = svc.installed_managed || (svc.id !== 'phpmyadmin' && !!svc.host_binary)}
+			{@const versionsOpen = expandedVersionsServiceId === svc.id}
 			<div
 				class="flex flex-col justify-between rounded-[14px] p-4 space-y-4"
 				style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
@@ -304,12 +319,33 @@
 
 						<button
 							type="button"
+							title="Manage {svc.name} versions"
+							onclick={() =>
+								(expandedVersionsServiceId = versionsOpen ? null : svc.id)}
+							class="wb-btn px-2.5"
+							style="background-color: {versionsOpen ? 'var(--accent-soft)' : ''}; color: {versionsOpen ? 'var(--accent)' : ''};"
+						>
+							<Layers class="h-3.5 w-3.5" />
+						</button>
+
+						<button
+							type="button"
 							title="View service logs"
 							onclick={() => openServiceLogs(svc.id)}
 							class="wb-btn px-2.5"
 							style="background-color: {selectedLogServiceId === svc.id ? 'var(--accent-soft)' : ''}; color: {selectedLogServiceId === svc.id ? 'var(--accent)' : ''};"
 						>
 							<Terminal class="h-3.5 w-3.5" />
+						</button>
+
+						<button
+							type="button"
+							title="Disable {svc.name}"
+							disabled={!!prog}
+							onclick={() => wb.toggleServiceDisabled(svc.id, true)}
+							class="wb-btn px-2.5"
+						>
+							<EyeOff class="h-3.5 w-3.5" />
 						</button>
 
 						{#if svc.installed_managed && svc.update_available && svc.available_version && !prog}
@@ -377,9 +413,161 @@
 						{/if}
 					</div>
 				</div>
+
+				{#if versionsOpen}
+					<div
+						class="rounded-[10px] border p-3 space-y-2"
+						style="background-color: var(--bg-app); border-color: var(--border-subtle);"
+					>
+						<div class="flex items-center justify-between gap-2">
+							<span class="wb-kicker">
+								Managed Versions ({svc.installed_versions.length} installed)
+							</span>
+							<button
+								type="button"
+								onclick={() => (expandedVersionsServiceId = null)}
+								class="rounded-full p-1 transition hover:bg-[var(--bg-surface-hover)]"
+								style="color: var(--text-muted);"
+							>
+								<X class="h-3.5 w-3.5" />
+							</button>
+						</div>
+
+						{#if svc.available_versions.length === 0}
+							<p class="text-[11px]" style="color: var(--text-muted);">
+								No downloadable versions in the catalog for this platform yet. Click Refresh to sync the catalog.
+							</p>
+						{:else}
+							<div class="divide-y" style="border-color: var(--border-subtle);">
+								{#each svc.available_versions as ver (ver.version)}
+									{@const isRunningThisVer = svc.status === 'running' && ver.active}
+									<div class="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0.5 last:pb-0.5">
+										<div class="flex items-center gap-2 min-w-0">
+											<span class="font-mono text-xs font-semibold" style="color: var(--text-primary);">
+												v{ver.version}
+											</span>
+											<span
+												class="rounded-full px-1.5 py-0.5 font-mono text-[10px]"
+												style="background-color: var(--bg-elevated); color: var(--text-muted);"
+											>
+												{ver.series}
+											</span>
+											{#if ver.active}
+												<span
+													class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+													style="background-color: var(--accent-soft); color: var(--accent);"
+												>
+													<CheckCircle2 class="h-2.5 w-2.5" />
+													Active
+												</span>
+											{:else if ver.installed}
+												<span
+													class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+													style="background-color: var(--bg-elevated); color: var(--text-secondary);"
+												>
+													Installed
+												</span>
+											{:else if ver.size_hint_mb > 0}
+												<span class="font-mono text-[10.5px]" style="color: var(--text-muted);">
+													~{ver.size_hint_mb} MB
+												</span>
+											{/if}
+										</div>
+
+										<div class="flex items-center gap-1.5">
+											{#if ver.installed}
+												{#if !ver.active}
+													<button
+														type="button"
+														disabled={!!prog}
+														onclick={() => wb.switchServiceVersion(svc.id, ver.version)}
+														class="wb-btn py-1 text-[11px]"
+													>
+														Use
+													</button>
+												{/if}
+												<button
+													type="button"
+													disabled={isRunningThisVer || !!prog}
+													title={isRunningThisVer
+														? 'Stop the service before uninstalling the active version'
+														: `Uninstall ${svc.name} v${ver.version}`}
+													onclick={() => wb.uninstallService(svc.id, ver.version)}
+													class="wb-btn px-2 py-1 hover:text-[var(--danger)] disabled:opacity-40"
+												>
+													<Trash2 class="h-3 w-3" />
+												</button>
+											{:else if ver.downloadable}
+												<button
+													type="button"
+													disabled={!!prog}
+													onclick={() => wb.installService(svc.id, ver.version)}
+													class="wb-btn py-1 text-[11px]"
+												>
+													<Download class="h-3 w-3" />
+													Install
+												</button>
+											{/if}
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+
+						{#if svc.host_binary && svc.id !== 'phpmyadmin'}
+							<div
+								class="flex items-center justify-between gap-2 border-t pt-2 text-[11px]"
+								style="border-color: var(--border-subtle); color: var(--text-muted);"
+							>
+								<span class="truncate font-mono" title={svc.host_binary}>
+									Host ({svc.host_source ?? 'System'}): {svc.host_binary}
+								</span>
+								<span class="shrink-0">Fallback</span>
+							</div>
+						{/if}
+					</div>
+				{/if}
 			</div>
 		{/each}
 	</section>
+
+	{#if disabledServices.length > 0}
+		<section
+			class="rounded-[14px] p-4 space-y-3"
+			style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
+		>
+			<div class="flex items-center justify-between gap-2">
+				<span class="wb-kicker">
+					Disabled Services ({disabledServices.length})
+				</span>
+				<span class="text-[11px]" style="color: var(--text-muted);">
+					Skipped by Start All, Dashboard, and Tray
+				</span>
+			</div>
+			<div class="flex flex-wrap gap-2">
+				{#each disabledServices as svc (svc.id)}
+					<div
+						class="inline-flex items-center gap-2.5 rounded-xl px-3 py-2"
+						style="background-color: var(--bg-app);"
+					>
+						<TechIcon name={svc.id} class="h-4 w-4 opacity-60" />
+						<span class="text-xs font-medium" style="color: var(--text-secondary);">
+							{svc.name}
+						</span>
+						<button
+							type="button"
+							onclick={() => wb.toggleServiceDisabled(svc.id, false)}
+							class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-85"
+							style="background-color: var(--accent-soft); color: var(--accent);"
+						>
+							<Eye class="h-3 w-3" />
+							Enable
+						</button>
+					</div>
+				{/each}
+			</div>
+		</section>
+	{/if}
 
 	<!-- Read-only Generated Web Server Config Preview -->
 	{#if previewServer}

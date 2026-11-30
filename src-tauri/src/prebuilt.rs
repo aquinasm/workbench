@@ -382,7 +382,7 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
 
 /// Rewrites `@@HOMEBREW_PREFIX@@` / `@@HOMEBREW_CELLAR@@` placeholders in extracted configs and Mach-O headers
 /// so they point to `final_dir` (the permanent install location) rather than the temporary staging directory.
-fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) {
+fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(), String> {
     let final_str = final_dir.to_string_lossy().to_string();
 
     // 1. Rewrite text config & wrapper script placeholders in bin/, sbin/, etc/, lib/pkgconfig/
@@ -453,6 +453,18 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
+
+        let has_clt = Command::new("xcode-select")
+            .arg("-p")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_clt {
+            return Err(
+                "macOS Command Line Tools are required to relocate prebuilt binaries. Run `xcode-select --install` in Terminal and retry."
+                    .to_string(),
+            );
+        }
 
         let extract_lib_dir = extract_dir.join("lib");
         let final_lib_dir = final_dir.join("lib");
@@ -545,6 +557,71 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) {
             }
         }
     }
+
+    // 3. On Linux, patch ELF RPATH & dynamic linker for Homebrew Linux bottles when patchelf is installed
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let has_patchelf = Command::new("patchelf")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_patchelf {
+            let final_lib_dir = final_dir.join("lib");
+            let rpath = final_lib_dir.to_string_lossy().to_string();
+            for sub in ["bin", "sbin", "lib", "libexec"] {
+                let dir = extract_dir.join(sub);
+                if !dir.is_dir() {
+                    continue;
+                }
+                for entry in jwalk::WalkDir::new(&dir).max_depth(4).into_iter().flatten() {
+                    let path = entry.path();
+                    if !path.is_file() || entry.path_is_symlink() {
+                        continue;
+                    }
+                    let mut magic = [0u8; 4];
+                    let is_elf = fs::File::open(&path)
+                        .and_then(|mut f| f.read_exact(&mut magic))
+                        .is_ok()
+                        && magic == [0x7f, b'E', b'L', b'F'];
+                    if !is_elf {
+                        continue;
+                    }
+                    if let Ok(meta) = path.metadata() {
+                        let orig_mode = meta.permissions().mode();
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig_mode | 0o200));
+                    }
+                    let _ = Command::new("patchelf")
+                        .args(["--force-rpath", "--set-rpath", &rpath])
+                        .arg(&path)
+                        .output();
+                    if let Ok(interp_out) = Command::new("patchelf")
+                        .arg("--print-interpreter")
+                        .arg(&path)
+                        .output()
+                    {
+                        if interp_out.status.success() {
+                            let interp = String::from_utf8_lossy(&interp_out.stdout);
+                            if interp.contains("@@HOMEBREW_") || interp.contains("linuxbrew") {
+                                if Path::new("/lib64/ld-linux-x86-64.so.2").exists() {
+                                    let _ = Command::new("patchelf")
+                                        .args(["--set-interpreter", "/lib64/ld-linux-x86-64.so.2"])
+                                        .arg(&path)
+                                        .output();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Pure-Rust installer that resolves a prebuilt bottle and its dependencies from `formulae.brew.sh` + `ghcr.io`,
@@ -659,11 +736,9 @@ where
     on_progress(97, 0, 0);
     let ed_reloc = extract_dir.to_path_buf();
     let fd_reloc = final_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        relocate_extracted_prefix(&ed_reloc, &fd_reloc);
-    })
-    .await
-    .map_err(|e| format!("Bottle relocation task error: {}", e))?;
+    tokio::task::spawn_blocking(move || relocate_extracted_prefix(&ed_reloc, &fd_reloc))
+        .await
+        .map_err(|e| format!("Bottle relocation task error: {}", e))??;
 
     Ok(())
 }

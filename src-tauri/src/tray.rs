@@ -90,7 +90,8 @@ pub async fn build_tray_menu(
     let caddy_https_port = net.as_ref().map(|n| n.caddy_https_port).unwrap_or(8443);
     let apache_port = net.as_ref().map(|n| n.apache_port).unwrap_or(8081);
 
-    let running_count = services
+    let active_services: Vec<_> = services.iter().filter(|s| !s.disabled).collect();
+    let running_count = active_services
         .iter()
         .filter(|s| s.status == "running" || s.status == "external_running")
         .count();
@@ -115,9 +116,9 @@ pub async fn build_tray_menu(
 
     // Services submenu with live per-service start/stop toggles
     let services_sub = Submenu::with_id(app, "sub_services", "Services", true)?;
-    for svc in &services {
+    for svc in &active_services {
         let is_running = svc.status == "running" || svc.status == "external_running";
-        let can_run = svc.installed_managed || svc.host_binary.is_some();
+        let can_run = svc.installed_managed || (svc.id != "phpmyadmin" && svc.host_binary.is_some());
         let dot = if is_running { "●" } else { "○" };
         let action = if is_running {
             "Stop"

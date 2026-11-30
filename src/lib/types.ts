@@ -44,6 +44,8 @@ export interface WorkbenchConfig {
 	defaults?: Record<string, string>;
 	service_ports?: Record<string, number>;
 	active_service_versions?: Record<string, string>;
+	disabled_services?: string[];
+	disabled_runtimes?: string[];
 	sites?: LocalSite[];
 	db_servers?: DbServerProfile[];
 	github_token?: string | null;
@@ -243,6 +245,15 @@ export interface ShimSyncReport {
 	shims_created: string[];
 }
 
+export interface ServiceAvailableVersion {
+	version: string;
+	series: string;
+	size_hint_mb: number;
+	installed: boolean;
+	active: boolean;
+	downloadable: boolean;
+}
+
 export interface ServiceStatusInfo {
 	id: string;
 	name: string;
@@ -251,8 +262,10 @@ export interface ServiceStatusInfo {
 	port: number;
 	status: 'running' | 'stopped' | 'external_running' | string;
 	pid: number | null;
+	disabled: boolean;
 	installed_managed: boolean;
 	installed_versions: string[];
+	available_versions: ServiceAvailableVersion[];
 	active_version: string | null;
 	available_version: string | null;
 	update_available: boolean;

@@ -198,15 +198,29 @@ impl Drop for TempMysqlDefaultsFile {
 }
 
 fn find_cli_binary(managed_names: &[&str], host_names: &[&str]) -> Option<PathBuf> {
-    // 1. Check Workbench-managed MariaDB installs first
+    // 1. Check active Workbench-managed MariaDB version first, then highest installed version
     let mariadb_root = workbench_home().join("runtimes/services/mariadb");
-    if let Ok(entries) = fs::read_dir(&mariadb_root) {
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                continue;
-            }
+    if let Ok(cfg) = load_config() {
+        if let Some(active) = cfg.active_service_versions.get("mariadb") {
+            let active_dir = mariadb_root.join(active);
             for name in managed_names {
-                let candidate = entry.path().join("bin").join(name);
+                let candidate = active_dir.join("bin").join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&mariadb_root) {
+        let mut dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+            .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+            .collect();
+        dirs.sort_by(|a, b| crate::manifests::compare_semver(&b.0, &a.0));
+        for (_, dir) in dirs {
+            for name in managed_names {
+                let candidate = dir.join("bin").join(name);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
@@ -249,6 +263,16 @@ fn build_base_args(server: &DbServerProfile) -> Vec<String> {
         format!("--user={}", server.username),
         "--protocol=TCP".to_string(),
         "--connect-timeout=10".to_string(),
+    ]
+}
+
+/// Base connection args for `mariadb-dump` / `mysqldump` (which do not accept `--connect-timeout`).
+fn build_dump_base_args(server: &DbServerProfile) -> Vec<String> {
+    vec![
+        format!("--host={}", server.host),
+        format!("--port={}", server.port),
+        format!("--user={}", server.username),
+        "--protocol=TCP".to_string(),
     ]
 }
 
@@ -771,7 +795,7 @@ fn run_dump_to_file(
     if let Some(ref cf) = _creds_file {
         cmd.arg(cf.arg());
     }
-    cmd.args(build_base_args(server))
+    cmd.args(build_dump_base_args(server))
         .args([
             "--single-transaction",
             "--quick",
@@ -1200,6 +1224,8 @@ fn run_import_from_file(
                 || l.contains("ERROR 2003")
                 || l.contains("ERROR 1045")
                 || l.contains("ERROR 1049")
+                || l.contains("unknown variable")
+                || l.contains("unknown option")
         });
         if is_fatal_conn || copy_res.is_err() {
             let msg = if real_errors.is_empty() {
@@ -1496,5 +1522,27 @@ mod tests {
         assert!(!lossy.contains("GTID_PURGED"));
         assert!(lossy.contains("utf8mb4_unicode_ci"));
         assert!(output.windows(3).any(|w| w == [0xff, 0xfe, 0x80]));
+    }
+
+    #[test]
+    fn dump_base_args_omits_connect_timeout_for_mariadb_dump() {
+        let srv = DbServerProfile {
+            id: "local-mariadb".to_string(),
+            name: "Local MariaDB".to_string(),
+            engine: "mariadb".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3306,
+            username: "root".to_string(),
+            password: String::new(),
+        };
+        let client_args = build_base_args(&srv);
+        assert!(client_args.iter().any(|a| a.starts_with("--connect-timeout=")));
+
+        let dump_args = build_dump_base_args(&srv);
+        assert!(!dump_args.iter().any(|a| a.starts_with("--connect-timeout")));
+        assert!(dump_args.contains(&"--protocol=TCP".to_string()));
+        assert!(dump_args.contains(&"--host=127.0.0.1".to_string()));
+        assert!(dump_args.contains(&"--port=3306".to_string()));
+        assert!(dump_args.contains(&"--user=root".to_string()));
     }
 }

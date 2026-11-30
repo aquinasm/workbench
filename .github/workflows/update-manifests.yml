@@ -3,10 +3,20 @@ name: Update Signed Remote Manifests
 on:
   schedule:
     - cron: '0 3 * * *' # Daily at 03:00 UTC
+  push:
+    branches:
+      - main
+    paths:
+      - 'manifests/**'
+      - 'scripts/update-manifests.mjs'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: update-manifests
+  cancel-in-progress: false
 
 jobs:
   update-manifests:
@@ -20,11 +30,20 @@ jobs:
         with:
           node-version: 'lts/*'
 
+      - name: Fetch existing published manifests for change detection
+        run: |
+          mkdir -p prev-manifests
+          if git ls-remote --exit-code --heads origin manifests >/dev/null 2>&1; then
+            git fetch origin manifests
+            git show origin/manifests:runtimes.json > prev-manifests/runtimes.json 2>/dev/null || rm -f prev-manifests/runtimes.json
+            git show origin/manifests:services.json > prev-manifests/services.json 2>/dev/null || rm -f prev-manifests/services.json
+          fi
+
       - name: Refresh & sign manifests
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.MANIFEST_SIGNING_PRIVATE_KEY }}
-        run: node scripts/update-manifests.mjs --out-dir dist-manifests
+        run: node scripts/update-manifests.mjs --out-dir dist-manifests --compare-dir prev-manifests
 
       - name: Publish to manifests branch
         run: |
@@ -41,7 +60,7 @@ jobs:
           cp dist-manifests/services.json ./services.json
           [ -f dist-manifests/runtimes.json.sig ] && cp dist-manifests/runtimes.json.sig ./runtimes.json.sig
           [ -f dist-manifests/services.json.sig ] && cp dist-manifests/services.json.sig ./services.json.sig
-          rm -rf dist-manifests
+          rm -rf dist-manifests prev-manifests
           git add runtimes.json services.json
           [ -f runtimes.json.sig ] && git add runtimes.json.sig
           [ -f services.json.sig ] && git add services.json.sig

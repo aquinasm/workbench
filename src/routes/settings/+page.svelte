@@ -2,6 +2,7 @@
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+	import TechIcon from '$lib/components/TechIcon.svelte';
 	import type { DeleteMode, UninstallReport } from '$lib/types';
 	import {
 		FolderPlus,
@@ -16,8 +17,25 @@
 		Sun,
 		Moon,
 		Monitor,
-		SlidersHorizontal
+		SlidersHorizontal,
+		Layers
 	} from 'lucide-svelte';
+
+	const allServicesMeta = [
+		{ id: 'caddy', label: 'Caddy' },
+		{ id: 'apache', label: 'Apache HTTP' },
+		{ id: 'mariadb', label: 'MariaDB' },
+		{ id: 'redis', label: 'Redis' },
+		{ id: 'phpmyadmin', label: 'phpMyAdmin' }
+	] as const;
+
+	const allRuntimesMeta = [
+		{ id: 'php', label: 'PHP' },
+		{ id: 'node', label: 'Node.js & npm' },
+		{ id: 'composer', label: 'Composer' },
+		{ id: 'flutter', label: 'Flutter & Dart' },
+		{ id: 'rust', label: 'Rust (rustup)' }
+	] as const;
 
 	let uninstallConfirmOpen = $state(false);
 	let uninstallReport = $state<UninstallReport | null>(null);
@@ -432,6 +450,80 @@
 			</div>
 		</section>
 	</div>
+
+	<!-- Enabled Services & Runtimes -->
+	<section class="rounded-2xl p-5 space-y-4" style="background-color: var(--bg-surface);">
+		<div class="flex items-center gap-3">
+			<div
+				class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+				style="background-color: var(--accent-soft); color: var(--accent);"
+			>
+				<Layers class="h-4 w-4" />
+			</div>
+			<div>
+				<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
+					Enabled Services & Runtimes
+				</h2>
+				<p class="text-xs" style="color: var(--text-muted);">
+					Disable services or runtimes you don't use to hide them from Dashboard, Services, Runtimes, Tray, and Start All.
+				</p>
+			</div>
+		</div>
+
+		<div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+			<div class="space-y-2">
+				<span class="block wb-kicker">Services</span>
+				<div class="space-y-1.5">
+					{#each allServicesMeta as svc (svc.id)}
+						{@const disabled = wb.isServiceDisabled(svc.id)}
+						<label
+							class="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 transition hover:opacity-90"
+							style="background-color: var(--bg-app);"
+						>
+							<span class="flex items-center gap-2.5 text-xs font-medium" style="color: {disabled ? 'var(--text-muted)' : 'var(--text-primary)'};">
+								<TechIcon name={svc.id} class="h-4 w-4 {disabled ? 'opacity-50' : ''}" />
+								{svc.label}
+							</span>
+							<input
+								type="checkbox"
+								checked={!disabled}
+								onchange={(e) =>
+									wb.toggleServiceDisabled(svc.id, !(e.currentTarget as HTMLInputElement).checked)}
+								aria-label="Enable {svc.label}"
+								class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+							/>
+						</label>
+					{/each}
+				</div>
+			</div>
+
+			<div class="space-y-2">
+				<span class="block wb-kicker">Runtimes</span>
+				<div class="space-y-1.5">
+					{#each allRuntimesMeta as rt (rt.id)}
+						{@const disabled = wb.isRuntimeDisabled(rt.id)}
+						<label
+							class="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 transition hover:opacity-90"
+							style="background-color: var(--bg-app);"
+						>
+							<span class="flex items-center gap-2.5 text-xs font-medium" style="color: {disabled ? 'var(--text-muted)' : 'var(--text-primary)'};">
+								<TechIcon name={rt.id} class="h-4 w-4 {disabled ? 'opacity-50' : ''}" />
+								{rt.label}
+							</span>
+							<input
+								type="checkbox"
+								checked={!disabled}
+								onchange={(e) =>
+									wb.toggleRuntimeDisabled(rt.id, !(e.currentTarget as HTMLInputElement).checked)}
+								aria-label="Enable {rt.label}"
+								class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+							/>
+						</label>
+					{/each}
+				</div>
+			</div>
+		</div>
+	</section>
 
 	<!-- Clean Uninstall -->
 	<section

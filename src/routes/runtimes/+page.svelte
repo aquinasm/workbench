@@ -14,7 +14,9 @@
 		CheckCircle2,
 		HardDrive,
 		SlidersHorizontal,
-		FolderOpen
+		FolderOpen,
+		EyeOff,
+		Eye
 	} from 'lucide-svelte';
 
 	type TabKey = 'php' | 'node' | 'composer' | 'flutter' | 'rust';
@@ -28,11 +30,26 @@
 		{ key: 'rust', label: 'Rust (rustup)' }
 	];
 
+	const disabledRuntimeSet = $derived(new Set(wb.config.disabled_runtimes ?? []));
+	const enabledTabs = $derived(tabs.filter((t) => !disabledRuntimeSet.has(t.key)));
+	const disabledTabs = $derived(tabs.filter((t) => disabledRuntimeSet.has(t.key)));
+	const activeTabInfo = $derived(enabledTabs.find((t) => t.key === activeTab) ?? null);
+
+	$effect(() => {
+		if (disabledRuntimeSet.has(activeTab) && enabledTabs.length > 0) {
+			activeTab = enabledTabs[0].key;
+		}
+	});
+
 	const filteredRuntimes = $derived(wb.runtimes.filter((r) => r.tool === activeTab));
 	const totalRuntimeDisk = $derived(
-		wb.runtimes.reduce((sum, r) => sum + (r.installed ? r.disk_bytes : 0), 0)
+		wb.runtimes
+			.filter((r) => !disabledRuntimeSet.has(r.tool))
+			.reduce((sum, r) => sum + (r.installed ? r.disk_bytes : 0), 0)
 	);
-	const installedCount = $derived(wb.runtimes.filter((r) => r.installed).length);
+	const installedCount = $derived(
+		wb.runtimes.filter((r) => r.installed && !disabledRuntimeSet.has(r.tool)).length
+	);
 
 	let pendingUninstall = $state<{ tool: string; version: string; bytes: number } | null>(null);
 	let confirmUninstallOpen = $state(false);
@@ -222,7 +239,7 @@
 		</div>
 
 		<div class="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-			{#each ['php', 'node', 'composer', 'flutter'] as tool}
+			{#each ['php', 'node', 'composer', 'flutter'].filter((t) => !disabledRuntimeSet.has(t)) as tool}
 				{@const installed = wb.runtimes.filter((r) => r.tool === tool && r.installed)}
 				{@const currentDefault = installed.find((r) => r.is_default)?.version ?? ''}
 				<label class="space-y-1">
@@ -254,67 +271,90 @@
 				</label>
 			{/each}
 
-			<label class="space-y-1">
-				<span class="block text-[11px] font-medium uppercase" style="color: var(--text-secondary);">
-					rust
-				</span>
-				<select
-					disabled={!wb.rustup.available || wb.rustup.toolchains.length === 0 || rustupBusy}
-					value={wb.rustup.toolchains.find((t) => t.is_default)?.name ?? ''}
-					onchange={(e) => {
-						const v = (e.currentTarget as HTMLSelectElement).value;
-						if (v) setRustDefault(v);
-					}}
-					class="w-full rounded-lg border px-2 py-1.5 font-mono text-xs disabled:opacity-45"
-					style="background-color: var(--bg-app); border-color: var(--border-subtle); color: var(--text-primary);"
-				>
-					{#if !wb.rustup.available || wb.rustup.toolchains.length === 0}
-						<option value="">No rustup</option>
-					{:else}
-						{#each wb.rustup.toolchains as tc}
-							<option value={tc.name}>{tc.name}</option>
-						{/each}
-					{/if}
-				</select>
-			</label>
+			{#if !disabledRuntimeSet.has('rust')}
+				<label class="space-y-1">
+					<span class="block text-[11px] font-medium uppercase" style="color: var(--text-secondary);">
+						rust
+					</span>
+					<select
+						disabled={!wb.rustup.available || wb.rustup.toolchains.length === 0 || rustupBusy}
+						value={wb.rustup.toolchains.find((t) => t.is_default)?.name ?? ''}
+						onchange={(e) => {
+							const v = (e.currentTarget as HTMLSelectElement).value;
+							if (v) setRustDefault(v);
+						}}
+						class="w-full rounded-lg border px-2 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background-color: var(--bg-app); border-color: var(--border-subtle); color: var(--text-primary);"
+					>
+						{#if !wb.rustup.available || wb.rustup.toolchains.length === 0}
+							<option value="">No rustup</option>
+						{:else}
+							{#each wb.rustup.toolchains as tc}
+								<option value={tc.name}>{tc.name}</option>
+							{/each}
+						{/if}
+					</select>
+				</label>
+			{/if}
 		</div>
 	</section>
 
-	<!-- Segmented Tabs -->
-	<div
-		class="inline-flex flex-wrap gap-1 rounded-xl border p-1"
-		style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
-	>
-		{#each tabs as tab}
-			{@const isActive = activeTab === tab.key}
-			{@const count =
-				tab.key === 'rust'
-					? wb.rustup.toolchains.length
-					: wb.runtimes.filter((r) => r.tool === tab.key && r.installed).length}
+	<!-- Segmented Tabs + Disable Current Runtime -->
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div
+			class="inline-flex flex-wrap gap-1 rounded-xl border p-1"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
+		>
+			{#each enabledTabs as tab}
+				{@const isActive = activeTab === tab.key}
+				{@const count =
+					tab.key === 'rust'
+						? wb.rustup.toolchains.length
+						: wb.runtimes.filter((r) => r.tool === tab.key && r.installed).length}
+				<button
+					type="button"
+					onclick={() => (activeTab = tab.key)}
+					class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition"
+					style="
+						background-color: {isActive ? 'var(--accent-soft)' : 'transparent'};
+						color: {isActive ? 'var(--accent)' : 'var(--text-secondary)'};
+					"
+				>
+					<TechIcon name={tab.key} class="h-3.5 w-3.5" />
+					<span>{tab.label}</span>
+					{#if count > 0}
+						<span
+							class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+							style="background-color: var(--bg-app); color: var(--text-primary);"
+						>
+							{count}
+						</span>
+					{/if}
+				</button>
+			{/each}
+		</div>
+
+		{#if activeTabInfo}
 			<button
 				type="button"
-				onclick={() => (activeTab = tab.key)}
-				class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition"
-				style="
-					background-color: {isActive ? 'var(--accent-soft)' : 'transparent'};
-					color: {isActive ? 'var(--accent)' : 'var(--text-secondary)'};
-				"
+				onclick={() => wb.toggleRuntimeDisabled(activeTabInfo.key, true)}
+				title="Hide {activeTabInfo.label} from Runtimes and Dashboard"
+				class="wb-btn text-xs"
 			>
-				<TechIcon name={tab.key} class="h-3.5 w-3.5" />
-				<span>{tab.label}</span>
-				{#if count > 0}
-					<span
-						class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-						style="background-color: var(--bg-app); color: var(--text-primary);"
-					>
-						{count}
-					</span>
-				{/if}
+				<EyeOff class="h-3.5 w-3.5" />
+				Disable {activeTabInfo.label}
 			</button>
-		{/each}
+		{/if}
 	</div>
 
-	{#if activeTab === 'rust'}
+	{#if enabledTabs.length === 0}
+		<div
+			class="rounded-xl border p-6 text-center text-xs"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-muted);"
+		>
+			All runtimes are currently disabled. Re-enable any runtime below.
+		</div>
+	{:else if activeTab === 'rust'}
 		<section
 			class="rounded-xl border p-5 space-y-4"
 			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
@@ -712,6 +752,44 @@
 				</div>
 			{/each}
 		</div>
+	{/if}
+
+	{#if disabledTabs.length > 0}
+		<section
+			class="rounded-xl border p-4 space-y-3"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
+		>
+			<div class="flex items-center justify-between gap-2">
+				<span class="wb-kicker">
+					Disabled Runtimes ({disabledTabs.length})
+				</span>
+				<span class="text-[11px]" style="color: var(--text-muted);">
+					Hidden from Runtimes and Dashboard
+				</span>
+			</div>
+			<div class="flex flex-wrap gap-2">
+				{#each disabledTabs as tab (tab.key)}
+					<div
+						class="inline-flex items-center gap-2.5 rounded-xl px-3 py-2"
+						style="background-color: var(--bg-app);"
+					>
+						<TechIcon name={tab.key} class="h-4 w-4 opacity-60" />
+						<span class="text-xs font-medium" style="color: var(--text-secondary);">
+							{tab.label}
+						</span>
+						<button
+							type="button"
+							onclick={() => wb.toggleRuntimeDisabled(tab.key, false)}
+							class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-85"
+							style="background-color: var(--accent-soft); color: var(--accent);"
+						>
+							<Eye class="h-3 w-3" />
+							Enable
+						</button>
+					</div>
+				{/each}
+			</div>
+		</section>
 	{/if}
 </div>
 

@@ -40,7 +40,9 @@
 	];
 
 	const runningServicesCount = $derived(
-		wb.services.filter((s) => s.status === 'running' || s.status === 'external_running').length
+		wb.services.filter(
+			(s) => !s.disabled && (s.status === 'running' || s.status === 'external_running')
+		).length
 	);
 
 	let osPrefersLight = $state(false);

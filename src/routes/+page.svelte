@@ -118,21 +118,27 @@
 	const rxPaths = $derived(buildGraphPaths(rxHistory, netPeak));
 	const txPaths = $derived(buildGraphPaths(txHistory, netPeak));
 
+	const enabledServices = $derived(wb.services.filter((s) => !s.disabled));
 	const runningServices = $derived(
-		wb.services.filter((s) => s.status === 'running' || s.status === 'external_running')
+		enabledServices.filter((s) => s.status === 'running' || s.status === 'external_running')
 	);
 	const sortedServices = $derived(
-		[...wb.services].sort((a, b) => {
+		[...enabledServices].sort((a, b) => {
 			const aRun = a.status === 'running' || a.status === 'external_running' ? 0 : 1;
 			const bRun = b.status === 'running' || b.status === 'external_running' ? 0 : 1;
 			return aRun - bRun;
 		})
 	);
-	const installedRuntimes = $derived(wb.runtimes.filter((r) => r.installed));
+	const disabledRuntimeSet = $derived(new Set(wb.config.disabled_runtimes ?? []));
+	const installedRuntimes = $derived(
+		wb.runtimes.filter((r) => r.installed && !disabledRuntimeSet.has(r.tool))
+	);
 	const totalCacheBytes = $derived(wb.caches.reduce((sum, c) => sum + c.size_bytes, 0));
 
 	const activeDefaults = $derived.by(() => {
-		const tools = ['php', 'node', 'composer', 'flutter'];
+		const tools = ['php', 'node', 'composer', 'flutter'].filter(
+			(t) => !disabledRuntimeSet.has(t)
+		);
 		const list = tools.map((tool) => {
 			const def =
 				installedRuntimes.find((r) => r.tool === tool && r.is_default) ??
@@ -143,12 +149,14 @@
 				isExternal: def?.is_external ?? false
 			};
 		});
-		const rustDef = wb.rustup.toolchains.find((t) => t.is_default) ?? wb.rustup.toolchains[0];
-		list.push({
-			tool: 'rust',
-			version: rustDef ? rustDef.name.split('-')[0] : null,
-			isExternal: false
-		});
+		if (!disabledRuntimeSet.has('rust')) {
+			const rustDef = wb.rustup.toolchains.find((t) => t.is_default) ?? wb.rustup.toolchains[0];
+			list.push({
+				tool: 'rust',
+				version: rustDef ? rustDef.name.split('-')[0] : null,
+				isExternal: false
+			});
+		}
 		return list;
 	});
 

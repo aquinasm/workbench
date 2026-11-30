@@ -29,6 +29,16 @@ use tokio::sync::Mutex;
 const MAX_LOG_LINES: usize = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAvailableVersion {
+    pub version: String,
+    pub series: String,
+    pub size_hint_mb: u64,
+    pub installed: bool,
+    pub active: bool,
+    pub downloadable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatusInfo {
     pub id: String,
     pub name: String,
@@ -37,8 +47,10 @@ pub struct ServiceStatusInfo {
     pub port: u16,
     pub status: String, // "running" | "stopped" | "external_running"
     pub pid: Option<u32>,
+    pub disabled: bool,
     pub installed_managed: bool,
     pub installed_versions: Vec<String>,
+    pub available_versions: Vec<ServiceAvailableVersion>,
     pub active_version: Option<String>,
     pub available_version: Option<String>,
     pub update_available: bool,
@@ -394,10 +406,49 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
             .par_iter()
             .map(|meta| {
                 let id = meta.id;
+                let disabled = cfg.disabled_services.iter().any(|d| d == id);
                 let manifest_entry = find_manifest_service_entry(&manifest, id, None);
                 let installed_versions = list_installed_service_versions(id);
                 let active_version = resolve_active_service_version(id, &cfg, &installed_versions);
                 let installed_managed = active_version.is_some();
+
+                let mut versions_map: HashMap<String, ServiceAvailableVersion> = HashMap::new();
+                for m in manifest.services.iter().filter(|s| s.id == id) {
+                    let dl = m.targets.contains_key(platform);
+                    let is_inst = installed_versions.iter().any(|v| v == &m.version);
+                    if !dl && !is_inst {
+                        continue;
+                    }
+                    versions_map.insert(
+                        m.version.clone(),
+                        ServiceAvailableVersion {
+                            version: m.version.clone(),
+                            series: m
+                                .series
+                                .clone()
+                                .unwrap_or_else(|| series_of(id, &m.version)),
+                            size_hint_mb: m.size_hint_mb,
+                            installed: is_inst,
+                            active: active_version.as_deref() == Some(m.version.as_str()),
+                            downloadable: dl,
+                        },
+                    );
+                }
+                for ver in &installed_versions {
+                    versions_map
+                        .entry(ver.clone())
+                        .or_insert_with(|| ServiceAvailableVersion {
+                            version: ver.clone(),
+                            series: series_of(id, ver),
+                            size_hint_mb: 0,
+                            installed: true,
+                            active: active_version.as_deref() == Some(ver.as_str()),
+                            downloadable: false,
+                        });
+                }
+                let mut available_versions: Vec<ServiceAvailableVersion> =
+                    versions_map.into_values().collect();
+                available_versions.sort_by(|a, b| compare_semver(&b.version, &a.version));
 
                 let disk_bytes: u64 = installed_versions
                     .iter()
@@ -412,6 +463,7 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
 
                 let (status, pid) = match running_pids.get(id) {
                     Some(&r_pid) => ("running".to_string(), r_pid),
+                    None if disabled => ("stopped".to_string(), None),
                     None => match find_external_service_pid(id, port)
                         .filter(|p| *p == 0 || !supervised_pid_set.contains(p))
                     {
@@ -484,8 +536,10 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
                     port,
                     status,
                     pid,
+                    disabled,
                     installed_managed,
                     installed_versions,
+                    available_versions,
                     active_version,
                     available_version,
                     update_available,
@@ -1141,6 +1195,26 @@ pub fn validate_local_site(site: &LocalSite) -> Result<(), String> {
     Ok(())
 }
 
+/// Normalizes a filesystem path for quoted config directives (Caddyfile, Apache, Redis),
+/// converting Windows backslashes to forward slashes so they are never treated as escape sequences.
+fn config_path_str(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(target_os = "linux")]
+fn apply_managed_linux_ld_path(cmd: &mut Command, install_dir: &Path) {
+    let lib_dir = install_dir.join("lib");
+    if lib_dir.is_dir() {
+        let mut parts = vec![lib_dir.to_string_lossy().to_string()];
+        if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+            if !existing.trim().is_empty() {
+                parts.push(existing);
+            }
+        }
+        cmd.env("LD_LIBRARY_PATH", parts.join(":"));
+    }
+}
+
 fn escape_php_single_quoted(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('\'', "\\'")
@@ -1557,7 +1631,7 @@ fn write_caddy_site_body(
             Some(sub) if !sub.trim().is_empty() => Path::new(&site.project_path).join(sub),
             _ => Path::new(&site.project_path).to_path_buf(),
         };
-        out.push_str(&format!("\troot * \"{}\"\n", root.display()));
+        out.push_str(&format!("\troot * \"{}\"\n", config_path_str(&root)));
         out.push_str("\tfile_server\n");
     }
 }
@@ -1612,7 +1686,7 @@ pub fn generate_apache_conf_for_runtime(
         for (sym, file) in mpm_candidates {
             let p = mod_dir.join(file);
             if p.is_file() {
-                out.push_str(&format!("LoadModule {} \"{}\"\n", sym, p.display()));
+                out.push_str(&format!("LoadModule {} \"{}\"\n", sym, config_path_str(&p)));
                 break;
             }
         }
@@ -1628,16 +1702,22 @@ pub fn generate_apache_conf_for_runtime(
         ] {
             let p = mod_dir.join(file);
             if p.is_file() {
-                out.push_str(&format!("LoadModule {} \"{}\"\n", sym, p.display()));
+                out.push_str(&format!("LoadModule {} \"{}\"\n", sym, config_path_str(&p)));
             }
         }
         out.push('\n');
     }
 
     if let Some(dd) = data_dir {
-        out.push_str(&format!("PidFile \"{}\"\n", dd.join("httpd.pid").display()));
-        out.push_str(&format!("ErrorLog \"{}\"\n", dd.join("error.log").display()));
-        out.push_str(&format!("DocumentRoot \"{}\"\n", dd.display()));
+        out.push_str(&format!(
+            "PidFile \"{}\"\n",
+            config_path_str(&dd.join("httpd.pid"))
+        ));
+        out.push_str(&format!(
+            "ErrorLog \"{}\"\n",
+            config_path_str(&dd.join("error.log"))
+        ));
+        out.push_str(&format!("DocumentRoot \"{}\"\n", config_path_str(dd)));
         // Ensure mod_mime has a valid TypesConfig even when /opt/homebrew/etc/httpd/mime.types is absent
         let mime_path = dd.join("mime.types");
         if !mime_path.is_file() {
@@ -1646,7 +1726,7 @@ pub fn generate_apache_conf_for_runtime(
                 "text/html html htm\ntext/css css\ntext/javascript js mjs\napplication/json json\nimage/svg+xml svg\nimage/png png\nimage/jpeg jpg jpeg\nimage/webp webp\nimage/x-icon ico\nfont/woff2 woff2\nfont/woff woff\napplication/pdf pdf\n",
             );
         }
-        out.push_str(&format!("TypesConfig \"{}\"\n", mime_path.display()));
+        out.push_str(&format!("TypesConfig \"{}\"\n", config_path_str(&mime_path)));
     }
 
     out.push_str(&format!("Listen {}:{}\n", bind_addr, port));
@@ -1674,8 +1754,8 @@ pub fn generate_apache_conf_for_runtime(
         };
         out.push_str(&format!("<VirtualHost {}:{}>\n", vhost_addr, port));
         out.push_str(&format!("    ServerName {}\n", site.domain));
-        out.push_str(&format!("    DocumentRoot \"{}\"\n", root.display()));
-        out.push_str(&format!("    <Directory \"{}\">\n", root.display()));
+        out.push_str(&format!("    DocumentRoot \"{}\"\n", config_path_str(&root)));
+        out.push_str(&format!("    <Directory \"{}\">\n", config_path_str(&root)));
         out.push_str("        AllowOverride All\n");
         out.push_str("        Require all granted\n");
         out.push_str("    </Directory>\n");
@@ -1761,6 +1841,12 @@ pub async fn start_service(
     } else {
         load_config()?
     };
+    if cfg.disabled_services.iter().any(|d| d == service_id) {
+        return Err(format!(
+            "{} is disabled. Enable it in Services or Settings first.",
+            meta.name
+        ));
+    }
     let port = override_port
         .or_else(|| cfg.service_ports.get(service_id).copied())
         .unwrap_or(meta.default_port);
@@ -1843,9 +1929,15 @@ pub async fn start_service(
             c
         }
         "redis" => {
-            let bin = active_ver
+            let managed_bin = active_ver
                 .as_deref()
-                .and_then(|v| managed_binary_for_service("redis", v))
+                .and_then(|v| managed_binary_for_service("redis", v));
+            #[cfg(target_os = "linux")]
+            let managed_install = managed_bin
+                .as_ref()
+                .and(active_ver.as_deref())
+                .map(|v| service_install_dir("redis", v));
+            let bin = managed_bin
                 .or_else(|| host_binary_for_service("redis").map(PathBuf::from))
                 .ok_or_else(|| {
                     "Redis binary not found. Install Redis via Workbench or Homebrew/apt."
@@ -1857,11 +1949,15 @@ pub async fn start_service(
                 format!(
                     "bind 127.0.0.1\nport {}\ndir \"{}\"\nappendonly no\nsave \"\"\n",
                     port,
-                    data_dir.display()
+                    config_path_str(&data_dir)
                 ),
             )
             .map_err(|e| format!("Failed writing redis.conf: {}", e))?;
             let mut c = Command::new(bin);
+            #[cfg(target_os = "linux")]
+            if let Some(ref dir) = managed_install {
+                apply_managed_linux_ld_path(&mut c, dir);
+            }
             c.arg(&conf);
             c
         }
@@ -1916,13 +2012,21 @@ pub async fn start_service(
                             use std::os::windows::process::CommandExt;
                             init_cmd.creation_flags(0x08000000);
                         }
-                        if let Some(ref base) = base_clone {
-                            init_cmd.arg(format!("--basedir={}", base.display()));
+                        #[cfg(target_os = "windows")]
+                        {
+                            let _ = &base_clone;
+                            init_cmd.arg(format!("--datadir={}", data_clone.display()));
                         }
-                        init_cmd
-                            .arg(format!("--datadir={}", data_clone.display()))
-                            .arg("--auth-root-authentication-method=normal")
-                            .arg("--skip-test-db");
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            if let Some(ref base) = base_clone {
+                                init_cmd.arg(format!("--basedir={}", base.display()));
+                            }
+                            init_cmd
+                                .arg(format!("--datadir={}", data_clone.display()))
+                                .arg("--auth-root-authentication-method=normal")
+                                .arg("--skip-test-db");
+                        }
                         init_cmd.output()
                     })
                     .await
@@ -1976,19 +2080,28 @@ pub async fn start_service(
             let mut c = Command::new(bin);
             if let Some(ref base) = managed_basedir {
                 c.arg(format!("--basedir={}", base.display()));
+                #[cfg(target_os = "linux")]
+                apply_managed_linux_ld_path(&mut c, base);
             }
             c.arg(format!("--datadir={}", data_dir.display()))
                 .arg(format!("--port={}", port))
                 .arg("--bind-address=127.0.0.1")
-                .arg(format!("--socket={}", data_dir.join("mariadb.sock").display()))
                 .arg(format!("--pid-file={}", data_dir.join("mariadb.pid").display()))
                 .arg("--console");
+            #[cfg(unix)]
+            c.arg(format!("--socket={}", data_dir.join("mariadb.sock").display()));
             c
         }
         "apache" => {
-            let bin = active_ver
+            let managed_bin = active_ver
                 .as_deref()
-                .and_then(|v| managed_binary_for_service("apache", v))
+                .and_then(|v| managed_binary_for_service("apache", v));
+            #[cfg(target_os = "linux")]
+            let managed_install = managed_bin
+                .as_ref()
+                .and(active_ver.as_deref())
+                .map(|v| service_install_dir("apache", v));
+            let bin = managed_bin
                 .or_else(|| host_binary_for_service("apache").map(PathBuf::from))
                 .ok_or_else(|| {
                     "Apache (httpd) not found on this machine. Install via Homebrew/apt or use Caddy."
@@ -2018,6 +2131,10 @@ pub async fn start_service(
             )
             .map_err(|e| format!("Failed writing Apache config: {}", e))?;
             let mut c = Command::new(bin);
+            #[cfg(target_os = "linux")]
+            if let Some(ref dir) = managed_install {
+                apply_managed_linux_ld_path(&mut c, dir);
+            }
             c.args(["-D", "FOREGROUND", "-f"]).arg(&conf);
             c
         }
@@ -2170,7 +2287,7 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
                 use std::os::windows::process::CommandExt;
                 let mut cmd = std::process::Command::new("taskkill");
                 cmd.creation_flags(0x08000000);
-                let _ = cmd.args(["/PID", &pid.to_string()]).status();
+                let _ = cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status();
             }
         }
 
@@ -2206,6 +2323,13 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
                 let _ = std::process::Command::new("kill")
                     .args(["-TERM", &ext_pid.to_string()])
                     .status();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("taskkill");
+                cmd.creation_flags(0x08000000);
+                let _ = cmd.args(["/PID", &ext_pid.to_string(), "/T", "/F"]).status();
             }
             let mut guard = sup.lock().await;
             guard.push_log(
@@ -2287,12 +2411,10 @@ pub async fn start_all_services(
     let mut errors = Vec::new();
 
     for svc in services {
-        if svc.status == "running" {
+        if svc.disabled || !svc.installed_managed {
             continue;
         }
-        let can_run =
-            svc.installed_managed || (svc.id != "phpmyadmin" && svc.host_binary.is_some());
-        if !can_run {
+        if svc.status == "running" || svc.status == "external_running" {
             continue;
         }
         match start_service(app, sup, &svc.id, None).await {
@@ -2672,7 +2794,7 @@ fn is_portless_routing_active(caddy_port: u16) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new("/etc/workbench-portless").is_file()
+        Path::new("/run/workbench-portless").is_file()
     }
     #[cfg(target_os = "windows")]
     {
@@ -2944,7 +3066,7 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
         let script_path =
             tmp_dir.join(format!(".dns-sync-{}-{}.sh", std::process::id(), unique_ts));
         let sh_body = format!(
-            "#!/bin/sh\nset -e\nHOSTS_SRC=\"$1\"\ncp \"$HOSTS_SRC\" /etc/hosts\nchmod 644 /etc/hosts\nif command -v iptables >/dev/null 2>&1; then\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp}\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp}\n  if command -v ip6tables >/dev/null 2>&1; then\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || true\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || true\n  fi\n  touch /etc/workbench-portless\nfi\n",
+            "#!/bin/sh\nset -e\nHOSTS_SRC=\"$1\"\ncp \"$HOSTS_SRC\" /etc/hosts\nchmod 644 /etc/hosts\nif command -v iptables >/dev/null 2>&1; then\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp}\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp}\n  if command -v ip6tables >/dev/null 2>&1; then\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || true\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || true\n  fi\n  touch /run/workbench-portless\nfi\n",
             cp = caddy_port,
             chp = caddy_https_port,
         );

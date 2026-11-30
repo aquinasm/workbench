@@ -6,7 +6,7 @@
  *
  * Usage:
  *   node scripts/update-manifests.mjs --keygen
- *   MANIFEST_SIGNING_PRIVATE_KEY="<base64-pkcs8-der>" node scripts/update-manifests.mjs --out-dir dist-manifests
+ *   MANIFEST_SIGNING_PRIVATE_KEY="<base64-pkcs8-der>" node scripts/update-manifests.mjs --out-dir dist-manifests [--compare-dir prev-manifests]
  */
 
 import crypto from 'node:crypto';
@@ -35,9 +35,13 @@ if (args.includes('--keygen')) {
 const outIdx = args.indexOf('--out-dir');
 const outDir = outIdx >= 0 && args[outIdx + 1] ? path.resolve(args[outIdx + 1]) : path.join(ROOT, 'manifests');
 
+const cmpIdx = args.indexOf('--compare-dir');
+const compareDir = cmpIdx >= 0 && args[cmpIdx + 1] ? path.resolve(args[cmpIdx + 1]) : null;
+
 async function fetchJson(url, headers = {}) {
 	const res = await fetch(url, {
-		headers: { 'User-Agent': 'Workbench-Manifest-Bot/1.0', ...headers }
+		headers: { 'User-Agent': 'Workbench-Manifest-Bot/1.0', ...headers },
+		signal: AbortSignal.timeout(20000)
 	});
 	if (!res.ok) throw new Error(`GET ${url} -> HTTP ${res.status}`);
 	return res.json();
@@ -45,10 +49,25 @@ async function fetchJson(url, headers = {}) {
 
 async function fetchText(url, headers = {}) {
 	const res = await fetch(url, {
-		headers: { 'User-Agent': 'Workbench-Manifest-Bot/1.0', ...headers }
+		headers: { 'User-Agent': 'Workbench-Manifest-Bot/1.0', ...headers },
+		signal: AbortSignal.timeout(20000)
 	});
 	if (!res.ok) throw new Error(`GET ${url} -> HTTP ${res.status}`);
 	return res.text();
+}
+
+async function urlExists(url) {
+	try {
+		const res = await fetch(url, {
+			method: 'HEAD',
+			headers: { 'User-Agent': 'Workbench-Manifest-Bot/1.0' },
+			redirect: 'follow',
+			signal: AbortSignal.timeout(12000)
+		});
+		return res.ok;
+	} catch {
+		return false;
+	}
 }
 
 function seriesOf(kind, version) {
@@ -66,6 +85,15 @@ function parseChecksumFile(text, filename) {
 		}
 	}
 	return null;
+}
+
+function assetSha256(assets, filename, checksumsText) {
+	const asset = (assets || []).find((a) => a.name === filename);
+	if (asset?.digest && typeof asset.digest === 'string' && asset.digest.startsWith('sha256:')) {
+		const hex = asset.digest.slice('sha256:'.length).trim();
+		if (/^[a-fA-F0-9]{64}$/.test(hex)) return hex.toLowerCase();
+	}
+	return parseChecksumFile(checksumsText, filename) ?? undefined;
 }
 
 async function refreshNodeRuntimes(existingRuntimes) {
@@ -114,10 +142,7 @@ async function refreshNodeRuntimes(existingRuntimes) {
 			});
 		}
 		if (updated.length > 0) {
-			return [
-				...existingRuntimes.filter((r) => r.tool !== 'node'),
-				...updated
-			];
+			return [...existingRuntimes.filter((r) => r.tool !== 'node'), ...updated];
 		}
 	} catch (err) {
 		console.warn(`[warn] Node.js refresh skipped: ${err.message}`);
@@ -160,6 +185,160 @@ async function refreshComposerRuntimes(existingRuntimes) {
 	return existingRuntimes;
 }
 
+async function refreshPhpRuntimes(existingRuntimes) {
+	try {
+		const [activePhp, brewPhp] = await Promise.all([
+			fetchJson('https://www.php.net/releases/active.php').catch(() => null),
+			fetchJson('https://formulae.brew.sh/api/formula/php.json').catch(() => null)
+		]);
+		const php8Map = activePhp?.['8'] ?? {};
+		const brewStable = brewPhp?.versions?.stable ?? null;
+
+		const next = [];
+		for (const rt of existingRuntimes) {
+			if (rt.tool !== 'php') {
+				next.push(rt);
+				continue;
+			}
+			const series = rt.series || seriesOf('php', rt.version);
+			const isBrew = rt.targets?.['macos-aarch64']?.format === 'homebrew-bottle';
+
+			if (isBrew && brewStable && seriesOf('php', brewStable) === series) {
+				const winUrl = `https://windows.php.net/downloads/releases/php-${brewStable}-nts-Win32-vs17-x64.zip`;
+				const winArchiveUrl = `https://windows.php.net/downloads/releases/archives/php-${brewStable}-nts-Win32-vs17-x64.zip`;
+				let nextWin = rt.targets?.['windows-x86_64'];
+				if (brewStable !== rt.version && nextWin) {
+					if (await urlExists(winUrl)) {
+						nextWin = { ...nextWin, url: winUrl };
+					} else if (await urlExists(winArchiveUrl)) {
+						nextWin = { ...nextWin, url: winArchiveUrl };
+					}
+				}
+				next.push({
+					...rt,
+					series,
+					version: brewStable,
+					targets: {
+						...rt.targets,
+						...(nextWin ? { 'windows-x86_64': nextWin } : {})
+					}
+				});
+				continue;
+			}
+
+			const upstreamVer = php8Map[series]?.version;
+			if (!isBrew && upstreamVer && upstreamVer !== rt.version) {
+				const macUrl = `https://dl.static-php.dev/static-php-cli/bulk/php-${upstreamVer}-cli-macos-aarch64.tar.gz`;
+				const linUrl = `https://dl.static-php.dev/static-php-cli/bulk/php-${upstreamVer}-cli-linux-x86_64.tar.gz`;
+				const [macOk, linOk] = await Promise.all([urlExists(macUrl), urlExists(linUrl)]);
+				if (macOk && linOk) {
+					const winUrl = `https://windows.php.net/downloads/releases/php-${upstreamVer}-nts-Win32-vs17-x64.zip`;
+					const winArchiveUrl = `https://windows.php.net/downloads/releases/archives/php-${upstreamVer}-nts-Win32-vs17-x64.zip`;
+					let winTarget = rt.targets?.['windows-x86_64'];
+					if (winTarget) {
+						if (await urlExists(winUrl)) {
+							winTarget = { ...winTarget, url: winUrl };
+						} else if (await urlExists(winArchiveUrl)) {
+							winTarget = { ...winTarget, url: winArchiveUrl };
+						}
+					}
+					next.push({
+						...rt,
+						series,
+						version: upstreamVer,
+						targets: {
+							'macos-aarch64': { ...rt.targets['macos-aarch64'], url: macUrl },
+							'linux-x86_64': { ...rt.targets['linux-x86_64'], url: linUrl },
+							...(winTarget ? { 'windows-x86_64': winTarget } : {})
+						}
+					});
+					continue;
+				}
+			}
+
+			next.push(rt);
+		}
+		return next;
+	} catch (err) {
+		console.warn(`[warn] PHP refresh skipped: ${err.message}`);
+		return existingRuntimes;
+	}
+}
+
+async function refreshFlutterRuntimes(existingRuntimes) {
+	try {
+		const base = 'https://storage.googleapis.com/flutter_infra_release/releases';
+		const [macFeed, linFeed, winFeed] = await Promise.all([
+			fetchJson(`${base}/releases_macos.json`),
+			fetchJson(`${base}/releases_linux.json`),
+			fetchJson(`${base}/releases_windows.json`)
+		]);
+
+		const findRelease = (feed, version, arch) =>
+			(feed?.releases || []).find(
+				(r) => r.channel === 'stable' && r.version === version && (!arch || r.dart_sdk_arch === arch)
+			);
+
+		const findLatestInSeries = (feed, series, arch) =>
+			(feed?.releases || []).find(
+				(r) =>
+					r.channel === 'stable' &&
+					seriesOf('flutter', r.version) === series &&
+					(!arch || r.dart_sdk_arch === arch)
+			);
+
+		const next = [];
+		for (const rt of existingRuntimes) {
+			if (rt.tool !== 'flutter') {
+				next.push(rt);
+				continue;
+			}
+			const series = rt.series || seriesOf('flutter', rt.version);
+			const macRel = findLatestInSeries(macFeed, series, 'arm64');
+			if (!macRel) {
+				next.push(rt);
+				continue;
+			}
+			const ver = macRel.version;
+			const linRel = findRelease(linFeed, ver, null);
+			const winRel = findRelease(winFeed, ver, null);
+			if (!linRel || !winRel) {
+				next.push(rt);
+				continue;
+			}
+			next.push({
+				...rt,
+				series,
+				version: ver,
+				targets: {
+					'macos-aarch64': {
+						url: `${macFeed.base_url}/${macRel.archive}`,
+						format: 'zip',
+						strip_components: 1,
+						sha256: macRel.sha256 || undefined
+					},
+					'linux-x86_64': {
+						url: `${linFeed.base_url}/${linRel.archive}`,
+						format: 'tar.xz',
+						strip_components: 1,
+						sha256: linRel.sha256 || undefined
+					},
+					'windows-x86_64': {
+						url: `${winFeed.base_url}/${winRel.archive}`,
+						format: 'zip',
+						strip_components: 1,
+						sha256: winRel.sha256 || undefined
+					}
+				}
+			});
+		}
+		return next;
+	} catch (err) {
+		console.warn(`[warn] Flutter refresh skipped: ${err.message}`);
+		return existingRuntimes;
+	}
+}
+
 async function refreshCaddyService(services) {
 	try {
 		const ghHeaders = process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {};
@@ -182,19 +361,19 @@ async function refreshCaddyService(services) {
 						url: `https://github.com/caddyserver/caddy/releases/download/v${ver}/${macFile}`,
 						format: 'tar.gz',
 						strip_components: 0,
-						sha256: parseChecksumFile(checksums, macFile) ?? undefined
+						sha256: assetSha256(rel.assets, macFile, checksums)
 					},
 					'linux-x86_64': {
 						url: `https://github.com/caddyserver/caddy/releases/download/v${ver}/${linFile}`,
 						format: 'tar.gz',
 						strip_components: 0,
-						sha256: parseChecksumFile(checksums, linFile) ?? undefined
+						sha256: assetSha256(rel.assets, linFile, checksums)
 					},
 					'windows-x86_64': {
 						url: `https://github.com/caddyserver/caddy/releases/download/v${ver}/${winFile}`,
 						format: 'zip',
 						strip_components: 0,
-						sha256: parseChecksumFile(checksums, winFile) ?? undefined
+						sha256: assetSha256(rel.assets, winFile, checksums)
 					}
 				}
 			};
@@ -235,6 +414,47 @@ async function refreshPhpMyAdminService(services) {
 	}
 }
 
+async function refreshHomebrewBackedServices(services) {
+	const next = [];
+	for (const svc of services) {
+		const brewTarget = svc.targets?.['macos-aarch64'];
+		if (!brewTarget || brewTarget.format !== 'homebrew-bottle') {
+			next.push(svc);
+			continue;
+		}
+		try {
+			const formula = await fetchJson(brewTarget.url);
+			const ver = formula?.versions?.stable;
+			if (!ver) {
+				next.push(svc);
+				continue;
+			}
+			const updatedTargets = { ...svc.targets };
+			if (svc.id === 'mariadb' && ver !== svc.version) {
+				const linUrl = `https://archive.mariadb.org/mariadb-${ver}/bintar-linux-systemd-x86_64/mariadb-${ver}-linux-systemd-x86_64.tar.gz`;
+				const winUrl = `https://archive.mariadb.org/mariadb-${ver}/winx64-packages/mariadb-${ver}-winx64.zip`;
+				const [linOk, winOk] = await Promise.all([urlExists(linUrl), urlExists(winUrl)]);
+				if (linOk && updatedTargets['linux-x86_64']) {
+					updatedTargets['linux-x86_64'] = { ...updatedTargets['linux-x86_64'], url: linUrl };
+				}
+				if (winOk && updatedTargets['windows-x86_64']) {
+					updatedTargets['windows-x86_64'] = { ...updatedTargets['windows-x86_64'], url: winUrl };
+				}
+			}
+			next.push({
+				...svc,
+				series: svc.series || seriesOf(svc.id, ver),
+				version: ver,
+				targets: updatedTargets
+			});
+		} catch (err) {
+			console.warn(`[warn] ${svc.id} (${svc.version}) Homebrew refresh skipped: ${err.message}`);
+			next.push(svc);
+		}
+	}
+	return next;
+}
+
 function signPayloadHex(payloadBytes, privB64) {
 	const privateKey = crypto.createPrivateKey({
 		key: Buffer.from(privB64.trim(), 'base64'),
@@ -242,6 +462,23 @@ function signPayloadHex(payloadBytes, privB64) {
 		type: 'pkcs8'
 	});
 	return crypto.sign(null, payloadBytes, privateKey).toString('hex');
+}
+
+function readPrevJson(filePath) {
+	try {
+		if (fs.existsSync(filePath)) {
+			return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+		}
+	} catch {
+		// ignore malformed prior file
+	}
+	return null;
+}
+
+function stripGeneratedAt(obj) {
+	if (!obj || typeof obj !== 'object') return obj;
+	const { generated_at: _ignored, ...rest } = obj;
+	return rest;
 }
 
 async function main() {
@@ -254,6 +491,8 @@ async function main() {
 	let runtimes = runtimesManifest.runtimes || [];
 	runtimes = await refreshNodeRuntimes(runtimes);
 	runtimes = await refreshComposerRuntimes(runtimes);
+	runtimes = await refreshPhpRuntimes(runtimes);
+	runtimes = await refreshFlutterRuntimes(runtimes);
 	runtimes = runtimes.map((r) => ({
 		...r,
 		series: r.series || seriesOf(r.tool, r.version)
@@ -262,14 +501,36 @@ async function main() {
 	let services = servicesManifest.services || [];
 	services = await refreshCaddyService(services);
 	services = await refreshPhpMyAdminService(services);
+	services = await refreshHomebrewBackedServices(services);
 	services = services.map((s) => ({
 		...s,
 		series: s.series || seriesOf(s.id, s.version)
 	}));
 
 	const now = new Date().toISOString();
-	const nextRuntimes = { schema_version: 2, generated_at: now, runtimes };
-	const nextServices = { schema_version: 2, generated_at: now, services };
+	const prevRuntimes = compareDir ? readPrevJson(path.join(compareDir, 'runtimes.json')) : null;
+	const prevServices = compareDir ? readPrevJson(path.join(compareDir, 'services.json')) : null;
+
+	const nextRuntimesCandidate = { schema_version: 2, runtimes };
+	const nextServicesCandidate = { schema_version: 2, services };
+
+	const rtUnchanged =
+		prevRuntimes &&
+		JSON.stringify(stripGeneratedAt(prevRuntimes)) === JSON.stringify(nextRuntimesCandidate);
+	const svcUnchanged =
+		prevServices &&
+		JSON.stringify(stripGeneratedAt(prevServices)) === JSON.stringify(nextServicesCandidate);
+
+	const nextRuntimes = {
+		schema_version: 2,
+		generated_at: rtUnchanged && prevRuntimes.generated_at ? prevRuntimes.generated_at : now,
+		runtimes
+	};
+	const nextServices = {
+		schema_version: 2,
+		generated_at: svcUnchanged && prevServices.generated_at ? prevServices.generated_at : now,
+		services
+	};
 
 	fs.mkdirSync(outDir, { recursive: true });
 	const rtBytes = Buffer.from(JSON.stringify(nextRuntimes, null, 2) + '\n', 'utf8');
@@ -284,9 +545,13 @@ async function main() {
 		const svcSig = signPayloadHex(svcBytes, privKey);
 		fs.writeFileSync(path.join(outDir, 'runtimes.json.sig'), rtSig + '\n');
 		fs.writeFileSync(path.join(outDir, 'services.json.sig'), svcSig + '\n');
-		console.log(`Signed runtimes.json & services.json into ${outDir}`);
+		console.log(
+			`Signed runtimes.json (${rtUnchanged ? 'unchanged' : 'updated'}) & services.json (${svcUnchanged ? 'unchanged' : 'updated'}) into ${outDir}`
+		);
 	} else {
-		console.log(`Wrote unsigned runtimes.json & services.json into ${outDir} (set MANIFEST_SIGNING_PRIVATE_KEY to sign)`);
+		console.log(
+			`Wrote unsigned runtimes.json (${rtUnchanged ? 'unchanged' : 'updated'}) & services.json (${svcUnchanged ? 'unchanged' : 'updated'}) into ${outDir}`
+		);
 	}
 }
 
