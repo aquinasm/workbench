@@ -1,0 +1,134 @@
+{
+  "schema_version": 2,
+  "generated_at": "2026-11-30T06:20:43.987Z",
+  "services": [
+    {
+      "id": "caddy",
+      "name": "Caddy",
+      "version": "2.11.9",
+      "description": "Modern web server with automatic local HTTPS & reverse proxy",
+      "default_port": 8080,
+      "size_hint_mb": 16,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_mac_arm64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 0
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 0
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_windows_amd64.zip",
+          "format": "zip",
+          "strip_components": 0
+        }
+      },
+      "series": "2"
+    },
+    {
+      "id": "phpmyadmin",
+      "name": "phpMyAdmin",
+      "version": "5.2.3",
+      "description": "Web administration interface for all running MariaDB instances",
+      "default_port": 8088,
+      "size_hint_mb": 14,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip",
+          "format": "zip",
+          "strip_components": 1,
+          "sha256": "2d2e13c735366d318425c78e4ee2cc8fc648d77faba3ddea2cd516e43885733f"
+        },
+        "linux-x86_64": {
+          "url": "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip",
+          "format": "zip",
+          "strip_components": 1,
+          "sha256": "2d2e13c735366d318425c78e4ee2cc8fc648d77faba3ddea2cd516e43885733f"
+        },
+        "windows-x86_64": {
+          "url": "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip",
+          "format": "zip",
+          "strip_components": 1,
+          "sha256": "2d2e13c735366d318425c78e4ee2cc8fc648d77faba3ddea2cd516e43885733f"
+        }
+      },
+      "series": "5.2"
+    },
+    {
+      "id": "mariadb",
+      "name": "MariaDB",
+      "version": "12.3.4",
+      "description": "MariaDB 12.3 LTS with isolated per-version data directory",
+      "default_port": 3306,
+      "size_hint_mb": 95,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/mariadb@12.3.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://archive.mariadb.org/mariadb-12.3.4/bintar-linux-systemd-x86_64/mariadb-12.3.4-linux-systemd-x86_64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 1
+        },
+        "windows-x86_64": {
+          "url": "https://archive.mariadb.org/mariadb-12.3.4/winx64-packages/mariadb-12.3.4-winx64.zip",
+          "format": "zip",
+          "strip_components": 1
+        }
+      },
+      "series": "12.3"
+    },
+    {
+      "id": "redis",
+      "name": "Redis",
+      "version": "8.12.0",
+      "description": "In-memory cache & queue broker for Laravel Horizon / queues",
+      "default_port": 6379,
+      "size_hint_mb": 12,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/redis.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/redis.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip",
+          "format": "zip",
+          "strip_components": 0
+        }
+      },
+      "series": "8"
+    },
+    {
+      "id": "apache",
+      "name": "Apache HTTP",
+      "version": "2.4.71",
+      "description": "Apache HTTP Server with full .htaccess support for PHP/Laravel apps",
+      "default_port": 8081,
+      "size_hint_mb": 22,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/httpd.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/httpd.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        }
+      },
+      "series": "2.4"
+    }
+  ]
+}
