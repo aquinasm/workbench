@@ -1239,6 +1239,35 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
     parse_semver_key(latest) > parse_semver_key(current)
 }
 
+fn has_platform_release_asset(assets: &[GithubReleaseAsset]) -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        assets
+            .iter()
+            .any(|a| a.name == "Workbench_aarch64.app.tar.gz" || a.name.ends_with(".dmg"))
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        assets
+            .iter()
+            .any(|a| a.name.ends_with(".msi") || a.name.ends_with("-setup.exe"))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        assets
+            .iter()
+            .any(|a| a.name.ends_with(".AppImage") || a.name.ends_with(".deb") || a.name.ends_with(".rpm"))
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        !assets.is_empty()
+    }
+}
+
 #[tauri::command]
 pub async fn check_for_updates_cmd() -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -1272,7 +1301,7 @@ pub async fn check_for_updates_cmd() -> Result<UpdateCheckResult, String> {
 
     // 404 on /releases/latest means either no release yet or only pre-releases (e.g. public beta)
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        let list_url = format!("https://api.github.com/repos/{}/releases?per_page=1", GITHUB_REPO);
+        let list_url = format!("https://api.github.com/repos/{}/releases?per_page=5", GITHUB_REPO);
         if let Ok(list_resp) = client
             .get(&list_url)
             .header("Accept", "application/vnd.github+json")
@@ -1281,15 +1310,18 @@ pub async fn check_for_updates_cmd() -> Result<UpdateCheckResult, String> {
         {
             if let Ok(text) = list_resp.text().await {
                 if let Ok(list) = serde_json::from_str::<Vec<GithubLatestRelease>>(&text) {
-                    if let Some(first) = list.into_iter().next() {
-                        let latest_clean = first
+                    if let Some(ready) = list
+                        .into_iter()
+                        .find(|r| has_platform_release_asset(&r.assets))
+                    {
+                        let latest_clean = ready
                             .tag_name
                             .trim()
                             .trim_start_matches(['v', 'V'])
                             .to_string();
                         let update_available = is_newer_version(&current, &latest_clean);
-                        let safe_url = if first.html_url.starts_with("https://github.com/") {
-                            first.html_url
+                        let safe_url = if ready.html_url.starts_with("https://github.com/") {
+                            ready.html_url
                         } else {
                             fallback_releases_url
                         };
@@ -1350,7 +1382,8 @@ pub async fn check_for_updates_cmd() -> Result<UpdateCheckResult, String> {
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_string();
-    let update_available = is_newer_version(&current, &latest_clean);
+    let update_available =
+        is_newer_version(&current, &latest_clean) && has_platform_release_asset(&release.assets);
     let safe_url = if release.html_url.starts_with("https://github.com/") {
         release.html_url
     } else {

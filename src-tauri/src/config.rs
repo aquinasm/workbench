@@ -78,6 +78,12 @@ pub struct WorkbenchConfig {
     pub db_servers: Vec<DbServerProfile>,
     #[serde(default)]
     pub github_token: Option<String>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 fn default_db_servers() -> Vec<DbServerProfile> {
@@ -116,6 +122,7 @@ impl Default for WorkbenchConfig {
             sites: Vec::new(),
             db_servers: default_db_servers(),
             github_token: None,
+            auto_check_updates: true,
         }
     }
 }

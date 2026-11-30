@@ -79,6 +79,11 @@ class WorkbenchStore {
 	toastMessage = $state<string | null>(null);
 	toastKind = $state<'info' | 'success' | 'error'>('info');
 	private toastTimer: ReturnType<typeof setTimeout> | null = null;
+	private updatePollTimer: ReturnType<typeof setInterval> | null = null;
+	private updateVisibilityHandler: (() => void) | null = null;
+	private lastUpdateCheckAt = 0;
+	private lastNotifiedUpdateVersion: string | null = null;
+	private static readonly AUTO_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
@@ -144,6 +149,15 @@ class WorkbenchStore {
 		if (this.toastTimer) {
 			clearTimeout(this.toastTimer);
 			this.toastTimer = null;
+		}
+		if (this.updatePollTimer) {
+			clearInterval(this.updatePollTimer);
+			this.updatePollTimer = null;
+		}
+		if (this.updateVisibilityHandler && typeof document !== 'undefined') {
+			document.removeEventListener('visibilitychange', this.updateVisibilityHandler);
+			window.removeEventListener('focus', this.updateVisibilityHandler);
+			this.updateVisibilityHandler = null;
 		}
 		this.initialized = false;
 	}
@@ -262,10 +276,38 @@ class WorkbenchStore {
 			this.refreshCatalog(false),
 			this.refreshRustup(),
 			this.refreshCaches(),
-			this.checkForUpdates(false),
+			this.config.auto_check_updates !== false ? this.checkForUpdates(false) : Promise.resolve(),
 			this.refreshNetworkStatus(),
 			this.loadGitHubStatus()
 		]);
+
+		this.startAutoUpdateScheduler();
+	}
+
+	private startAutoUpdateScheduler() {
+		if (typeof window === 'undefined' || this.updatePollTimer) return;
+		const maybeCheck = () => {
+			if (this.config.auto_check_updates === false || this.updatingApp || this.checkingUpdates) {
+				return;
+			}
+			const elapsed = Date.now() - this.lastUpdateCheckAt;
+			if (elapsed >= WorkbenchStore.AUTO_UPDATE_INTERVAL_MS) {
+				void this.checkForUpdates(false);
+			}
+		};
+		this.updatePollTimer = setInterval(() => {
+			if (typeof document === 'undefined' || !document.hidden) {
+				maybeCheck();
+			}
+		}, 15 * 60 * 1000); // wake every 15m to check if 4h elapsed
+
+		this.updateVisibilityHandler = () => {
+			if (typeof document !== 'undefined' && !document.hidden) {
+				maybeCheck();
+			}
+		};
+		document.addEventListener('visibilitychange', this.updateVisibilityHandler);
+		window.addEventListener('focus', this.updateVisibilityHandler);
 	}
 
 	async refreshCatalog(notify = false) {
@@ -399,13 +441,17 @@ class WorkbenchStore {
 
 	async checkForUpdates(manual = false) {
 		this.checkingUpdates = true;
+		this.lastUpdateCheckAt = Date.now();
 		try {
 			const res = await api.checkForUpdates();
 			this.updateInfo = res;
-			if (manual) {
-				if (res.update_available && res.latest_version) {
+			if (res.update_available && res.latest_version) {
+				if (manual || this.lastNotifiedUpdateVersion !== res.latest_version) {
+					this.lastNotifiedUpdateVersion = res.latest_version;
 					this.showToast(`Workbench v${res.latest_version} is available`, 'info');
-				} else if (res.checked) {
+				}
+			} else if (manual) {
+				if (res.checked) {
 					this.showToast(`You're on the latest version (v${res.current_version})`, 'success');
 				} else if (res.error) {
 					this.showToast(res.error, 'error');

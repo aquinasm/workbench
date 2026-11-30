@@ -199,6 +199,30 @@
 						<span class="font-mono text-xs" style="color: var(--text-muted);">days</span>
 					</div>
 				</div>
+
+				<label
+					class="flex cursor-pointer items-center justify-between gap-4 rounded-xl p-3.5 transition hover:opacity-90"
+					style="background-color: var(--bg-app);"
+				>
+					<div>
+						<div class="text-xs font-semibold" style="color: var(--text-primary);">
+							Auto-Check for Updates
+						</div>
+						<div class="text-[11px]" style="color: var(--text-muted);">
+							Automatically check GitHub Releases on launch and every 4 hours while running.
+						</div>
+					</div>
+					<input
+						type="checkbox"
+						checked={wb.config.auto_check_updates !== false}
+						onchange={(e) => {
+							const enabled = (e.currentTarget as HTMLInputElement).checked;
+							void wb.saveConfig({ auto_check_updates: enabled });
+						}}
+						aria-label="Auto-check for updates"
+						class="h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)]"
+					/>
+				</label>
 			</div>
 		</section>
 

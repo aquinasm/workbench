@@ -49,6 +49,7 @@ export interface WorkbenchConfig {
 	sites?: LocalSite[];
 	db_servers?: DbServerProfile[];
 	github_token?: string | null;
+	auto_check_updates?: boolean;
 }
 
 export interface GitHubStatus {
