@@ -84,7 +84,8 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf clang mold
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -100,6 +101,8 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
           shared-key: release-${{ matrix.platform }}
+          cache-all-crates: true
+          cache-on-failure: true
           save-if: true
 
       - name: Install frontend dependencies
