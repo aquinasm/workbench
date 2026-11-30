@@ -819,4 +819,27 @@ mod tests {
         assert_eq!(rs_info.kind, ProjectKind::Rust);
         assert_eq!(rs_info.total_reclaimable_bytes, 5000);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn hibernate_blocks_symlink_escaping_project_root() {
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside-secret");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("important.txt"), "keep me").unwrap();
+
+        let proj = tmp.path().join("node-app");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("node_modules")).unwrap();
+
+        let res = hibernate_project(
+            &proj.to_string_lossy(),
+            None,
+            &DeleteMode::Permanent,
+        )
+        .unwrap();
+        assert!(res.errors.iter().any(|e| e.contains("Blocked unsafe path")));
+        assert!(outside.join("important.txt").is_file());
+    }
 }

@@ -4,7 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Returns a shared, connection-pooled `reqwest::Client` (reusing TLS root certs and HTTP/2 pools).
+pub fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = SHARED_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(format!("Workbench/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| client))
+}
 
 pub const MAX_SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
@@ -342,12 +358,7 @@ async fn fetch_and_cache_manifest(
 /// Fetches and verifies both remote manifests (`runtimes.json` and `services.json`),
 /// updating `~/.workbench/cache/manifests/`.
 pub async fn refresh_remote_manifests() -> CatalogSyncStatus {
-    let client = match reqwest::Client::builder()
-        .user_agent(format!("Workbench/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
+    let client = match shared_http_client() {
         Ok(c) => c,
         Err(e) => {
             return CatalogSyncStatus {
@@ -356,13 +367,13 @@ pub async fn refresh_remote_manifests() -> CatalogSyncStatus {
                 services_count: 0,
                 generated_at: None,
                 signature_verified: false,
-                error: Some(format!("HTTP client error: {}", e)),
+                error: Some(e),
             };
         }
     };
 
-    let rt_res = fetch_and_cache_manifest(&client, "runtimes").await;
-    let svc_res = fetch_and_cache_manifest(&client, "services").await;
+    let rt_res = fetch_and_cache_manifest(client, "runtimes").await;
+    let svc_res = fetch_and_cache_manifest(client, "services").await;
 
     match (rt_res, svc_res) {
         (Ok((rt_bytes, rt_ver)), Ok((svc_bytes, svc_ver))) => {

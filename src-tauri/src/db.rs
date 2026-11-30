@@ -127,3 +127,28 @@ impl Database {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn records_and_aggregates_cleanup_history() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(&tmp.path().join("workbench.db")).unwrap();
+
+        db.record_cleanup("/work/app1", "app1", "project_hibernate", 1024, "permanent")
+            .unwrap();
+        db.record_cleanup("npm", "npm Cache", "global_cache", 2048, "trash")
+            .unwrap();
+
+        let stats = db.get_cleanup_stats(10).unwrap();
+        assert_eq!(stats.total_bytes_reclaimed, 3072);
+        assert_eq!(stats.total_cleanups, 2);
+        assert_eq!(stats.recent.len(), 2);
+        // Most recent first
+        assert_eq!(stats.recent[0].target_name, "npm Cache");
+        assert_eq!(stats.recent[1].target_name, "app1");
+    }
+}

@@ -170,11 +170,15 @@ class WorkbenchStore {
 				}
 			}),
 			api.onServiceLog((ev) => {
-				const existing = this.serviceLogs[ev.service_id] ?? [];
-				this.serviceLogs = {
-					...this.serviceLogs,
-					[ev.service_id]: [...existing.slice(-249), ev.line]
-				};
+				let list = this.serviceLogs[ev.service_id];
+				if (!list) {
+					list = [];
+					this.serviceLogs[ev.service_id] = list;
+				}
+				if (list.length >= 250) {
+					list.splice(0, list.length - 249);
+				}
+				list.push(ev.line);
 			}),
 			api.onServicesChanged(() => {
 				void this.refreshServices();
@@ -667,15 +671,24 @@ class WorkbenchStore {
 
 	// --- Phase 3: Services & Local Sites ---
 
+	private servicesRefreshPromise: Promise<void> | null = null;
+
 	async refreshServices() {
-		this.loadingServices = true;
-		try {
-			this.services = await api.listServices();
-		} catch (e) {
-			this.showToast(`Failed loading services: ${e}`, 'error');
-		} finally {
-			this.loadingServices = false;
+		if (this.servicesRefreshPromise) {
+			return this.servicesRefreshPromise;
 		}
+		this.loadingServices = true;
+		this.servicesRefreshPromise = (async () => {
+			try {
+				this.services = await api.listServices();
+			} catch (e) {
+				this.showToast(`Failed loading services: ${e}`, 'error');
+			} finally {
+				this.loadingServices = false;
+				this.servicesRefreshPromise = null;
+			}
+		})();
+		return this.servicesRefreshPromise;
 	}
 
 	async installService(serviceId: string, version?: string) {

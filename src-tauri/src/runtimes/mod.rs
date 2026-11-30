@@ -1236,4 +1236,18 @@ mod tests {
         assert!(empty.is_empty());
         assert!(!tmp.path().join(".workbench.toml").exists());
     }
+
+    #[test]
+    fn validates_runtime_tool_and_version() {
+        assert!(validate_runtime_tool("php").is_ok());
+        assert!(validate_runtime_tool("node").is_ok());
+        assert!(validate_runtime_tool("ruby").is_err());
+
+        assert!(validate_runtime_version("8.4.23").is_ok());
+        assert!(validate_runtime_version("ext-8.4.23").is_ok());
+        assert!(validate_runtime_version("../etc").is_err());
+        assert!(validate_runtime_version(".hidden").is_err());
+        assert!(validate_runtime_version("8.4/bin").is_err());
+        assert!(validate_runtime_version("").is_err());
+    }
 }

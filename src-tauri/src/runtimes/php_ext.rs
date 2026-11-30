@@ -492,4 +492,28 @@ mod tests {
         assert_eq!(parsed.max_execution_time, "300");
         assert!(!parsed.opcache_enable);
     }
+
+    #[test]
+    fn validates_php_extension_names_and_ini_values() {
+        assert_eq!(validate_ext_name("php_pdo_mysql.dll").unwrap(), "pdo_mysql");
+        assert!(validate_ext_name("bad\nmemory_limit=9G").is_err());
+        assert!(validate_ext_name("../evil.so").is_err());
+
+        let valid = PhpIniSettings {
+            memory_limit: "-1".to_string(),
+            upload_max_filesize: "64M".to_string(),
+            post_max_size: "64M".to_string(),
+            max_execution_time: "120".to_string(),
+            opcache_enable: true,
+        };
+        assert!(validate_php_ini_settings(&valid).is_ok());
+
+        let mut bad_upload = valid.clone();
+        bad_upload.upload_max_filesize = "-1".to_string();
+        assert!(validate_php_ini_settings(&bad_upload).is_err());
+
+        let mut bad_exec = valid;
+        bad_exec.max_execution_time = "30\nextension=evil".to_string();
+        assert!(validate_php_ini_settings(&bad_exec).is_err());
+    }
 }

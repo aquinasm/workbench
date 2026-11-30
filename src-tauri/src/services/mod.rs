@@ -182,6 +182,18 @@ fn find_host_binary(names: &[&str]) -> Option<String> {
     crate::shell::find_binary_anywhere(names).map(|p| p.to_string_lossy().to_string())
 }
 
+fn host_binary_for_service_in_dirs(id: &str, search_dirs: &[PathBuf]) -> Option<String> {
+    let names: &[&str] = match id {
+        "caddy" => &["caddy"],
+        "mariadb" => &["mariadbd", "mysqld"],
+        "redis" => &["redis-server"],
+        "apache" => &["httpd", "apache2"],
+        _ => return None,
+    };
+    crate::shell::find_binary_in_dirs(names, search_dirs)
+        .map(|p| p.to_string_lossy().to_string())
+}
+
 fn host_binary_for_service(id: &str) -> Option<String> {
     match id {
         "caddy" => find_host_binary(&["caddy"]),
@@ -371,8 +383,10 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
     };
 
     tokio::task::spawn_blocking(move || {
+        use rayon::prelude::*;
+        let search_dirs = crate::shell::extra_search_dirs();
         BUILTIN_SERVICES
-            .iter()
+            .par_iter()
             .map(|meta| {
                 let id = meta.id;
                 let manifest_entry = find_manifest_service_entry(&manifest, id, None);
@@ -417,7 +431,7 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
                     _ => None,
                 };
 
-                let host_binary = host_binary_for_service(id);
+                let host_binary = host_binary_for_service_in_dirs(id, &search_dirs);
                 let host_source = host_binary
                     .as_ref()
                     .map(|p| crate::shell::classify_source(Path::new(p)));
@@ -3380,8 +3394,8 @@ mod tests {
         assert!(caddy.contains("tls internal"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:19100"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:5173"));
-        assert!(caddy.contains("http://phpmyadmin.test:8080"));
-        assert!(caddy.contains("https://phpmyadmin.test:8443"));
+        assert!(caddy.contains("http://phpmyadmin.test:8080 {\n\tbind 127.0.0.1 ::1"));
+        assert!(caddy.contains("https://phpmyadmin.test:8443 {\n\tbind 127.0.0.1 ::1"));
         assert!(caddy.contains("http://legacy.test:8080"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:8081"));
 
@@ -3395,5 +3409,47 @@ mod tests {
         ]);
         assert!(pma.contains("$cfg['Servers'][1]['port'] = '3306';"));
         assert!(pma.contains("$cfg['Servers'][2]['port'] = '3307';"));
+    }
+
+    #[test]
+    fn validates_local_site_and_blocks_config_injection() {
+        let base = LocalSite {
+            domain: "myapp.test".to_string(),
+            project_path: "/work/myapp".to_string(),
+            server: "caddy".to_string(),
+            mode: "php".to_string(),
+            proxy_port: None,
+            docroot_subpath: Some("public".to_string()),
+            https: true,
+            expose_lan: false,
+        };
+        assert!(validate_local_site(&base).is_ok());
+
+        let mut reserved = base.clone();
+        reserved.domain = "phpmyadmin.test".to_string();
+        assert!(validate_local_site(&reserved).is_err());
+
+        let mut injected_path = base.clone();
+        injected_path.project_path = "/work/app\"\n\trespond \"pwned".to_string();
+        assert!(validate_local_site(&injected_path).is_err());
+
+        let mut bad_docroot = base.clone();
+        bad_docroot.docroot_subpath = Some("../etc".to_string());
+        assert!(validate_local_site(&bad_docroot).is_err());
+
+        let mut bad_port = base;
+        bad_port.mode = "proxy".to_string();
+        bad_port.proxy_port = Some(3306);
+        assert!(validate_local_site(&bad_port).is_err());
+    }
+
+    #[test]
+    fn hosts_block_roundtrip_preserves_existing_entries() {
+        let existing = "127.0.0.1 localhost\n::1 localhost\n";
+        let block = build_hosts_block(&["shop.test".to_string()]);
+        let combined = format!("{}{}", existing, block);
+        assert!(combined.contains("127.0.0.1 shop.test"));
+        assert!(combined.contains("::1 shop.test"));
+        assert_eq!(strip_workbench_hosts_block(&combined), existing);
     }
 }

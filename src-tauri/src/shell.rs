@@ -338,12 +338,11 @@ pub fn classify_source(path: &Path) -> String {
     }
 }
 
-pub fn find_binary_anywhere(names: &[&str]) -> Option<PathBuf> {
-    let search_dirs = extra_search_dirs();
+pub fn find_binary_in_dirs(names: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let wb_shims = shims_dir();
     for dir in search_dirs {
         // Skip Workbench's own shims dir when probing host-installed tools
-        if dir == wb_shims {
+        if *dir == wb_shims {
             continue;
         }
         for name in names {
@@ -365,6 +364,11 @@ pub fn find_binary_anywhere(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_binary_anywhere(names: &[&str]) -> Option<PathBuf> {
+    let search_dirs = extra_search_dirs();
+    find_binary_in_dirs(names, &search_dirs)
 }
 
 fn probe_tool(bins: &[&str], args: &[&str]) -> (bool, Option<String>, Option<String>, Option<String>) {
@@ -481,5 +485,14 @@ mod tests {
         let (stripped, changed) = strip_workbench_block(&combined);
         assert!(changed);
         assert_eq!(stripped, original);
+    }
+
+    #[test]
+    fn shell_block_escapes_and_rejects_control_chars() {
+        assert!(build_shell_block("zsh", Path::new("/tmp/bad\npath")).is_err());
+        let fish = build_shell_block("fish", Path::new("/Users/o'neil/.workbench/shims")).unwrap();
+        assert!(fish.contains("fish_add_path -p '/Users/o\\'neil/.workbench/shims'"));
+        let ps = build_shell_block("PowerShell / Windows PATH", Path::new("C:\\O'Neil\\.workbench\\shims")).unwrap();
+        assert!(ps.contains("C:\\O''Neil\\.workbench\\shims;"));
     }
 }

@@ -619,3 +619,61 @@ pub async fn disconnect_github() -> Result<(), String> {
         Ok(((), true))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn validates_folder_names_and_blocks_traversal() {
+        assert_eq!(validate_folder_name("my-app").unwrap(), "my-app");
+        assert!(validate_folder_name("../escape").is_err());
+        assert!(validate_folder_name("a/b").is_err());
+        assert!(validate_folder_name("a\\b").is_err());
+        assert!(validate_folder_name("-flag").is_err());
+        assert!(validate_folder_name(".").is_err());
+        assert!(validate_folder_name("..").is_err());
+        assert!(validate_folder_name("").is_err());
+    }
+
+    #[test]
+    fn validates_repo_names_and_clone_urls() {
+        assert_eq!(
+            validate_github_repo_full_name("aquinasm/workbench").unwrap(),
+            "aquinasm/workbench"
+        );
+        assert!(validate_github_repo_full_name("-evil/repo").is_err());
+        assert!(validate_github_repo_full_name("owner/..").is_err());
+        assert!(validate_github_repo_full_name("no-slash").is_err());
+
+        assert!(validate_github_clone_url("https://github.com/aquinasm/workbench.git", false).is_ok());
+        assert!(validate_github_clone_url("git@github.com:aquinasm/workbench.git", true).is_ok());
+        assert!(validate_github_clone_url("--upload-pack=evil", false).is_err());
+        assert!(validate_github_clone_url("https://evil.example.com/a/b.git", false).is_err());
+        assert!(validate_github_clone_url("file:///etc/passwd", false).is_err());
+    }
+
+    #[test]
+    fn encodes_base64_and_indexes_local_git_repos() {
+        assert_eq!(encode_base64(b"x-access-token:abc"), "eC1hY2Nlc3MtdG9rZW46YWJj");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("custom-folder");
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/aquinasm/workbench.git\n",
+        )
+        .unwrap();
+
+        let idx = LocalRepoIndex::build(&[tmp.path().to_string_lossy().to_string()]);
+        assert_eq!(
+            idx.find_local_clone("aquinasm/workbench", "workbench"),
+            Some(repo_dir.to_string_lossy().to_string())
+        );
+        assert!(idx.find_local_clone("other/missing", "missing").is_none());
+    }
+}

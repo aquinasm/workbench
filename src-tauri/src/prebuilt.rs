@@ -667,3 +667,71 @@ where
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sanitizes_bottle_paths_and_blocks_escaping_symlinks() {
+        assert_eq!(
+            sanitize_bottle_rel(Path::new("redis/8.0.0/bin/redis-server")),
+            Some(PathBuf::from("bin/redis-server"))
+        );
+        assert!(sanitize_bottle_rel(Path::new("redis/8.0.0/../../etc/passwd")).is_none());
+
+        assert!(link_target_stays_within_dest(
+            Path::new("../lib/libfoo.dylib"),
+            Path::new("bin/tool"),
+            false
+        ));
+        assert!(!link_target_stays_within_dest(
+            Path::new("../../../../etc/passwd"),
+            Path::new("bin/tool"),
+            false
+        ));
+        assert!(!link_target_stays_within_dest(
+            Path::new("/etc/passwd"),
+            Path::new("bin/tool"),
+            false
+        ));
+    }
+
+    #[test]
+    fn unpack_bottle_rejects_escaping_symlink_entry() {
+        let tmp = tempdir().unwrap();
+        let tar_gz = tmp.path().join("malicious.tar.gz");
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        {
+            let file = File::create(&tar_gz).unwrap();
+            let enc = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "pkg/1.0/bin/evil", "../../../etc/passwd")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let res = unpack_bottle_tar_gz(&tar_gz, &dest);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Blocked unsafe bottle link"));
+    }
+
+    #[test]
+    fn parses_ghcr_repo_from_blob_url() {
+        assert_eq!(
+            ghcr_repo_from_blob_url("https://ghcr.io/v2/homebrew/core/redis/blobs/sha256:abc"),
+            Some("homebrew/core/redis".to_string())
+        );
+        assert!(ghcr_repo_from_blob_url("https://example.com/file.tar.gz").is_none());
+    }
+}

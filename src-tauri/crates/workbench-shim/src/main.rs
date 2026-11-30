@@ -422,4 +422,25 @@ mod tests {
             Some("8.4.4")
         );
     }
+
+    #[test]
+    fn resolves_fvmrc_and_compares_multidigit_semver() {
+        let tmp = tempdir().unwrap();
+        let wb_home = tmp.path().join(".workbench");
+        let project = tmp.path().join("flutter_app");
+        fs::create_dir_all(&wb_home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(".fvmrc"), r#"{"flutter": "3.50.1"}"#).unwrap();
+
+        assert_eq!(
+            resolve_requested_version(&project, "flutter", &wb_home).as_deref(),
+            Some("3.50.1")
+        );
+        assert_eq!(tool_for_binary("corepack"), "node");
+        assert_eq!(tool_for_binary("dart"), "flutter");
+        assert_eq!(
+            compare_versions("8.3.10", "8.3.2"),
+            std::cmp::Ordering::Greater
+        );
+    }
 }

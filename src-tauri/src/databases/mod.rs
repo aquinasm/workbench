@@ -1393,11 +1393,25 @@ pub fn inspect_table(
         })
         .collect();
 
-    let count_sql = format!("SELECT COUNT(*) FROM `{}`.`{}`;", clean_db, clean_table);
-    let total_rows = run_sql_query(&server, &count_sql)
+    let est_sql = format!(
+        "SELECT COALESCE(TABLE_ROWS, 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}';",
+        escape_sql_str(&clean_db),
+        escape_sql_str(&clean_table)
+    );
+    let est_rows = run_sql_query(&server, &est_sql)
         .ok()
         .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u64>().ok()))
         .unwrap_or(0);
+    // Avoid full-table COUNT(*) scans on very large tables (>100k estimated rows)
+    let total_rows = if est_rows > 100_000 {
+        est_rows
+    } else {
+        let count_sql = format!("SELECT COUNT(*) FROM `{}`.`{}`;", clean_db, clean_table);
+        run_sql_query(&server, &count_sql)
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u64>().ok()))
+            .unwrap_or(est_rows)
+    };
 
     let rows_sql = format!(
         "SELECT * FROM `{}`.`{}` LIMIT {} OFFSET {};",
@@ -1446,5 +1460,41 @@ mod tests {
 
         let cond_line = "/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */\n";
         assert_eq!(strip_sql_definer_line(cond_line), "\n");
+    }
+
+    #[test]
+    fn validates_db_host_and_rejects_unsupported_engines() {
+        assert_eq!(validate_db_host("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(validate_db_host("%").unwrap(), "%");
+        assert!(validate_db_host("bad;host").is_err());
+
+        let pg = DbServerProfile {
+            id: "pg".to_string(),
+            name: "Local PG".to_string(),
+            engine: "postgresql".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            username: "postgres".to_string(),
+            password: String::new(),
+        };
+        assert!(ensure_mysql_compatible(&pg).is_err());
+    }
+
+    #[test]
+    fn stream_sanitized_sql_rewrites_hazards_and_preserves_binary_blobs() {
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(b"/*!999999\\- enable the sandbox mode */\n");
+        input.extend_from_slice(b"SET @@GLOBAL.GTID_PURGED='abc';\n");
+        input.extend_from_slice(b"CREATE TABLE t (a TEXT) COLLATE=utf8mb4_0900_ai_ci;\n");
+        input.extend_from_slice(b"INSERT INTO blobs VALUES (X'00', '\xff\xfe\x80');\n");
+
+        let mut output: Vec<u8> = Vec::new();
+        stream_sanitized_sql(&input[..], &mut output).unwrap();
+
+        let lossy = String::from_utf8_lossy(&output);
+        assert!(!lossy.contains("999999"));
+        assert!(!lossy.contains("GTID_PURGED"));
+        assert!(lossy.contains("utf8mb4_unicode_ci"));
+        assert!(output.windows(3).any(|w| w == [0xff, 0xfe, 0x80]));
     }
 }

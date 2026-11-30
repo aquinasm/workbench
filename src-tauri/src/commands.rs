@@ -1760,4 +1760,16 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "0.1.0-beta.2"));
         assert!(is_newer_version("0.1.0", "0.1.1"));
     }
+
+    #[test]
+    fn validates_rustup_toolchain_names() {
+        assert_eq!(validate_rustup_toolchain("stable").unwrap(), "stable");
+        assert_eq!(
+            validate_rustup_toolchain("nightly-2026-11-01").unwrap(),
+            "nightly-2026-11-01"
+        );
+        assert!(validate_rustup_toolchain("--help").is_err());
+        assert!(validate_rustup_toolchain("stable; rm -rf /").is_err());
+        assert!(validate_rustup_toolchain("").is_err());
+    }
 }
