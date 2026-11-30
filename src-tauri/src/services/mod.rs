@@ -2257,6 +2257,7 @@ pub struct ServiceLogsResponse {
 }
 
 fn find_external_log_file(service_id: &str) -> Option<PathBuf> {
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
     let mut candidate_dirs: Vec<PathBuf> = vec![workbench_home().join("logs")];
 
     #[cfg(target_os = "macos")]

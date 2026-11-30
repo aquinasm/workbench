@@ -624,6 +624,7 @@ fn global_cache_candidates() -> Vec<CacheCandidate> {
     #[cfg_attr(target_os = "macos", allow(unused_variables))]
     let cache_dir = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut candidates: Vec<CacheCandidate> = vec![
         (
             "composer",
