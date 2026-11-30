@@ -382,6 +382,11 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
         (pids, logs)
     };
 
+    let supervised_pid_set: std::collections::HashSet<u32> = running_pids
+        .values()
+        .filter_map(|p| *p)
+        .collect();
+
     tokio::task::spawn_blocking(move || {
         use rayon::prelude::*;
         let search_dirs = crate::shell::extra_search_dirs();
@@ -407,7 +412,9 @@ pub async fn list_services(sup: &SharedSupervisor) -> Result<Vec<ServiceStatusIn
 
                 let (status, pid) = match running_pids.get(id) {
                     Some(&r_pid) => ("running".to_string(), r_pid),
-                    None => match find_external_service_pid(id, port) {
+                    None => match find_external_service_pid(id, port)
+                        .filter(|p| *p == 0 || !supervised_pid_set.contains(p))
+                    {
                         Some(ext_pid) => (
                             "external_running".to_string(),
                             if ext_pid > 0 { Some(ext_pid) } else { None },
@@ -1428,11 +1435,11 @@ pub fn generate_caddyfile(
     }
 
     out.push_str(&format!(
-        "http://phpmyadmin.test:{} {{\n\tbind 127.0.0.1 ::1\n\treverse_proxy 127.0.0.1:{}\n}}\n\n",
+        "http://phpmyadmin.test:{} {{\n\t@not_loopback not remote_ip 127.0.0.1 ::1\n\trespond @not_loopback \"Forbidden\" 403\n\treverse_proxy 127.0.0.1:{}\n}}\n\n",
         port, pma_port
     ));
     out.push_str(&format!(
-        "https://phpmyadmin.test:{} {{\n\tbind 127.0.0.1 ::1\n\ttls internal\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+        "https://phpmyadmin.test:{} {{\n\ttls internal\n\t@not_loopback not remote_ip 127.0.0.1 ::1\n\trespond @not_loopback \"Forbidden\" 403\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
         https_port, pma_port
     ));
 
@@ -1589,6 +1596,15 @@ pub fn generate_apache_conf_for_runtime(
         out.push_str(&format!("PidFile \"{}\"\n", dd.join("httpd.pid").display()));
         out.push_str(&format!("ErrorLog \"{}\"\n", dd.join("error.log").display()));
         out.push_str(&format!("DocumentRoot \"{}\"\n", dd.display()));
+        // Ensure mod_mime has a valid TypesConfig even when /opt/homebrew/etc/httpd/mime.types is absent
+        let mime_path = dd.join("mime.types");
+        if !mime_path.is_file() {
+            let _ = fs::write(
+                &mime_path,
+                "text/html html htm\ntext/css css\ntext/javascript js mjs\napplication/json json\nimage/svg+xml svg\nimage/png png\nimage/jpeg jpg jpeg\nimage/webp webp\nimage/x-icon ico\nfont/woff2 woff2\nfont/woff woff\napplication/pdf pdf\n",
+            );
+        }
+        out.push_str(&format!("TypesConfig \"{}\"\n", mime_path.display()));
     }
 
     out.push_str(&format!("Listen {}:{}\n", bind_addr, port));
@@ -1927,12 +1943,15 @@ pub async fn start_service(
                     "Apache (httpd) not found on this machine. Install via Homebrew/apt or use Caddy."
                         .to_string()
                 })?;
-            // Ensure PHP site workers are running if Caddy isn't already supervising them
-            let workers_empty = {
+            // Ensure PHP site workers are synced whenever any PHP site worker is missing
+            let needed_workers = php_site_worker_ports(&cfg.sites);
+            let needs_sync = {
                 let guard = sup.lock().await;
-                guard.site_workers.is_empty()
+                needed_workers
+                    .keys()
+                    .any(|dom| !guard.site_workers.contains_key(dom))
             };
-            if workers_empty {
+            if needs_sync {
                 sync_php_site_workers(sup, &cfg.sites).await;
             }
             let modules_dir = detect_apache_modules_dir(&bin);
@@ -3395,8 +3414,8 @@ mod tests {
         assert!(caddy.contains("tls internal"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:19100"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:5173"));
-        assert!(caddy.contains("http://phpmyadmin.test:8080 {\n\tbind 127.0.0.1 ::1"));
-        assert!(caddy.contains("https://phpmyadmin.test:8443 {\n\tbind 127.0.0.1 ::1"));
+        assert!(caddy.contains("http://phpmyadmin.test:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
+        assert!(caddy.contains("https://phpmyadmin.test:8443 {\n\ttls internal\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("http://legacy.test:8080"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:8081"));
 

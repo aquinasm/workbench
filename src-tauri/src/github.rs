@@ -10,7 +10,7 @@ pub struct GitHubStatus {
     pub user_login: Option<String>,
     pub user_name: Option<String>,
     pub user_avatar: Option<String>,
-    pub auth_source: Option<String>, // "gh-cli" | "token"
+    pub auth_source: Option<String>, // "token"
     pub total_repos_count: Option<u32>,
 }
 
@@ -113,23 +113,7 @@ pub fn resolve_github_token() -> Option<(String, String)> {
         }
     }
 
-    // 2. GitHub CLI (gh auth token)
-    let mut cmd = std::process::Command::new("gh");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    if let Ok(out) = cmd.args(["auth", "token"]).output() {
-        if out.status.success() {
-            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !tok.is_empty() {
-                return Some((tok, "gh-cli".to_string()));
-            }
-        }
-    }
-
-    // 3. Environment variables GITHUB_TOKEN or GH_TOKEN
+    // 2. Environment variables GITHUB_TOKEN or GH_TOKEN
     if let Ok(env_tok) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
         let trimmed = env_tok.trim();
         if !trimmed.is_empty() {
@@ -261,7 +245,7 @@ impl LocalRepoIndex {
 
 pub async fn list_github_repos(search: Option<String>) -> Result<Vec<GitHubRepo>, String> {
     let (token, _) = resolve_github_token_async().await.ok_or_else(|| {
-        "GitHub is not connected. Authenticate with GitHub CLI ('gh auth login') or enter a Personal Access Token in Settings."
+        "GitHub is not connected. Enter a Personal Access Token to browse and clone repositories."
             .to_string()
     })?;
 
@@ -490,7 +474,6 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
     )?;
 
     let dest_str = dest.to_string_lossy().to_string();
-    let repo_full_name_clone = repo_full_name.clone();
     let use_ssh = payload.use_ssh;
     let auth_token = if !use_ssh {
         resolve_github_token_async().await.map(|(t, _)| t)
@@ -499,46 +482,21 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
     };
 
     let clone_status = tokio::task::spawn_blocking(move || {
-        // Check if gh CLI is available and authenticated
-        let has_gh = {
-            let mut cmd = std::process::Command::new("gh");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            cmd.args(["auth", "status"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
-
-        if !use_ssh && has_gh {
-            let mut cmd = std::process::Command::new("gh");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            cmd.args(["repo", "clone", &repo_full_name_clone, &dest_str])
-                .output()
-        } else {
-            let mut cmd = std::process::Command::new("git");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            cmd.env("GIT_TERMINAL_PROMPT", "0");
-            // Pass PAT via Git's env-scoped extraheader (never in argv or .git/config) for private HTTPS clones
-            if let Some(tok) = auth_token {
-                let basic = encode_base64(format!("x-access-token:{}", tok).as_bytes());
-                cmd.env("GIT_CONFIG_COUNT", "1")
-                    .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
-                    .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {}", basic));
-            }
-            cmd.args(["clone", "--", &clone_url, &dest_str]).output()
+        let mut cmd = std::process::Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
         }
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        // Pass PAT via Git's env-scoped extraheader (never in argv or .git/config) for private HTTPS clones
+        if let Some(tok) = auth_token {
+            let basic = encode_base64(format!("x-access-token:{}", tok).as_bytes());
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+                .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {}", basic));
+        }
+        cmd.args(["clone", "--", &clone_url, &dest_str]).output()
     })
     .await
     .map_err(|e| format!("Clone task panicked: {}", e))?

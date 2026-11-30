@@ -54,7 +54,7 @@ export interface GitHubStatus {
 	user_login: string | null;
 	user_name: string | null;
 	user_avatar: string | null;
-	auth_source: 'gh-cli' | 'token' | null;
+	auth_source: 'token' | null;
 	total_repos_count?: number | null;
 }
 

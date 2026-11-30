@@ -212,19 +212,6 @@
 		}
 	}
 
-	async function handleAutoDetectCli() {
-		const status = await wb.loadGitHubStatus();
-		if (status?.connected) {
-			await wb.loadGitHubRepos();
-			wb.showToast(`Connected as @${status.user_login} via GitHub CLI!`, 'success');
-		} else {
-			wb.showToast(
-				"GitHub CLI not detected or not logged in. Run 'gh auth login' in your terminal or enter a Personal Access Token below.",
-				'info'
-			);
-		}
-	}
-
 	function getLanguageColor(lang: string | null): string {
 		switch (lang?.toLowerCase()) {
 			case 'rust':
@@ -634,26 +621,11 @@
 				<div class="space-y-3 pt-2">
 					<button
 						type="button"
-						onclick={handleAutoDetectCli}
+						onclick={() => (showTokenModal = true)}
 						class="wb-btn-primary w-full justify-center py-2.5 text-xs font-semibold"
 					>
-						<Sparkles class="h-4 w-4" />
-						Auto-detect from GitHub CLI (`gh`)
-					</button>
-
-					<div class="relative flex items-center py-1">
-						<div class="flex-grow border-t" style="border-color: var(--border-subtle);"></div>
-						<span class="flex-shrink mx-3 text-[11px] font-mono" style="color: var(--text-muted);">OR</span>
-						<div class="flex-grow border-t" style="border-color: var(--border-subtle);"></div>
-					</div>
-
-					<button
-						type="button"
-						onclick={() => (showTokenModal = true)}
-						class="wb-btn w-full justify-center py-2.5 text-xs"
-					>
 						<Key class="h-3.5 w-3.5" />
-						Enter Personal Access Token
+						Connect with Personal Access Token
 					</button>
 				</div>
 
