@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-11-30T06:20:43.987Z",
+  "generated_at": "2026-11-30T11:06:01.651Z",
   "runtimes": [
     {
       "tool": "php",
@@ -140,17 +140,20 @@
         "macos-aarch64": {
           "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.1-stable.zip",
           "format": "zip",
-          "strip_components": 1
+          "strip_components": 1,
+          "sha256": "872883d49965e0cc1d8e477d2d87f2f45930d13f94b34889e53783586f04c715"
         },
         "linux-x86_64": {
           "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz",
           "format": "tar.xz",
-          "strip_components": 1
+          "strip_components": 1,
+          "sha256": "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678"
         },
         "windows-x86_64": {
           "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.1-stable.zip",
           "format": "zip",
-          "strip_components": 1
+          "strip_components": 1,
+          "sha256": "33c1e3d4dd08f1136ddb9c7976cfd2b0ab20296f1565b78ba176a4cbb4e140eb"
         }
       },
       "series": "3.50"
@@ -165,17 +168,20 @@
         "macos-aarch64": {
           "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.47.9-stable.zip",
           "format": "zip",
-          "strip_components": 1
+          "strip_components": 1,
+          "sha256": "6545b85938745dc5070e9faf2adf70233c1811009d87fe6d27bfcda5a04b7698"
         },
         "linux-x86_64": {
           "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.47.9-stable.tar.xz",
           "format": "tar.xz",
-          "strip_components": 1
+          "strip_components": 1,
+          "sha256": "25ed8c3c29d51a7353f2a944310b478af8214920639524b19c50a19e6c044c5a"
         },
         "windows-x86_64": {
           "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.47.9-stable.zip",
           "format": "zip",
-          "strip_components": 1
+          "strip_components": 1,
+          "sha256": "d8e2b5977e09082c6440f89dc1aa887b94c8fbcc3b39222797046295a3f68a9e"
         }
       },
       "series": "3.47"
