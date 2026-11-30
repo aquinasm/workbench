@@ -670,7 +670,7 @@
 								class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
 								style="background-color: var(--accent-soft); color: var(--accent);"
 							>
-								{wb.githubStatus.auth_source === 'gh-cli' ? 'GitHub CLI (gh)' : 'Personal Access Token'}
+								Personal Access Token
 							</span>
 							{#if wb.githubStatus.total_repos_count}
 								<span class="text-[11px] font-mono" style="color: var(--text-muted);">
