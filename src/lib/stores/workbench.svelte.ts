@@ -82,7 +82,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0-beta.6',
+		current_version: '0.1.0-beta.7',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
