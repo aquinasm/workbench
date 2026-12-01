@@ -1006,6 +1006,10 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
     }
     // Skip RDS / MySQL 8 GTID & binlog directives unsupported on local MariaDB
     let upper = trimmed.to_ascii_uppercase();
+    // Never mutate row payload lines (`INSERT ...`) so user text containing DEFINER= or _0900_ is preserved verbatim
+    if upper.starts_with("INSERT ") || upper.starts_with("REPLACE ") {
+        return Some(line.to_string());
+    }
     if upper.starts_with("SET @@GLOBAL.GTID_PURGED")
         || upper.starts_with("SET @@SESSION.SQL_LOG_BIN")
     {
@@ -1115,6 +1119,10 @@ fn run_import_from_file(
         }
     };
 
+    // Best-effort: raise server-side max_allowed_packet to 512M so large extended INSERTs
+    // in multi-dozen-MB dumps don't fail with ERROR 1153 / ERROR 2006 (ignored if non-SUPER user).
+    let _ = run_sql_query(server, "SET GLOBAL max_allowed_packet = 536870912;");
+
     let mut in_file = match File::open(input_path) {
         Ok(f) => f,
         Err(e) => {
@@ -1218,20 +1226,34 @@ fn run_import_from_file(
         })
         .collect();
 
-    if !status.success() {
-        let is_fatal_conn = real_errors.iter().any(|l| {
-            l.contains("ERROR 2002")
-                || l.contains("ERROR 2003")
-                || l.contains("ERROR 1045")
-                || l.contains("ERROR 1049")
-                || l.contains("unknown variable")
-                || l.contains("unknown option")
-        });
-        if is_fatal_conn || copy_res.is_err() {
-            let msg = if real_errors.is_empty() {
+    // Note: `mariadb --force` often exits with status 0 even when statements fail!
+    // Always inspect stderr so partial imports are NEVER silently reported as "success".
+    if !status.success() || !real_errors.is_empty() {
+        let is_fatal = copy_res.is_err()
+            || real_errors.iter().any(|l| {
+                l.contains("ERROR 2002")
+                    || l.contains("ERROR 2003")
+                    || l.contains("ERROR 2006")
+                    || l.contains("ERROR 2013")
+                    || l.contains("ERROR 1153")
+                    || l.contains("ERROR 1045")
+                    || l.contains("ERROR 1049")
+                    || l.contains("ERROR 1064")
+                    || l.contains("unknown variable")
+                    || l.contains("unknown option")
+            });
+        if is_fatal || (!status.success() && real_errors.is_empty()) {
+            let preview: Vec<&str> = real_errors.iter().take(5).copied().collect();
+            let msg = if preview.is_empty() {
                 format!("Import failed with status {}", status)
+            } else if real_errors.len() > 5 {
+                format!(
+                    "{}\n...and {} more error(s)",
+                    preview.join("\n"),
+                    real_errors.len() - 5
+                )
             } else {
-                real_errors.join("\n")
+                preview.join("\n")
             };
             emit_err(&msg);
             return Err(msg);
@@ -1252,7 +1274,7 @@ fn run_import_from_file(
                 percent: 100,
                 file_path: Some(input_path.to_string()),
                 message: format!(
-                    "Imported into {} with {} warning(s): {}",
+                    "Imported into {} with {} error(s) skipped: {}",
                     target_label,
                     real_errors.len(),
                     first_warn
