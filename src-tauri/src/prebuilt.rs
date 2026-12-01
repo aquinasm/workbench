@@ -358,11 +358,17 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
             if let Ok(Some(link_target)) = entry.link_name() {
                 let target_owned = link_target.into_owned();
                 if !link_target_stays_within_dest(&target_owned, &rel, entry_type.is_hard_link()) {
-                    return Err(format!(
-                        "Blocked unsafe bottle link escaping archive root: {} -> {}",
-                        rel.display(),
-                        target_owned.display()
-                    ));
+                    if entry_type.is_hard_link() {
+                        return Err(format!(
+                            "Blocked unsafe bottle hard link escaping archive root: {} -> {}",
+                            rel.display(),
+                            target_owned.display()
+                        ));
+                    }
+                    // Safely skip Cellar-relative symlinks that point outside the bottle root
+                    // (e.g. Homebrew mariadb@11.x `bin/rcmysql -> ../../../../etc/init.d/mysql`)
+                    // without creating them on disk.
+                    continue;
                 }
                 #[cfg(unix)]
                 {
@@ -776,9 +782,9 @@ mod tests {
     }
 
     #[test]
-    fn unpack_bottle_rejects_escaping_symlink_entry() {
+    fn unpack_bottle_skips_escaping_symlink_and_blocks_escaping_hard_link() {
         let tmp = tempdir().unwrap();
-        let tar_gz = tmp.path().join("malicious.tar.gz");
+        let tar_gz = tmp.path().join("cellar-symlink.tar.gz");
         let dest = tmp.path().join("out");
         fs::create_dir_all(&dest).unwrap();
 
@@ -791,14 +797,37 @@ mod tests {
             header.set_size(0);
             header.set_cksum();
             builder
-                .append_link(&mut header, "pkg/1.0/bin/evil", "../../../etc/passwd")
+                .append_link(
+                    &mut header,
+                    "mariadb@11.4/11.4.14/bin/rcmysql",
+                    "../../../../etc/init.d/mysql",
+                )
                 .unwrap();
             builder.into_inner().unwrap().finish().unwrap();
         }
 
-        let res = unpack_bottle_tar_gz(&tar_gz, &dest);
+        // Escaping symlinks (common in Homebrew Cellar bottles) must be safely skipped, never created
+        unpack_bottle_tar_gz(&tar_gz, &dest).unwrap();
+        assert!(dest.join("bin/rcmysql").symlink_metadata().is_err());
+
+        // Escaping hard links must still be rejected
+        let hard_tar = tmp.path().join("malicious-hardlink.tar.gz");
+        {
+            let file = File::create(&hard_tar).unwrap();
+            let enc = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "pkg/1.0/bin/evil", "../../../etc/passwd")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let res = unpack_bottle_tar_gz(&hard_tar, &dest);
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("Blocked unsafe bottle link"));
+        assert!(res.unwrap_err().contains("Blocked unsafe bottle hard link"));
     }
 
     #[test]
