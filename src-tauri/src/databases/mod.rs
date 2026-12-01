@@ -1069,6 +1069,41 @@ fn stream_sanitized_sql<R: Read, W: Write>(reader: R, writer: &mut W) -> std::io
     writer.flush()
 }
 
+/// Extracts actionable SQL error lines from `mariadb` / `mysql` stderr, ignoring
+/// case-insensitive `WARNING:` lines and multi-line echoed SQL statements (`--------------`).
+fn extract_sql_import_errors(stderr_text: &str) -> Vec<String> {
+    let non_warning: Vec<&str> = stderr_text
+        .lines()
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && !t.to_ascii_lowercase().starts_with("warning:")
+                && !t.contains("Using a password on the command line")
+                && !t.chars().all(|c| c == '-')
+        })
+        .collect();
+
+    // MariaDB echoes the entire failing multi-line SQL statement wrapped in `--------------`
+    // before printing `ERROR NNNN (...) at line X: ...`. Prefer those actual error lines.
+    let explicit_errors: Vec<String> = non_warning
+        .iter()
+        .filter(|t| {
+            t.starts_with("ERROR ")
+                || t.contains("unknown variable")
+                || t.contains("unknown option")
+                || t.contains("Access denied")
+                || t.contains("Can't connect")
+        })
+        .map(|s| (*s).to_string())
+        .collect();
+
+    if !explicit_errors.is_empty() {
+        return explicit_errors;
+    }
+
+    non_warning.into_iter().map(|s| s.to_string()).collect()
+}
+
 fn run_import_from_file(
     app: &AppHandle,
     server: &DbServerProfile,
@@ -1216,15 +1251,7 @@ fn run_import_from_file(
         .map_err(|e| format!("Failed waiting for SQL import: {}", e))?;
     let stderr_text = stderr_handle.join().unwrap_or_default().trim().to_string();
 
-    let real_errors: Vec<&str> = stderr_text
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty()
-                && !t.starts_with("Warning:")
-                && !t.contains("Using a password on the command line")
-        })
-        .collect();
+    let real_errors = extract_sql_import_errors(&stderr_text);
 
     // Note: `mariadb --force` often exits with status 0 even when statements fail!
     // Always inspect stderr so partial imports are NEVER silently reported as "success".
@@ -1243,7 +1270,7 @@ fn run_import_from_file(
                     || l.contains("unknown option")
             });
         if is_fatal || (!status.success() && real_errors.is_empty()) {
-            let preview: Vec<&str> = real_errors.iter().take(5).copied().collect();
+            let preview: Vec<&str> = real_errors.iter().take(5).map(String::as_str).collect();
             let msg = if preview.is_empty() {
                 format!("Import failed with status {}", status)
             } else if real_errors.len() > 5 {
@@ -1261,7 +1288,7 @@ fn run_import_from_file(
 
         let first_warn = real_errors
             .first()
-            .copied()
+            .map(String::as_str)
             .unwrap_or("Some statements were skipped.");
         let _ = app.emit(
             "db-transfer-progress",
@@ -1566,5 +1593,28 @@ mod tests {
         assert!(dump_args.contains(&"--host=127.0.0.1".to_string()));
         assert!(dump_args.contains(&"--port=3306".to_string()));
         assert!(dump_args.contains(&"--user=root".to_string()));
+    }
+
+    #[test]
+    fn extract_sql_import_errors_surfaces_error_lines_past_warnings_and_echoed_sql() {
+        let only_warning =
+            "WARNING: option --ssl-verify-server-cert is disabled, because of an insecure passwordless login.\n";
+        assert!(extract_sql_import_errors(only_warning).is_empty());
+
+        let echoed = "\
+WARNING: option --ssl-verify-server-cert is disabled, because of an insecure passwordless login.
+--------------
+INSERT INTO `options` VALUES
+(1, 'a'),
+(2, 'b')
+--------------
+
+ERROR 1064 (42000) at line 12: You have an error in your SQL syntax
+";
+        let errs = extract_sql_import_errors(echoed);
+        assert_eq!(
+            errs,
+            vec!["ERROR 1064 (42000) at line 12: You have an error in your SQL syntax"]
+        );
     }
 }
