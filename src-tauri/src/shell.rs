@@ -164,6 +164,8 @@ pub fn install_shell_integration() -> Result<ShellIntegrationStatus, String> {
     fs::write(&profile_path, updated)
         .map_err(|e| format!("Failed to write {}: {}", profile_path.display(), e))?;
 
+    let _ = crate::runtimes::sync_shims();
+
     Ok(get_shell_status())
 }
 

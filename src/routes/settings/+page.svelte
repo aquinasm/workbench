@@ -388,7 +388,8 @@
 					</div>
 
 					{#if wb.networkStatus}
-						{@const allSynced = wb.networkStatus.missing_domains.length === 0}
+						{@const allSynced =
+							wb.networkStatus.missing_domains.length === 0 && wb.networkStatus.portless_enabled}
 						<span
 							class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
 							style="background-color: {allSynced
@@ -401,7 +402,13 @@
 								class="h-1.5 w-1.5 rounded-full"
 								style="background-color: {allSynced ? 'var(--success)' : 'var(--warning)'};"
 							></span>
-							{allSynced ? 'Synced' : `${wb.networkStatus.missing_domains.length} Pending`}
+							{#if allSynced}
+								Synced
+							{:else if wb.networkStatus.missing_domains.length > 0}
+								{wb.networkStatus.missing_domains.length} Pending
+							{:else}
+								Routing Inactive
+							{/if}
 						</span>
 					{/if}
 				</div>
@@ -428,10 +435,16 @@
 						</div>
 						<div class="flex items-center justify-between gap-2">
 							<span style="color: var(--text-muted);">Routing</span>
-							<strong style="color: {wb.networkStatus.portless_enabled ? 'var(--success)' : 'var(--text-primary)'};">
+							<strong style="color: {wb.networkStatus.portless_enabled ? 'var(--success)' : 'var(--warning)'};">
 								{wb.networkStatus.portless_enabled
 									? 'HTTP :80 / HTTPS :443'
-									: `HTTP :${wb.networkStatus.caddy_port} / HTTPS :${wb.networkStatus.caddy_https_port}`}
+									: `HTTP :${wb.networkStatus.caddy_port} / HTTPS :${wb.networkStatus.caddy_https_port} (Portless inactive)`}
+							</strong>
+						</div>
+						<div class="flex items-center justify-between gap-2">
+							<span style="color: var(--text-muted);">Local SSL CA</span>
+							<strong style="color: {wb.networkStatus.ca_trusted ? 'var(--success)' : 'var(--warning)'};">
+								{wb.networkStatus.ca_trusted ? 'Trusted' : 'Not trusted'}
 							</strong>
 						</div>
 						<div class="flex items-center justify-between gap-2">

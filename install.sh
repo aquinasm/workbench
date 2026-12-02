@@ -34,6 +34,7 @@ if [ "$OS" = "Darwin" ]; then
   codesign --force --deep --sign - /Applications/Workbench.app 2>/dev/null || true
 
   echo "==> Installed /Applications/Workbench.app (${TAG})"
+  echo "==> Launch Workbench to automatically install PATH shims and configure *.test DNS & Local HTTPS CA."
 else
   echo "For Linux or Windows, download the installer from:"
   echo "  https://github.com/${REPO}/releases/tag/${TAG}"

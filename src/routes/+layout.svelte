@@ -7,6 +7,7 @@
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import TerminalDrawer from '$lib/components/TerminalDrawer.svelte';
 	import CommandPalette from '$lib/components/CommandPalette.svelte';
+	import SetupModal from '$lib/components/SetupModal.svelte';
 
 	let { children } = $props();
 	let paletteOpen = $state(false);
@@ -76,6 +77,7 @@
 	</div>
 
 	<CommandPalette bind:open={paletteOpen} />
+	<SetupModal />
 
 	{#if wb.toastMessage}
 		<div

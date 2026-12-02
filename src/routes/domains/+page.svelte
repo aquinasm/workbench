@@ -19,7 +19,8 @@
 		Wifi,
 		RefreshCw,
 		X,
-		AlertCircle
+		AlertCircle,
+		Lock
 	} from 'lucide-svelte';
 
 	const RESERVED_DOMAINS = new Set([
@@ -232,14 +233,17 @@
 	}
 </script>
 
-<div class="mx-auto w-full max-w-[min(1680px,100%)] space-y-6">
-	<!-- Sticky Page Header -->
-	<header class="wb-page-header">
+<div class="mx-auto w-full max-w-6xl space-y-5">
+	<!-- Page Header -->
+	<header
+		class="flex flex-wrap items-end justify-between gap-4 border-b pb-4"
+		style="border-color: var(--border-subtle);"
+	>
 		<div>
-			<h1 class="text-2xl font-semibold tracking-tight" style="color: var(--text-primary);">
+			<h1 class="text-xl font-bold tracking-[-0.025em]" style="color: var(--text-primary);">
 				Domains
 			</h1>
-			<p class="mt-0.5 text-xs" style="color: var(--text-secondary);">
+			<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
 				Manage local <span class="font-mono">.test</span> domains across Caddy and Apache simultaneously.
 			</p>
 		</div>
@@ -264,9 +268,10 @@
 				disabled={wb.trustingCa}
 				onclick={() => wb.trustLocalCa()}
 				class="wb-btn"
+				title="Trust Caddy's local root CA for HTTPS"
 			>
 				<ShieldCheck class="h-3.5 w-3.5" />
-				{wb.trustingCa ? 'Trusting CA...' : 'Trust Local CA'}
+				{wb.trustingCa ? 'Trusting CA...' : wb.networkStatus?.ca_trusted ? 'CA Trusted' : 'Trust Local CA'}
 			</button>
 			<button type="button" onclick={openAddForm} class="wb-btn-primary">
 				<Plus class="h-3.5 w-3.5" />
@@ -275,24 +280,23 @@
 		</div>
 	</header>
 
-	<!-- Live DNS & Routing Status Banner -->
+	<!-- Live DNS, Routing & CA Status Strip -->
 	{#if wb.networkStatus}
 		<section
-			class="flex flex-wrap items-center justify-between gap-3 rounded-[16px] px-4 py-3"
-			style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
+			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
 		>
-			<div class="flex flex-wrap items-center gap-4 text-xs">
+			<div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
 				<div class="flex items-center gap-2">
 					<span
-						class="h-2 w-2 rounded-full"
-						style="background-color: {wb.networkStatus.wildcard_dns_enabled
+						class="h-1.5 w-1.5 rounded-full"
+						style="background-color: {wb.networkStatus.wildcard_dns_enabled ||
+						wb.networkStatus.missing_domains.length === 0
 							? 'var(--success)'
-							: wb.networkStatus.missing_domains.length === 0
-								? 'var(--success)'
-								: 'var(--warning)'};"
+							: 'var(--warning)'};"
 					></span>
-					<span style="color: var(--text-secondary);">DNS:</span>
-					<strong class="font-mono" style="color: var(--text-primary);">
+					<span style="color: var(--text-muted);">DNS</span>
+					<strong class="font-mono font-medium" style="color: var(--text-primary);">
 						{#if wb.networkStatus.wildcard_dns_enabled}
 							*.test
 						{:else if wb.networkStatus.missing_domains.length === 0}
@@ -303,34 +307,52 @@
 					</strong>
 				</div>
 
+				<span class="hidden h-3.5 w-px sm:inline-block" style="background-color: var(--border-subtle);"></span>
+
 				<div class="flex items-center gap-2">
 					<span
-						class="h-2 w-2 rounded-full"
+						class="h-1.5 w-1.5 rounded-full"
 						style="background-color: {wb.networkStatus.portless_enabled
 							? 'var(--success)'
-							: 'var(--text-muted)'};"
+							: 'var(--warning)'};"
 					></span>
-					<span style="color: var(--text-secondary);">Routing:</span>
-					<strong class="font-mono" style="color: var(--text-primary);">
+					<span style="color: var(--text-muted);">Routing</span>
+					<strong class="font-mono font-medium" style="color: var(--text-primary);">
 						{wb.networkStatus.portless_enabled
-							? 'HTTP :80 / HTTPS :443'
+							? ':80 / :443'
 							: `:${wb.networkStatus.caddy_port} / :${wb.networkStatus.caddy_https_port}`}
 					</strong>
 				</div>
 
+				<span class="hidden h-3.5 w-px sm:inline-block" style="background-color: var(--border-subtle);"></span>
+
+				<div class="flex items-center gap-2">
+					<span
+						class="h-1.5 w-1.5 rounded-full"
+						style="background-color: {wb.networkStatus.ca_trusted
+							? 'var(--success)'
+							: 'var(--warning)'};"
+					></span>
+					<span style="color: var(--text-muted);">SSL CA</span>
+					<strong class="font-mono font-medium" style="color: var(--text-primary);">
+						{wb.networkStatus.ca_trusted ? 'Trusted' : 'Untrusted'}
+					</strong>
+				</div>
+			</div>
+
+			<div class="flex items-center gap-3">
+				{#if !wb.networkStatus.wildcard_dns_enabled || !wb.networkStatus.portless_enabled}
+					<span class="text-[11px]" style="color: var(--warning);">
+						Setup needed
+					</span>
+				{/if}
 				{#if wb.networkStatus.lan_ip}
-					<div class="flex items-center gap-1.5 font-mono" style="color: var(--text-muted);">
+					<div class="flex items-center gap-1.5 font-mono text-[11px]" style="color: var(--text-muted);">
 						<Wifi class="h-3.5 w-3.5" style="color: var(--accent);" />
 						{wb.networkStatus.lan_ip}
 					</div>
 				{/if}
 			</div>
-
-			{#if !wb.networkStatus.wildcard_dns_enabled || !wb.networkStatus.portless_enabled}
-				<span class="text-[11px]" style="color: var(--text-muted);">
-					Run <strong style="color: var(--text-primary);">Setup .test DNS</strong> to enable automatic local domain resolution.
-				</span>
-			{/if}
 		</section>
 	{/if}
 
@@ -515,8 +537,8 @@
 	<!-- Search & Filter Toolbar -->
 	<div class="flex flex-wrap items-center justify-between gap-3">
 		<div
-			class="flex min-w-[240px] flex-1 max-w-md items-center gap-2 rounded-[10px] px-3 py-2"
-			style="background-color: var(--bg-surface);"
+			class="flex h-9 min-w-[220px] flex-1 max-w-md items-center gap-2 rounded-xl border px-3"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
 		>
 			<Search class="h-3.5 w-3.5 shrink-0" style="color: var(--text-muted);" />
 			<input
@@ -526,9 +548,23 @@
 				class="wb-bare-input min-w-0 flex-1 text-xs"
 				style="color: var(--text-primary);"
 			/>
+			{#if searchQuery}
+				<button
+					type="button"
+					onclick={() => (searchQuery = '')}
+					class="rounded p-0.5 transition hover:bg-[var(--bg-elevated)]"
+					style="color: var(--text-muted);"
+					aria-label="Clear filter"
+				>
+					<X class="h-3 w-3" />
+				</button>
+			{/if}
 		</div>
 
-		<div class="flex items-center gap-1.5">
+		<div
+			class="inline-flex items-center gap-0.5 rounded-xl border p-1"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
+		>
 			{#each [
 				{ id: 'all', label: `All (${sites.length})` },
 				{ id: 'caddy', label: 'Caddy' },
@@ -538,10 +574,10 @@
 				<button
 					type="button"
 					onclick={() => (serverFilter = tab.id as 'all' | 'caddy' | 'apache' | 'https')}
-					class="rounded-[9px] px-3 py-1.5 text-xs font-medium transition"
+					class="rounded-lg px-2.5 py-1 text-xs font-medium transition"
 					style={serverFilter === tab.id
 						? 'background-color: var(--accent-soft); color: var(--accent);'
-						: 'background-color: var(--bg-surface); color: var(--text-secondary);'}
+						: 'color: var(--text-secondary);'}
 				>
 					{tab.label}
 				</button>
@@ -550,38 +586,53 @@
 	</div>
 
 	<!-- Built-in System Domain (phpMyAdmin) -->
-	<section class="space-y-2.5">
+	<section class="space-y-2">
 		<div class="wb-kicker">System Domain</div>
 		<div
-			class="flex flex-wrap items-center justify-between gap-3 rounded-[16px] px-4 py-3.5"
-			style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
+			class="flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 transition hover:bg-[var(--bg-surface-hover)]"
+			style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
 		>
 			<div class="flex min-w-0 items-center gap-3">
 				<div
-					class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]"
-					style="background-color: var(--accent-soft); color: var(--accent);"
+					class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+					style="background-color: {wb.networkStatus?.portless_enabled
+						? 'color-mix(in srgb, var(--success) 14%, transparent)'
+						: 'var(--accent-soft)'}; color: {wb.networkStatus?.portless_enabled
+						? 'var(--success)'
+						: 'var(--accent)'};"
+					title={wb.networkStatus?.portless_enabled ? 'HTTPS enabled' : 'Local HTTP'}
 				>
-					<Globe class="h-4 w-4" />
+					{#if wb.networkStatus?.portless_enabled}
+						<Lock class="h-3.5 w-3.5" />
+					{:else}
+						<Globe class="h-3.5 w-3.5" />
+					{/if}
 				</div>
 				<div class="min-w-0">
 					<div class="flex flex-wrap items-center gap-2">
-						<span class="font-mono text-sm font-semibold" style="color: var(--text-primary);">
+						<button
+							type="button"
+							onclick={() => api.openExternalUrl(pmaUrl)}
+							class="font-mono text-[13px] font-semibold transition hover:underline"
+							style="color: var(--text-primary);"
+						>
 							phpmyadmin.test
-						</span>
+						</button>
 						<span class="wb-pill text-[10px] font-mono">SYSTEM</span>
 						<span class="wb-pill text-[10px] font-mono">Caddy → :8088</span>
 					</div>
-					<div class="mt-0.5 text-xs" style="color: var(--text-secondary);">
+					<div class="mt-0.5 truncate text-[11.5px]" style="color: var(--text-muted);">
 						Reserved built-in domain for phpMyAdmin web interface
 					</div>
 				</div>
 			</div>
 
-			<div class="flex items-center gap-2">
+			<div class="flex shrink-0 items-center gap-1">
 				<button
 					type="button"
 					onclick={() => copyUrl('phpmyadmin.test', pmaUrl)}
-					class="wb-btn px-2.5"
+					class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+					style="color: var(--text-secondary);"
 					title="Copy URL"
 				>
 					{#if copiedDomain === 'phpmyadmin.test'}
@@ -593,29 +644,30 @@
 				<button
 					type="button"
 					onclick={() => api.openExternalUrl(pmaUrl)}
-					class="wb-btn"
+					class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+					style="color: var(--text-secondary);"
+					title="Open in Browser"
 				>
 					<ExternalLink class="h-3.5 w-3.5" />
-					Open
 				</button>
 			</div>
 		</div>
 	</section>
 
 	<!-- Linked Project Domains -->
-	<section class="space-y-2.5">
+	<section class="space-y-2">
 		<div class="wb-kicker">Project Domains ({filteredSites.length})</div>
 
 		{#if filteredSites.length === 0}
 			<div
-				class="flex flex-col items-center justify-center rounded-[18px] px-6 py-12 text-center"
-				style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
+				class="flex flex-col items-center justify-center rounded-2xl border px-6 py-12 text-center"
+				style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
 			>
-				<Globe class="h-8 w-8" style="color: var(--text-muted);" />
+				<Globe class="h-7 w-7" style="color: var(--text-muted);" />
 				<p class="mt-3 text-sm font-medium" style="color: var(--text-primary);">
 					{sites.length === 0 ? 'No custom domains linked yet' : 'No domains match your filter'}
 				</p>
-				<p class="mt-1 text-xs" style="color: var(--text-secondary);">
+				<p class="mt-1 text-xs" style="color: var(--text-muted);">
 					Link any project to a clean <span class="font-mono">.test</span> domain backed by Caddy or Apache.
 				</p>
 				{#if sites.length === 0}
@@ -626,24 +678,30 @@
 				{/if}
 			</div>
 		{:else}
-			<div class="space-y-2.5">
+			<div
+				class="overflow-hidden rounded-2xl border divide-y"
+				style="background-color: var(--bg-surface); border-color: var(--border-subtle); --tw-divide-color: var(--border-subtle);"
+			>
 				{#each filteredSites as site (site.domain)}
 					{@const siteUrl = buildSiteUrl(site, wb.networkStatus)}
 					<div
-						class="flex flex-wrap items-center justify-between gap-3 rounded-[16px] px-4 py-3.5 transition"
-						style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
+						class="group flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-[var(--bg-surface-hover)]"
+						style="border-color: var(--border-subtle);"
 					>
 						<div class="flex min-w-0 flex-1 items-center gap-3">
 							<div
-								class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]"
-								style="background-color: var(--bg-elevated); color: {site.https
-									? 'var(--accent)'
-									: 'var(--text-secondary)'};"
+								class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+								style="background-color: {site.https
+									? 'color-mix(in srgb, var(--success) 14%, transparent)'
+									: 'var(--bg-elevated)'}; color: {site.https
+									? 'var(--success)'
+									: 'var(--text-muted)'};"
+								title={site.https ? 'HTTPS enabled' : 'HTTP only'}
 							>
 								{#if site.https}
-									<ShieldCheck class="h-4 w-4" />
+									<Lock class="h-3.5 w-3.5" />
 								{:else}
-									<Globe class="h-4 w-4" />
+									<Globe class="h-3.5 w-3.5" />
 								{/if}
 							</div>
 
@@ -652,10 +710,11 @@
 									<button
 										type="button"
 										onclick={() => api.openExternalUrl(siteUrl)}
-										class="font-mono text-sm font-semibold hover:underline"
+										class="truncate font-mono text-[13px] font-semibold transition hover:underline"
 										style="color: var(--text-primary);"
+										title="Open {siteUrl}"
 									>
-										{siteUrl}
+										{site.domain}
 									</button>
 									<span
 										class="wb-pill font-mono text-[10px] uppercase"
@@ -670,14 +729,6 @@
 											? `Proxy :${site.proxy_port ?? 5173}`
 											: site.mode}
 									</span>
-									{#if site.https}
-										<span
-											class="wb-pill font-mono text-[10px]"
-											style="color: var(--success);"
-										>
-											HTTPS
-										</span>
-									{/if}
 									{#if site.expose_lan}
 										<span class="wb-pill font-mono text-[10px]">LAN</span>
 									{/if}
@@ -688,12 +739,13 @@
 							</div>
 						</div>
 
-						<div class="flex items-center gap-1.5">
+						<div class="flex shrink-0 items-center gap-0.5">
 							<button
 								type="button"
 								onclick={() => copyUrl(site.domain, siteUrl)}
-								class="wb-btn px-2.5"
-								title="Copy URL"
+								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+								style="color: var(--text-secondary);"
+								title="Copy {siteUrl}"
 							>
 								{#if copiedDomain === site.domain}
 									<Check class="h-3.5 w-3.5" style="color: var(--success);" />
@@ -704,7 +756,8 @@
 							<button
 								type="button"
 								onclick={() => api.openExternalUrl(siteUrl)}
-								class="wb-btn px-2.5"
+								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+								style="color: var(--text-secondary);"
 								title="Open in Browser"
 							>
 								<ExternalLink class="h-3.5 w-3.5" />
@@ -712,7 +765,8 @@
 							<button
 								type="button"
 								onclick={() => openEditForm(site)}
-								class="wb-btn px-2.5"
+								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+								style="color: var(--text-secondary);"
 								title="Edit Domain"
 							>
 								<Pencil class="h-3.5 w-3.5" />
@@ -720,7 +774,8 @@
 							<button
 								type="button"
 								onclick={() => goto(`/projects/detail?path=${encodeURIComponent(site.project_path)}`)}
-								class="wb-btn px-2.5"
+								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+								style="color: var(--text-secondary);"
 								title="Open Project"
 							>
 								<FolderOpen class="h-3.5 w-3.5" />
@@ -728,7 +783,8 @@
 							<button
 								type="button"
 								onclick={() => wb.removeLocalSite(site.domain)}
-								class="wb-btn px-2.5 hover:text-[var(--danger)]"
+								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+								style="color: var(--text-muted);"
 								title="Unlink Domain"
 							>
 								<Trash2 class="h-3.5 w-3.5" />

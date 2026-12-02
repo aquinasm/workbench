@@ -525,16 +525,22 @@
 
 											<!-- Linked Domain Badge -->
 											{#if site}
-												<div class="flex items-center gap-1.5 pt-0.5">
+												<div class="flex min-w-0 items-center gap-1.5 pt-0.5">
 													<span
-														class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-medium transition"
+														class="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-medium transition"
 														style="background-color: var(--accent-soft); color: var(--accent);"
 													>
-														<Globe class="h-3 w-3" />
-														<span>{site.domain}</span>
+														<Globe class="h-3 w-3 shrink-0" />
+														<span class="truncate">{site.domain}</span>
 													</span>
 													{#if site.https}
-														<span class="font-mono text-[10px] text-[var(--success)]">HTTPS</span>
+														<span
+															class="inline-flex shrink-0 items-center text-[var(--success)]"
+															title="HTTPS enabled"
+															aria-label="HTTPS enabled"
+														>
+															<Lock class="h-3 w-3" />
+														</span>
 													{/if}
 												</div>
 											{/if}

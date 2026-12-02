@@ -10,6 +10,12 @@ pub fn is_local_test_dns_running() -> bool {
     DNS_RUNNING.load(Ordering::Relaxed)
 }
 
+pub fn ensure_local_test_dns_running() {
+    if !is_local_test_dns_running() {
+        spawn_local_test_dns();
+    }
+}
+
 /// Spawns a lightweight, zero-dependency UDP DNS responder on `127.0.0.1:15353`
 /// that answers every `*.test` query with `127.0.0.1` (A) and `::1` (AAAA).
 /// Paired with `/etc/resolver/test` on macOS, this gives instant wildcard `.test`
@@ -82,7 +88,7 @@ pub fn build_dns_response(query: &[u8]) -> Option<Vec<u8>> {
     let rd = query[2] & 0x01; // Preserve Recursion Desired bit
     let flags_hi = 0x84 | rd; // QR=1 (response), AA=1 (authoritative)
     let rcode: u8 = if is_test_domain { 0 } else { 3 }; // NOERROR vs NXDOMAIN
-    let flags_lo = rcode;
+    let flags_lo = 0x80 | rcode; // RA=1 (Recursion Available) + RCODE
     resp.push(flags_hi);
     resp.push(flags_lo);
     resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1

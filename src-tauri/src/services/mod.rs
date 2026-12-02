@@ -2703,6 +2703,7 @@ pub struct NetworkStatus {
     pub apache_port: u16,
     pub portless_enabled: bool,
     pub wildcard_dns_enabled: bool,
+    pub ca_trusted: bool,
 }
 
 pub fn get_local_lan_ip() -> Option<String> {
@@ -2797,6 +2798,41 @@ fn find_caddy_binary() -> Option<PathBuf> {
 const PF_ANCHOR_NAME: &str = "dev.aquinas.workbench";
 #[cfg(target_os = "macos")]
 const PF_ANCHOR_PATH: &str = "/etc/pf.anchors/dev.aquinas.workbench";
+#[cfg(target_os = "macos")]
+const PF_LAUNCHDAEMON_LABEL: &str = "dev.aquinas.workbench.pf";
+#[cfg(target_os = "macos")]
+const PF_LAUNCHDAEMON_PATH: &str = "/Library/LaunchDaemons/dev.aquinas.workbench.pf.plist";
+
+#[cfg(target_os = "macos")]
+fn build_macos_pf_launchdaemon() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/sbin/pfctl</string>
+        <string>-E</string>
+        <string>-f</string>
+        <string>/etc/pf.conf</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#,
+        label = PF_LAUNCHDAEMON_LABEL
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn tcp_port_accepts_loopback(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
 
 fn is_portless_routing_active(caddy_port: u16) -> bool {
     if caddy_port == 80 {
@@ -2804,13 +2840,28 @@ fn is_portless_routing_active(caddy_port: u16) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        if !Path::new(PF_ANCHOR_PATH).is_file() {
+        let Ok(anchor) = fs::read_to_string(PF_ANCHOR_PATH) else {
+            return false;
+        };
+        if !anchor.contains(&format!("port {}", caddy_port)) {
             return false;
         }
-        if let Ok(pf_conf) = fs::read_to_string("/etc/pf.conf") {
-            return pf_conf.contains(PF_ANCHOR_NAME);
+        let Ok(pf_conf) = fs::read_to_string("/etc/pf.conf") else {
+            return false;
+        };
+        if !pf_conf.contains(PF_ANCHOR_NAME) {
+            return false;
         }
-        false
+        // Require the boot LaunchDaemon so pf stays enabled across macOS reboots.
+        if !Path::new(PF_LAUNCHDAEMON_PATH).is_file() {
+            return false;
+        }
+        // Live verification: if Caddy is currently listening on `caddy_port`, verify that
+        // loopback port 80 actually forwards to it (catches pf being disabled at runtime).
+        if tcp_port_accepts_loopback(caddy_port) && !tcp_port_accepts_loopback(80) {
+            return false;
+        }
+        true
     }
     #[cfg(target_os = "linux")]
     {
@@ -2934,6 +2985,7 @@ pub fn get_network_status() -> Result<NetworkStatus, String> {
     };
     let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
     let portless_enabled = is_portless_routing_active(caddy_port);
+    let ca_trusted = is_local_ca_trusted();
 
     Ok(NetworkStatus {
         lan_ip: get_local_lan_ip(),
@@ -2946,10 +2998,55 @@ pub fn get_network_status() -> Result<NetworkStatus, String> {
         apache_port,
         portless_enabled,
         wildcard_dns_enabled,
+        ca_trusted,
     })
 }
 
+fn is_local_ca_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(cert) = caddy_local_root_cert_path() else {
+            return false;
+        };
+        if !cert.is_file() {
+            return false;
+        }
+        std::process::Command::new("security")
+            .args(["verify-cert", "-c"])
+            .arg(&cert)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            "/usr/local/share/ca-certificates/workbench-caddy-local-ca.crt",
+            "/etc/pki/ca-trust/source/anchors/workbench-caddy-local-ca.crt",
+            "/etc/ca-certificates/trust-source/anchors/workbench-caddy-local-ca.crt",
+            "/etc/pki/trust/anchors/workbench-caddy-local-ca.crt",
+        ]
+        .iter()
+        .any(|p| Path::new(p).is_file())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("certutil");
+        cmd.creation_flags(0x08000000);
+        cmd.args(["-verifystore", "Root", "Caddy Local Authority"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
+    crate::dns::ensure_local_test_dns_running();
     let cfg = load_config()?;
     let hosts_path = hosts_file_path();
     let existing = fs::read_to_string(&hosts_path)
@@ -2979,14 +3076,8 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
         caddy_port.saturating_add(363)
     };
 
-    // Fast path: on macOS, if BOTH wildcard /etc/resolver/test and portless pf routing are already active,
-    // no elevation or /etc/hosts write is ever needed again!
-    #[cfg(target_os = "macos")]
-    if is_wildcard_dns_active() && is_portless_routing_active(caddy_port) {
-        return get_network_status();
-    }
-
-    // Fast path: direct write if process already has permission AND portless routing is already active
+    // Fast path (non-macOS): direct write if process already has permission AND portless routing is already active
+    #[cfg(not(target_os = "macos"))]
     if is_portless_routing_active(caddy_port) && fs::write(&hosts_path, &updated).is_ok() {
         return get_network_status();
     }
@@ -3028,13 +3119,16 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
     #[cfg(target_os = "macos")]
     {
         // One-time setup: configure wildcard /etc/resolver/test (zero future password prompts!),
-        // portless loopback pf anchor (80/443 -> 8080/8443), and clean stale /etc/hosts entries.
+        // portless loopback pf anchor (80/443 -> 8080/8443), a boot LaunchDaemon so pf stays
+        // enabled across macOS reboots, and clean stale /etc/hosts entries.
         let staged_pf_anchor =
             tmp_dir.join(format!(".pf-anchor-{}-{}.staged", std::process::id(), unique_ts));
         let staged_pf_conf =
             tmp_dir.join(format!(".pf-conf-{}-{}.staged", std::process::id(), unique_ts));
         let staged_resolver =
             tmp_dir.join(format!(".resolver-test-{}-{}.staged", std::process::id(), unique_ts));
+        let staged_plist =
+            tmp_dir.join(format!(".pf-plist-{}-{}.staged", std::process::id(), unique_ts));
 
         let anchor_content = build_macos_pf_anchor(caddy_port, caddy_https_port);
         let existing_pf_conf = fs::read_to_string("/etc/pf.conf").unwrap_or_default();
@@ -3043,17 +3137,27 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
             "# Managed by Workbench — wildcard *.test local DNS\nnameserver 127.0.0.1\nport {}\n",
             crate::dns::LOCAL_DNS_PORT
         );
+        let plist_content = build_macos_pf_launchdaemon();
 
         let _ = fs::write(&staged_pf_anchor, anchor_content);
         let _ = fs::write(&staged_pf_conf, patched_pf_conf);
         let _ = fs::write(&staged_resolver, resolver_content);
+        let _ = fs::write(&staged_plist, plist_content);
 
         let anchor_str = staged_pf_anchor.to_string_lossy().to_string();
         let pf_conf_str = staged_pf_conf.to_string_lossy().to_string();
         let resolver_str = staged_resolver.to_string_lossy().to_string();
+        let plist_str = staged_plist.to_string_lossy().to_string();
 
         // Pass paths via argv and use AppleScript `quoted form of` to eliminate injection risks
-        let script = "on run argv\nset hostsSrc to item 1 of argv\nset anchorSrc to item 2 of argv\nset pfConfSrc to item 3 of argv\nset resolverSrc to item 4 of argv\ndo shell script \"cp \" & quoted form of hostsSrc & \" /etc/hosts && chmod 644 /etc/hosts && mkdir -p /etc/resolver && cp \" & quoted form of resolverSrc & \" /etc/resolver/test && chmod 644 /etc/resolver/test && cp \" & quoted form of anchorSrc & \" /etc/pf.anchors/dev.aquinas.workbench && chmod 644 /etc/pf.anchors/dev.aquinas.workbench && cp \" & quoted form of pfConfSrc & \" /etc/pf.conf && chmod 644 /etc/pf.conf && pfctl -f /etc/pf.conf && (pfctl -E >/dev/null 2>&1 || true) && dscacheutil -flushcache && killall -HUP mDNSResponder\" with administrator privileges\nend run";
+        let script = "on run argv\n\
+            set hostsSrc to item 1 of argv\n\
+            set anchorSrc to item 2 of argv\n\
+            set pfConfSrc to item 3 of argv\n\
+            set resolverSrc to item 4 of argv\n\
+            set plistSrc to item 5 of argv\n\
+            do shell script \"cp \" & quoted form of hostsSrc & \" /etc/hosts && chmod 644 /etc/hosts && mkdir -p /etc/resolver && cp \" & quoted form of resolverSrc & \" /etc/resolver/test && chmod 644 /etc/resolver/test && cp \" & quoted form of anchorSrc & \" /etc/pf.anchors/dev.aquinas.workbench && chmod 644 /etc/pf.anchors/dev.aquinas.workbench && cp \" & quoted form of pfConfSrc & \" /etc/pf.conf && chmod 644 /etc/pf.conf && cp \" & quoted form of plistSrc & \" /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && chown root:wheel /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && chmod 644 /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && /sbin/pfctl -f /etc/pf.conf && (/sbin/pfctl -E >/dev/null 2>&1 || true) && (launchctl bootout system/dev.aquinas.workbench.pf >/dev/null 2>&1 || true) && (launchctl bootstrap system /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist >/dev/null 2>&1 || launchctl load -w /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist >/dev/null 2>&1 || true) && dscacheutil -flushcache && killall -HUP mDNSResponder\" with administrator privileges\n\
+            end run";
         let out = std::process::Command::new("osascript")
             .args([
                 "-e",
@@ -3063,6 +3167,7 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
                 &anchor_str,
                 &pf_conf_str,
                 &resolver_str,
+                &plist_str,
             ])
             .output()
             .map_err(|e| format!("Failed launching macOS elevation prompt: {}", e))?;
@@ -3070,6 +3175,7 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
         let _ = fs::remove_file(&staged_pf_anchor);
         let _ = fs::remove_file(&staged_pf_conf);
         let _ = fs::remove_file(&staged_resolver);
+        let _ = fs::remove_file(&staged_plist);
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(if err.is_empty() {

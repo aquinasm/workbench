@@ -24,6 +24,7 @@ export interface NetworkStatus {
 	apache_port: number;
 	portless_enabled: boolean;
 	wildcard_dns_enabled: boolean;
+	ca_trusted: boolean;
 }
 
 export interface DbServerProfile {
@@ -50,6 +51,7 @@ export interface WorkbenchConfig {
 	db_servers?: DbServerProfile[];
 	github_token?: string | null;
 	auto_check_updates?: boolean;
+	initial_setup_completed?: boolean;
 }
 
 export interface GitHubStatus {

@@ -80,6 +80,8 @@ pub struct WorkbenchConfig {
     pub github_token: Option<String>,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub initial_setup_completed: bool,
 }
 
 fn default_auto_check_updates() -> bool {
@@ -123,6 +125,7 @@ impl Default for WorkbenchConfig {
             db_servers: default_db_servers(),
             github_token: None,
             auto_check_updates: true,
+            initial_setup_completed: false,
         }
     }
 }

@@ -87,7 +87,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0-beta.12',
+		current_version: '0.1.0-beta.13',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
@@ -102,6 +102,10 @@ class WorkbenchStore {
 	networkStatus = $state<NetworkStatus | null>(null);
 	syncingDns = $state(false);
 	trustingCa = $state(false);
+
+	// First-run / initial setup prompt (Shims, Local DNS, HTTPS CA)
+	setupPromptOpen = $state(false);
+	setupRunning = $state(false);
 
 	// GitHub Integration
 	githubStatus = $state<GitHubStatus | null>(null);
@@ -267,8 +271,11 @@ class WorkbenchStore {
 			),
 			this.refreshStats(),
 			this.refreshShellStatus(),
-			this.refreshServices()
+			this.refreshServices(),
+			this.refreshNetworkStatus()
 		]);
+
+		void this.runInitialSetupCheck();
 
 		// Stage 2: Heavy disk-size, catalog sync & toolchain scans run in background without blocking initial render
 		void Promise.all([
@@ -277,7 +284,6 @@ class WorkbenchStore {
 			this.refreshRustup(),
 			this.refreshCaches(),
 			this.config.auto_check_updates !== false ? this.checkForUpdates(false) : Promise.resolve(),
-			this.refreshNetworkStatus(),
 			this.loadGitHubStatus()
 		]);
 
@@ -343,13 +349,53 @@ class WorkbenchStore {
 		}
 	}
 
+	async runInitialSetupCheck() {
+		if (this.config.initial_setup_completed) return;
+
+		// 1. Auto-install PATH shims silently (no admin privileges required)
+		if (this.shellStatus && !this.shellStatus.installed) {
+			try {
+				this.shellStatus = await api.installShellIntegration();
+			} catch {
+				// Leave for manual retry inside the setup modal
+			}
+		}
+
+		const shellReady = this.shellStatus?.installed === true;
+		const dnsReady =
+			this.networkStatus != null &&
+			this.networkStatus.missing_domains.length === 0 &&
+			this.networkStatus.portless_enabled;
+		const caReady = this.networkStatus?.ca_trusted === true;
+
+		if (shellReady && dnsReady && caReady) {
+			await this.saveConfig({ initial_setup_completed: true });
+			return;
+		}
+
+		this.setupPromptOpen = true;
+	}
+
+	async dismissInitialSetup() {
+		this.setupPromptOpen = false;
+		if (!this.config.initial_setup_completed) {
+			await this.saveConfig({ initial_setup_completed: true });
+		}
+	}
+
 	async syncHostsDns() {
 		this.syncingDns = true;
 		try {
 			this.networkStatus = await api.syncHostsFile();
-			this.showToast('Local .test DNS entries synced to hosts file', 'success');
+			if (this.networkStatus.wildcard_dns_enabled && this.networkStatus.portless_enabled) {
+				this.showToast('Wildcard *.test DNS & portless :80/:443 routing active', 'success');
+			} else {
+				this.showToast('Local .test DNS configuration synced', 'success');
+			}
+			return true;
 		} catch (e) {
 			this.showToast(`DNS sync failed: ${e}`, 'error');
+			return false;
 		} finally {
 			this.syncingDns = false;
 		}
@@ -359,9 +405,12 @@ class WorkbenchStore {
 		this.trustingCa = true;
 		try {
 			const msg = await api.trustLocalCa();
+			await this.refreshNetworkStatus();
 			this.showToast(msg, 'success');
+			return true;
 		} catch (e) {
 			this.showToast(`Trust CA failed: ${e}`, 'error');
+			return false;
 		} finally {
 			this.trustingCa = false;
 		}
