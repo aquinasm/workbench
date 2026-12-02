@@ -663,8 +663,10 @@ pub fn strip_sql_definer_line(line: &str) -> String {
                     if b == b'`' || b == b'\'' || b == b'"' {
                         in_quote = Some(b);
                         end_offset = i + 1;
-                    } else if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                    } else if b == b' ' || b == b'\t' {
                         end_offset = i + 1;
+                        break;
+                    } else if b == b'\r' || b == b'\n' || b == b';' {
                         break;
                     } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
                         break;
@@ -1006,8 +1008,12 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
     }
     // Skip RDS / MySQL 8 GTID & binlog directives unsupported on local MariaDB
     let upper = trimmed.to_ascii_uppercase();
-    // Never mutate row payload lines (`INSERT ...`) so user text containing DEFINER= or _0900_ is preserved verbatim
-    if upper.starts_with("INSERT ") || upper.starts_with("REPLACE ") {
+    // Never mutate row payload lines (`INSERT ...`, `REPLACE ...`, or multi-line value rows starting with `(`)
+    // so user data containing DEFINER= or _0900_ is preserved verbatim without corrupting quotes.
+    if upper.starts_with("INSERT ")
+        || upper.starts_with("REPLACE ")
+        || trimmed.starts_with('(')
+    {
         return Some(line.to_string());
     }
     if upper.starts_with("SET @@GLOBAL.GTID_PURGED")
@@ -1016,7 +1022,10 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
         return None;
     }
 
-    let mut out = if line.contains("DEFINER=") || line.contains("definer=") {
+    let is_ddl_or_cond = upper.starts_with("CREATE ")
+        || upper.starts_with("ALTER ")
+        || trimmed.starts_with("/*!");
+    let mut out = if is_ddl_or_cond && (line.contains("DEFINER=") || line.contains("definer=")) {
         strip_sql_definer_line(line)
     } else {
         line.to_string()
@@ -1036,16 +1045,28 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
 }
 
 fn stream_sanitized_sql<R: Read, W: Write>(reader: R, writer: &mut W) -> std::io::Result<()> {
+    // Session-scoped settings for faster, order-independent imports; automatically reset
+    // when the `mariadb` CLI session closes at EOF (no trailing footer needed, avoiding
+    // syntax errors if a dump leaves a custom DELIMITER active or omits a final semicolon).
     writer.write_all(
         b"SET FOREIGN_KEY_CHECKS=0;\nSET UNIQUE_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n",
     )?;
     let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
     let mut raw_line = Vec::with_capacity(8192);
+    let mut in_skipped_stmt = false;
     loop {
         raw_line.clear();
         let n = buf_reader.read_until(b'\n', &mut raw_line)?;
         if n == 0 {
             break;
+        }
+        if in_skipped_stmt {
+            if let Ok(text) = std::str::from_utf8(&raw_line) {
+                if text.trim_end().ends_with(';') {
+                    in_skipped_stmt = false;
+                }
+            }
+            continue;
         }
         // Only run string sanitization on valid UTF-8 lines that contain known MySQL/MariaDB hazards;
         // binary BLOB INSERT lines pass through verbatim without allocating or corrupting bytes.
@@ -1059,13 +1080,20 @@ fn stream_sanitized_sql<R: Read, W: Write>(reader: R, writer: &mut W) -> std::io
             {
                 if let Some(cleaned) = sanitize_sql_import_line(text) {
                     writer.write_all(cleaned.as_bytes())?;
+                } else {
+                    let upper = text.trim_start().to_ascii_uppercase();
+                    if (upper.starts_with("SET @@GLOBAL.GTID_PURGED")
+                        || upper.starts_with("SET @@SESSION.SQL_LOG_BIN"))
+                        && !text.trim_end().ends_with(';')
+                    {
+                        in_skipped_stmt = true;
+                    }
                 }
                 continue;
             }
         }
         writer.write_all(&raw_line)?;
     }
-    writer.write_all(b"\nSET FOREIGN_KEY_CHECKS=1;\nSET UNIQUE_CHECKS=1;\n")?;
     writer.flush()
 }
 
@@ -1559,8 +1587,11 @@ mod tests {
     fn stream_sanitized_sql_rewrites_hazards_and_preserves_binary_blobs() {
         let mut input: Vec<u8> = Vec::new();
         input.extend_from_slice(b"/*!999999\\- enable the sandbox mode */\n");
-        input.extend_from_slice(b"SET @@GLOBAL.GTID_PURGED='abc';\n");
+        input.extend_from_slice(b"SET @@GLOBAL.GTID_PURGED='abc,\n");
+        input.extend_from_slice(b"def';\n");
+        input.extend_from_slice(b"CREATE DEFINER=`root`@`localhost`\nPROCEDURE p() BEGIN SELECT 1; END;\n");
         input.extend_from_slice(b"CREATE TABLE t (a TEXT) COLLATE=utf8mb4_0900_ai_ci;\n");
+        input.extend_from_slice(b"INSERT INTO notes VALUES\n(1, 'keep DEFINER=foo intact');\n");
         input.extend_from_slice(b"INSERT INTO blobs VALUES (X'00', '\xff\xfe\x80');\n");
 
         let mut output: Vec<u8> = Vec::new();
@@ -1569,7 +1600,11 @@ mod tests {
         let lossy = String::from_utf8_lossy(&output);
         assert!(!lossy.contains("999999"));
         assert!(!lossy.contains("GTID_PURGED"));
+        assert!(!lossy.contains("def';"));
+        assert!(lossy.contains("CREATE \nPROCEDURE p()"));
         assert!(lossy.contains("utf8mb4_unicode_ci"));
+        assert!(lossy.contains("(1, 'keep DEFINER=foo intact');"));
+        assert!(!lossy.contains("SET FOREIGN_KEY_CHECKS=1"));
         assert!(output.windows(3).any(|w| w == [0xff, 0xfe, 0x80]));
     }
 

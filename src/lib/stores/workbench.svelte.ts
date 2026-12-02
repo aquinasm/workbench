@@ -87,7 +87,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0-beta.13',
+		current_version: '0.1.0-beta.14',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
@@ -373,6 +373,11 @@ class WorkbenchStore {
 			return;
 		}
 
+		this.setupPromptOpen = true;
+	}
+
+	openOnboarding() {
+		void Promise.all([this.refreshShellStatus(), this.refreshNetworkStatus()]);
 		this.setupPromptOpen = true;
 	}
 

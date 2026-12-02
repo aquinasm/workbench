@@ -14,6 +14,7 @@ pub struct ShellIntegrationStatus {
     pub shims_path: String,
     pub installed: bool,
     pub workbench_home: String,
+    pub os_platform: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +135,7 @@ pub fn get_shell_status() -> ShellIntegrationStatus {
         shims_path: shims.to_string_lossy().to_string(),
         installed,
         workbench_home: workbench_home().to_string_lossy().to_string(),
+        os_platform: std::env::consts::OS.to_string(),
     }
 }
 

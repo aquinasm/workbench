@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import {
@@ -7,13 +8,134 @@
 		ShieldCheck,
 		CheckCircle2,
 		Loader2,
-		Sparkles
+		Sparkles,
+		FolderPlus,
+		ArrowRight,
+		ArrowLeft,
+		Copy,
+		Check,
+		Info,
+		Keyboard,
+		X,
+		Lock,
+		Layers
 	} from 'lucide-svelte';
 
+	type OsKind = 'macos' | 'windows' | 'linux';
+
+	const STEPS = [
+		{ id: 'welcome', label: 'Welcome' },
+		{ id: 'shims', label: 'PATH Shims' },
+		{ id: 'dns', label: '.test DNS' },
+		{ id: 'ca', label: 'HTTPS CA' },
+		{ id: 'ready', label: 'Ready' }
+	] as const;
+
 	let dialogEl: HTMLDialogElement | undefined = $state();
+	let stepIndex = $state(0);
 	let shellBusy = $state(false);
 	let caddyInstallBusy = $state(false);
 	let errorMsg = $state<string | null>(null);
+	let copiedKey = $state<string | null>(null);
+
+	const detectedOs = $derived.by<OsKind>(() => {
+		const raw = wb.shellStatus?.os_platform?.toLowerCase();
+		if (raw === 'macos' || raw === 'windows' || raw === 'linux') return raw;
+		if (typeof navigator !== 'undefined') {
+			const ua = navigator.userAgent.toLowerCase();
+			if (ua.includes('mac')) return 'macos';
+			if (ua.includes('win')) return 'windows';
+		}
+		return 'linux';
+	});
+
+	const osMeta = $derived.by(() => {
+		if (detectedOs === 'macos') {
+			return {
+				name: 'macOS',
+				modKey: '⌘',
+				shellLabel: wb.shellStatus?.shell_name || 'zsh',
+				profilePath: wb.shellStatus?.profile_path || '~/.zshrc',
+				shimsPath: wb.shellStatus?.shims_path || '~/.workbench/shims',
+				reloadCmd:
+					wb.shellStatus?.shell_name === 'fish'
+						? 'source ~/.config/fish/config.fish'
+						: wb.shellStatus?.shell_name === 'bash'
+							? 'source ~/.bash_profile'
+							: 'source ~/.zshrc',
+				verifyCmd: 'which php && which node',
+				dnsSummary:
+					'Installs a native /etc/resolver/test wildcard resolver (127.0.0.1:15353) and a persistent pf LaunchDaemon so http://*.test (:80) and https://*.test (:443) work across reboots.',
+				dnsSteps: [
+					'Workbench runs a lightweight built-in UDP DNS responder on 127.0.0.1:15353 for all *.test domains.',
+					'Creates /etc/resolver/test and /etc/pf.anchors/dev.aquinas.workbench plus a boot LaunchDaemon so portless :80/:443 routing persists after restarts.',
+					'macOS will show one native Administrator password prompt — future domains work automatically with zero /etc/hosts edits.'
+				],
+				caSummary:
+					'Adds Caddy’s local root certificate to your macOS Login Keychain with SSL trust policies so Safari, Chrome, Arc, Edge, and curl trust https://*.test.',
+				caNotes: [
+					'macOS Keychain will ask for Touch ID or your login password to trust the local root CA.',
+					'Firefox uses its own certificate store: open about:config and set security.enterprise_roots.enabled = true.'
+				],
+				caCopyCmd: 'security.enterprise_roots.enabled'
+			};
+		}
+		if (detectedOs === 'windows') {
+			return {
+				name: 'Windows',
+				modKey: 'Ctrl+',
+				shellLabel: 'PowerShell',
+				profilePath:
+					wb.shellStatus?.profile_path ||
+					'%USERPROFILE%\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1',
+				shimsPath: wb.shellStatus?.shims_path || '%LOCALAPPDATA%\\Workbench\\shims',
+				reloadCmd: '. $PROFILE',
+				verifyCmd: 'where.exe php; where.exe node',
+				dnsSummary:
+					'Updates the Windows hosts file for your linked .test domains and configures netsh portproxy rules forwarding :80 and :443 to Caddy.',
+				dnsSteps: [
+					'Syncs linked .test domains into C:\\Windows\\System32\\drivers\\etc\\hosts cleanly inside a managed Workbench block.',
+					'Configures netsh interface portproxy rules for 127.0.0.1 and ::1 (:80 / :443) and flushes the Windows DNS cache.',
+					'Windows will show a UAC Administrator prompt. If antivirus software locks the hosts file, allow edits to drivers\\etc\\hosts.'
+				],
+				caSummary:
+					'Installs Caddy’s local root CA into the Windows Trusted Root Certification Authorities store via `caddy trust`.',
+				caNotes: [
+					'Approve the Windows UAC prompt to add the local development root CA.',
+					'Works automatically in Chrome, Edge, and Brave. Restart any open browser windows if they cached an earlier SSL warning.'
+				],
+				caCopyCmd: 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
+			};
+		}
+		return {
+			name: 'Linux',
+			modKey: 'Ctrl+',
+			shellLabel: wb.shellStatus?.shell_name || 'bash',
+			profilePath: wb.shellStatus?.profile_path || '~/.bashrc',
+			shimsPath: wb.shellStatus?.shims_path || '~/.workbench/shims',
+			reloadCmd:
+				wb.shellStatus?.shell_name === 'zsh'
+					? 'source ~/.zshrc'
+					: wb.shellStatus?.shell_name === 'fish'
+						? 'source ~/.config/fish/config.fish'
+						: 'source ~/.bashrc',
+			verifyCmd: 'which php && which node',
+			dnsSummary:
+				'Syncs linked .test domains into /etc/hosts and configures loopback iptables NAT redirects for :80 and :443 via pkexec.',
+			dnsSteps: [
+				'Writes linked .test domains into /etc/hosts inside a cleanly removable Workbench marker block.',
+				'Adds loopback iptables / ip6tables NAT REDIRECT rules so you can visit http:// and https:// without port numbers.',
+				'Your desktop polkit prompt (pkexec) will request your password once when syncing domains.'
+			],
+			caSummary:
+				'Installs Caddy’s local root CA into your distro’s system trust store and browser NSS database (Chrome / Firefox).',
+			caNotes: [
+				'Supports Debian/Ubuntu (update-ca-certificates), Fedora/RHEL/Arch (update-ca-trust), and openSUSE.',
+				'If Chrome or Firefox still shows a certificate warning, ensure libnss3-tools (or nss-tools) is installed and re-run Trust Local CA.'
+			],
+			caCopyCmd: 'sudo apt install -y libnss3-tools'
+		};
+	});
 
 	const shellReady = $derived(wb.shellStatus?.installed === true);
 	const dnsReady = $derived(
@@ -32,6 +154,7 @@
 		if (!dialogEl) return;
 		if (wb.setupPromptOpen && !dialogEl.open) {
 			errorMsg = null;
+			stepIndex = 0;
 			dialogEl.showModal();
 		} else if (!wb.setupPromptOpen && dialogEl.open) {
 			dialogEl.close();
@@ -44,12 +167,24 @@
 		}
 	}
 
+	async function copySnippet(key: string, text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			copiedKey = key;
+			setTimeout(() => {
+				if (copiedKey === key) copiedKey = null;
+			}, 1600);
+		} catch {
+			// ignore clipboard errors
+		}
+	}
+
 	async function runShellStep(): Promise<boolean> {
-		if (shellReady) return true;
 		shellBusy = true;
 		errorMsg = null;
 		try {
 			wb.shellStatus = await api.installShellIntegration();
+			wb.showToast('PATH shims installed cleanly', 'success');
 			return wb.shellStatus.installed;
 		} catch (e) {
 			errorMsg = `Shell integration failed: ${e}`;
@@ -60,7 +195,6 @@
 	}
 
 	async function runDnsStep(): Promise<boolean> {
-		if (dnsReady) return true;
 		errorMsg = null;
 		const ok = await wb.syncHostsDns();
 		if (!ok) {
@@ -70,7 +204,6 @@
 	}
 
 	async function runCaStep(): Promise<boolean> {
-		if (caReady) return true;
 		errorMsg = null;
 		if (!wb.networkStatus?.caddy_available) {
 			caddyInstallBusy = true;
@@ -91,222 +224,573 @@
 		return ok;
 	}
 
-	async function runAllSteps() {
+	async function runRemainingSteps() {
 		wb.setupRunning = true;
 		errorMsg = null;
 		try {
 			if (!shellReady) {
-				await runShellStep();
+				const ok = await runShellStep();
+				if (!ok) return;
 			}
 			if (!dnsReady) {
-				const dnsOk = await runDnsStep();
-				if (!dnsOk) return;
+				const ok = await runDnsStep();
+				if (!ok) return;
 			}
 			if (!caReady) {
-				const caOk = await runCaStep();
-				if (!caOk) return;
+				const ok = await runCaStep();
+				if (!ok) return;
 			}
 			if (shellReady && dnsReady && caReady) {
-				wb.showToast('Workbench initial setup complete!', 'success');
-				await wb.dismissInitialSetup();
+				wb.showToast('Workbench setup complete!', 'success');
 			}
 		} finally {
 			wb.setupRunning = false;
+		}
+	}
+
+	async function finishAndGo(route?: string) {
+		await wb.dismissInitialSetup();
+		if (route) {
+			void goto(route);
 		}
 	}
 </script>
 
 <dialog
 	bind:this={dialogEl}
-	aria-labelledby="wb-setup-title"
+	aria-labelledby="wb-onboarding-title"
 	onclose={handleClose}
-	class="w-full max-w-lg"
+	class="w-full max-w-2xl"
 >
-	<div class="p-5 space-y-4">
-		<div class="flex items-start gap-3">
-			<div
-				class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
-				style="background-color: var(--accent-soft); color: var(--accent);"
+	<!-- Header & Stepper -->
+	<div
+		class="border-b px-6 pt-5 pb-4 space-y-4"
+		style="border-color: var(--border-subtle); background-color: var(--bg-sidebar);"
+	>
+		<div class="flex items-start justify-between gap-3">
+			<div class="flex items-center gap-3">
+				<div
+					class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
+					style="background-color: var(--accent-soft); color: var(--accent);"
+				>
+					<Sparkles class="h-5 w-5" />
+				</div>
+				<div>
+					<div class="flex items-center gap-2">
+						<h2
+							id="wb-onboarding-title"
+							class="text-base font-semibold tracking-tight"
+							style="color: var(--text-primary);"
+						>
+							Workbench Onboarding
+						</h2>
+						<span
+							class="rounded-full px-2 py-0.5 font-mono text-[10px] font-medium"
+							style="background-color: var(--accent-soft); color: var(--accent);"
+						>
+							{osMeta.name}
+						</span>
+					</div>
+					<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
+						Step {stepIndex + 1} of {STEPS.length} — guided setup tailored for {osMeta.name}.
+					</p>
+				</div>
+			</div>
+
+			<button
+				type="button"
+				disabled={anyBusy}
+				onclick={() => void wb.dismissInitialSetup()}
+				class="rounded-lg p-1.5 transition hover:bg-[var(--bg-surface)]"
+				style="color: var(--text-muted);"
+				aria-label="Close onboarding"
 			>
-				<Sparkles class="h-5 w-5" />
-			</div>
-			<div>
-				<h2 id="wb-setup-title" class="text-base font-semibold" style="color: var(--text-primary);">
-					Complete Workbench Setup
-				</h2>
-				<p class="mt-0.5 text-xs leading-relaxed" style="color: var(--text-muted);">
-					Configure PATH shims, wildcard <code class="font-mono">*.test</code> DNS routing, and local HTTPS certificates so sites work out of the box.
-				</p>
-			</div>
+				<X class="h-4 w-4" />
+			</button>
 		</div>
 
-		<div class="space-y-2.5">
-			<!-- Step 1: Shell Integration (PATH Shims) -->
-			<div
-				class="flex items-center justify-between gap-3 rounded-xl p-3.5"
-				style="background-color: var(--bg-app);"
-			>
-				<div class="flex items-start gap-3 min-w-0">
-					<div
-						class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-						style="background-color: {shellReady
-							? 'color-mix(in srgb, var(--success) 16%, transparent)'
-							: 'var(--accent-soft)'}; color: {shellReady ? 'var(--success)' : 'var(--accent)'};"
-					>
-						{#if shellBusy}
-							<Loader2 class="h-4 w-4 animate-spin" />
-						{:else if shellReady}
-							<CheckCircle2 class="h-4 w-4" />
-						{:else}
-							<Terminal class="h-4 w-4" />
-						{/if}
+		<!-- Stepper pills -->
+		<nav aria-label="Onboarding steps" class="grid grid-cols-5 gap-1.5">
+			{#each STEPS as step, idx (step.id)}
+				{@const active = stepIndex === idx}
+				{@const stepDone =
+					(step.id === 'shims' && shellReady) ||
+					(step.id === 'dns' && dnsReady) ||
+					(step.id === 'ca' && caReady) ||
+					(step.id === 'ready' && allReady)}
+				<button
+					type="button"
+					disabled={anyBusy}
+					onclick={() => {
+						errorMsg = null;
+						stepIndex = idx;
+					}}
+					class="flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition"
+					style="
+						background-color: {active ? 'var(--bg-surface)' : 'transparent'};
+						color: {active ? 'var(--text-primary)' : stepDone ? 'var(--success)' : 'var(--text-muted)'};
+						border: 1px solid {active ? 'var(--border-subtle)' : 'transparent'};
+					"
+				>
+					{#if stepDone}
+						<CheckCircle2 class="h-3 w-3 shrink-0" style="color: var(--success);" />
+					{:else}
+						<span class="font-mono text-[10px] opacity-70">{idx + 1}.</span>
+					{/if}
+					<span class="truncate">{step.label}</span>
+				</button>
+			{/each}
+		</nav>
+	</div>
+
+	<!-- Body -->
+	<div class="p-6 space-y-4 min-h-[300px]">
+		{#if stepIndex === 0}
+			<!-- Step 1: Welcome + Workspace Folder -->
+			<div class="space-y-4">
+				<div>
+					<h3 class="text-sm font-semibold" style="color: var(--text-primary);">
+						Welcome to Workbench for {osMeta.name}
+					</h3>
+					<p class="mt-1 text-xs leading-relaxed" style="color: var(--text-secondary);">
+						Workbench manages your local runtimes, background services, <code class="font-mono">.test</code> domains, HTTPS certificates, and idle project storage from one fast native app.
+					</p>
+				</div>
+
+				<div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+					<div class="rounded-xl p-3 space-y-1" style="background-color: var(--bg-app);">
+						<div class="flex items-center gap-1.5 text-xs font-semibold" style="color: var(--text-primary);">
+							<Terminal class="h-3.5 w-3.5" style="color: var(--accent);" />
+							PATH Shims
+						</div>
+						<p class="text-[11px] leading-snug" style="color: var(--text-muted);">
+							Auto-switch PHP, Node, Composer & Flutter versions per project folder.
+						</p>
 					</div>
-					<div class="min-w-0">
-						<div class="text-xs font-semibold" style="color: var(--text-primary);">
-							Shell Integration (PATH Shims)
+					<div class="rounded-xl p-3 space-y-1" style="background-color: var(--bg-app);">
+						<div class="flex items-center gap-1.5 text-xs font-semibold" style="color: var(--text-primary);">
+							<Globe class="h-3.5 w-3.5" style="color: var(--accent);" />
+							Portless .test DNS
 						</div>
-						<div class="mt-0.5 text-[11px] leading-snug" style="color: var(--text-muted);">
-							{#if shellReady}
-								Installed automatically in <code class="font-mono">{wb.shellStatus?.profile_path}</code>.
-							{:else}
-								Adds Workbench shims to your shell PATH for per-project runtime versions.
-							{/if}
+						<p class="text-[11px] leading-snug" style="color: var(--text-muted);">
+							Open projects at clean <code class="font-mono">https://myapp.test</code> URLs.
+						</p>
+					</div>
+					<div class="rounded-xl p-3 space-y-1" style="background-color: var(--bg-app);">
+						<div class="flex items-center gap-1.5 text-xs font-semibold" style="color: var(--text-primary);">
+							<Lock class="h-3.5 w-3.5" style="color: var(--success);" />
+							Trusted Local SSL
 						</div>
+						<p class="text-[11px] leading-snug" style="color: var(--text-muted);">
+							Automatic local HTTPS certificates backed by Caddy’s local root CA.
+						</p>
 					</div>
 				</div>
-				{#if shellReady}
+
+				<!-- Quick Workspace Folder Picker -->
+				<div
+					class="rounded-xl border p-3.5 space-y-2.5"
+					style="background-color: var(--bg-app); border-color: var(--border-subtle);"
+				>
+					<div class="flex items-center justify-between gap-3">
+						<div>
+							<div class="text-xs font-semibold" style="color: var(--text-primary);">
+								Your Workspace Folders
+							</div>
+							<div class="text-[11px]" style="color: var(--text-muted);">
+								Pick where your code lives so Workbench can discover Laravel, Node, Flutter, and Rust projects.
+							</div>
+						</div>
+						<button
+							type="button"
+							onclick={() => wb.addWorkspaceFolder()}
+							class="wb-btn shrink-0 text-xs"
+						>
+							<FolderPlus class="h-3.5 w-3.5" />
+							Add Folder
+						</button>
+					</div>
+					{#if wb.config.scan_roots.length > 0}
+						<div class="flex flex-wrap gap-1.5">
+							{#each wb.config.scan_roots as root (root)}
+								<span
+									class="inline-flex max-w-full items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono text-[11px]"
+									style="background-color: var(--bg-surface); color: var(--text-secondary);"
+								>
+									<span class="truncate">{root}</span>
+								</span>
+							{/each}
+						</div>
+					{:else}
+						<div class="font-mono text-[11px]" style="color: var(--text-muted);">
+							No workspace folders added yet — you can add one now or later in Settings.
+						</div>
+					{/if}
+				</div>
+			</div>
+		{:else if stepIndex === 1}
+			<!-- Step 2: PATH Shims (OS-specific) -->
+			<div class="space-y-4">
+				<div class="flex items-start justify-between gap-3">
+					<div>
+						<h3 class="text-sm font-semibold" style="color: var(--text-primary);">
+							Shell Integration & PATH Shims ({osMeta.name})
+						</h3>
+						<p class="mt-1 text-xs leading-relaxed" style="color: var(--text-secondary);">
+							Workbench prepends its shims folder to your <code class="font-mono">{osMeta.shellLabel}</code> PATH so running <code class="font-mono">php</code>, <code class="font-mono">node</code>, <code class="font-mono">composer</code>, or <code class="font-mono">flutter</code> automatically resolves each project’s pinned version.
+						</p>
+					</div>
 					<span
-						class="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-						style="background-color: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success);"
+						class="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+						style="background-color: {shellReady
+							? 'color-mix(in srgb, var(--success) 16%, transparent)'
+							: 'color-mix(in srgb, var(--warning) 16%, transparent)'}; color: {shellReady
+							? 'var(--success)'
+							: 'var(--warning)'};"
 					>
-						Ready
+						{#if shellReady}
+							<CheckCircle2 class="h-3 w-3" />
+							Installed
+						{:else}
+							Not installed
+						{/if}
 					</span>
-				{:else}
+				</div>
+
+				<div
+					class="rounded-xl p-3.5 font-mono text-[11px] space-y-1.5"
+					style="background-color: var(--bg-app); color: var(--text-secondary);"
+				>
+					<div class="flex justify-between gap-2">
+						<span style="color: var(--text-muted);">Profile</span>
+						<span class="truncate" style="color: var(--text-primary);">{osMeta.profilePath}</span>
+					</div>
+					<div class="flex justify-between gap-2">
+						<span style="color: var(--text-muted);">Shims dir</span>
+						<span class="truncate" style="color: var(--text-primary);">{osMeta.shimsPath}</span>
+					</div>
+				</div>
+
+				<div class="space-y-2">
+					<div class="text-xs font-medium" style="color: var(--text-primary);">
+						Reload your terminal after setup
+					</div>
+					<div
+						class="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 font-mono text-xs"
+						style="background-color: var(--bg-app); border-color: var(--border-subtle); color: var(--text-primary);"
+					>
+						<code class="truncate">{osMeta.reloadCmd}</code>
+						<button
+							type="button"
+							onclick={() => copySnippet('reload', osMeta.reloadCmd)}
+							class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition hover:bg-[var(--bg-surface)]"
+							style="color: var(--text-muted);"
+							title="Copy command"
+						>
+							{#if copiedKey === 'reload'}
+								<Check class="h-3.5 w-3.5" style="color: var(--success);" />
+							{:else}
+								<Copy class="h-3.5 w-3.5" />
+							{/if}
+						</button>
+					</div>
+					<div
+						class="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 font-mono text-[11px]"
+						style="background-color: var(--bg-app); border-color: var(--border-subtle); color: var(--text-secondary);"
+					>
+						<span class="truncate">Verify: <code style="color: var(--text-primary);">{osMeta.verifyCmd}</code></span>
+						<button
+							type="button"
+							onclick={() => copySnippet('verify', osMeta.verifyCmd)}
+							class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition hover:bg-[var(--bg-surface)]"
+							style="color: var(--text-muted);"
+							title="Copy verify command"
+						>
+							{#if copiedKey === 'verify'}
+								<Check class="h-3.5 w-3.5" style="color: var(--success);" />
+							{:else}
+								<Copy class="h-3.5 w-3.5" />
+							{/if}
+						</button>
+					</div>
+					{#if detectedOs === 'windows'}
+						<div
+							class="flex items-start gap-2 rounded-xl px-3 py-2 text-[11px]"
+							style="background-color: var(--accent-soft); color: var(--text-secondary);"
+						>
+							<Info class="mt-0.5 h-3.5 w-3.5 shrink-0" style="color: var(--accent);" />
+							<span>
+								If PowerShell blocks profile scripts, run <code class="font-mono">Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code> once.
+							</span>
+						</div>
+					{/if}
+				</div>
+
+				<div class="pt-1">
 					<button
 						type="button"
 						disabled={anyBusy}
 						onclick={() => void runShellStep()}
-						class="wb-btn shrink-0 text-xs"
+						class="wb-btn-primary"
 					>
-						{shellBusy ? 'Installing...' : 'Install'}
+						{#if shellBusy}
+							<Loader2 class="h-3.5 w-3.5 animate-spin" />
+							Installing Shims...
+						{:else}
+							<Terminal class="h-3.5 w-3.5" />
+							{shellReady ? 'Reinstall & Sync Shims' : 'Install PATH Shims'}
+						{/if}
 					</button>
-				{/if}
+				</div>
 			</div>
-
-			<!-- Step 2: Local .test DNS & Portless Routing -->
-			<div
-				class="flex items-center justify-between gap-3 rounded-xl p-3.5"
-				style="background-color: var(--bg-app);"
-			>
-				<div class="flex items-start gap-3 min-w-0">
-					<div
-						class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+		{:else if stepIndex === 2}
+			<!-- Step 3: Local .test DNS & Portless Routing (OS-specific) -->
+			<div class="space-y-4">
+				<div class="flex items-start justify-between gap-3">
+					<div>
+						<h3 class="text-sm font-semibold" style="color: var(--text-primary);">
+							Local <code class="font-mono">*.test</code> DNS & Portless Routing ({osMeta.name})
+						</h3>
+						<p class="mt-1 text-xs leading-relaxed" style="color: var(--text-secondary);">
+							{osMeta.dnsSummary}
+						</p>
+					</div>
+					<span
+						class="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
 						style="background-color: {dnsReady
 							? 'color-mix(in srgb, var(--success) 16%, transparent)'
 							: 'color-mix(in srgb, var(--warning) 16%, transparent)'}; color: {dnsReady
 							? 'var(--success)'
 							: 'var(--warning)'};"
 					>
-						{#if wb.syncingDns}
-							<Loader2 class="h-4 w-4 animate-spin" />
-						{:else if dnsReady}
-							<CheckCircle2 class="h-4 w-4" />
+						{#if dnsReady}
+							<CheckCircle2 class="h-3 w-3" />
+							Active
 						{:else}
-							<Globe class="h-4 w-4" />
+							Setup needed
 						{/if}
-					</div>
-					<div class="min-w-0">
-						<div class="text-xs font-semibold" style="color: var(--text-primary);">
-							Local <code class="font-mono">*.test</code> DNS & Portless Routing
-						</div>
-						<div class="mt-0.5 text-[11px] leading-snug" style="color: var(--text-muted);">
-							{#if dnsReady}
-								Active on HTTP :80 / HTTPS :443 with persistent reboot support.
-							{:else}
-								Sets up wildcard <code class="font-mono">.test</code> DNS and <code class="font-mono">:80/:443</code> routing (one-time admin prompt).
-							{/if}
-						</div>
-					</div>
-				</div>
-				{#if dnsReady}
-					<span
-						class="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-						style="background-color: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success);"
-					>
-						Active
 					</span>
-				{:else}
+				</div>
+
+				<div class="rounded-xl p-3.5 space-y-2" style="background-color: var(--bg-app);">
+					<div class="wb-kicker">How it works on {osMeta.name}</div>
+					<ol class="list-decimal space-y-1.5 pl-4 text-xs leading-relaxed" style="color: var(--text-secondary);">
+						{#each osMeta.dnsSteps as item}
+							<li>{item}</li>
+						{/each}
+					</ol>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2 pt-1">
 					<button
 						type="button"
 						disabled={anyBusy}
 						onclick={() => void runDnsStep()}
-						class="wb-btn shrink-0 text-xs"
+						class="wb-btn-primary"
 					>
-						{wb.syncingDns ? 'Configuring...' : 'Configure'}
+						{#if wb.syncingDns}
+							<Loader2 class="h-3.5 w-3.5 animate-spin" />
+							Configuring DNS...
+						{:else}
+							<Globe class="h-3.5 w-3.5" />
+							{dnsReady ? 'Re-sync .test DNS' : 'Configure .test DNS'}
+						{/if}
 					</button>
-				{/if}
+					{#if dnsReady}
+						<span class="text-xs" style="color: var(--success);">
+							HTTP :80 / HTTPS :443 routing is active.
+						</span>
+					{/if}
+				</div>
 			</div>
-
-			<!-- Step 3: Local HTTPS Root CA -->
-			<div
-				class="flex items-center justify-between gap-3 rounded-xl p-3.5"
-				style="background-color: var(--bg-app);"
-			>
-				<div class="flex items-start gap-3 min-w-0">
-					<div
-						class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+		{:else if stepIndex === 3}
+			<!-- Step 4: Local HTTPS Root CA (OS-specific) -->
+			<div class="space-y-4">
+				<div class="flex items-start justify-between gap-3">
+					<div>
+						<h3 class="text-sm font-semibold" style="color: var(--text-primary);">
+							Local HTTPS Root Certificate ({osMeta.name})
+						</h3>
+						<p class="mt-1 text-xs leading-relaxed" style="color: var(--text-secondary);">
+							{osMeta.caSummary}
+						</p>
+					</div>
+					<span
+						class="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
 						style="background-color: {caReady
 							? 'color-mix(in srgb, var(--success) 16%, transparent)'
-							: 'var(--accent-soft)'}; color: {caReady ? 'var(--success)' : 'var(--accent)'};"
+							: 'color-mix(in srgb, var(--warning) 16%, transparent)'}; color: {caReady
+							? 'var(--success)'
+							: 'var(--warning)'};"
 					>
-						{#if wb.trustingCa || caddyInstallBusy}
-							<Loader2 class="h-4 w-4 animate-spin" />
-						{:else if caReady}
-							<CheckCircle2 class="h-4 w-4" />
+						{#if caReady}
+							<CheckCircle2 class="h-3 w-3" />
+							Trusted
 						{:else}
-							<ShieldCheck class="h-4 w-4" />
+							Not trusted
 						{/if}
-					</div>
-					<div class="min-w-0">
-						<div class="text-xs font-semibold" style="color: var(--text-primary);">
-							Local HTTPS Root CA
-						</div>
-						<div class="mt-0.5 text-[11px] leading-snug" style="color: var(--text-muted);">
-							{#if caReady}
-								Caddy's local root certificate is trusted by your system.
-							{:else if !caddyAvailable}
-								Installs Caddy and trusts its local root CA for warning-free <code class="font-mono">https://</code>.
-							{:else}
-								Trusts Caddy's local root CA in your system keychain for <code class="font-mono">https://*.test</code>.
-							{/if}
-						</div>
-					</div>
-				</div>
-				{#if caReady}
-					<span
-						class="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-						style="background-color: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success);"
-					>
-						Trusted
 					</span>
-				{:else}
+				</div>
+
+				<div class="rounded-xl p-3.5 space-y-2" style="background-color: var(--bg-app);">
+					<div class="wb-kicker">{osMeta.name} Browser & Keychain Notes</div>
+					<ul class="list-disc space-y-1.5 pl-4 text-xs leading-relaxed" style="color: var(--text-secondary);">
+						{#each osMeta.caNotes as note}
+							<li>{note}</li>
+						{/each}
+					</ul>
+				</div>
+
+				{#if detectedOs === 'macos' || detectedOs === 'linux'}
+					<div
+						class="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 font-mono text-[11px]"
+						style="background-color: var(--bg-app); border-color: var(--border-subtle); color: var(--text-secondary);"
+					>
+						<span class="truncate">
+							{detectedOs === 'macos' ? 'Firefox pref:' : 'NSS tools:'}
+							<code style="color: var(--text-primary);">{osMeta.caCopyCmd}</code>
+						</span>
+						<button
+							type="button"
+							onclick={() => copySnippet('ca-tip', osMeta.caCopyCmd)}
+							class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition hover:bg-[var(--bg-surface)]"
+							style="color: var(--text-muted);"
+							title="Copy"
+						>
+							{#if copiedKey === 'ca-tip'}
+								<Check class="h-3.5 w-3.5" style="color: var(--success);" />
+							{:else}
+								<Copy class="h-3.5 w-3.5" />
+							{/if}
+						</button>
+					</div>
+				{/if}
+
+				<div class="flex flex-wrap items-center gap-2 pt-1">
 					<button
 						type="button"
 						disabled={anyBusy}
 						onclick={() => void runCaStep()}
-						class="wb-btn shrink-0 text-xs"
+						class="wb-btn-primary"
 					>
 						{#if caddyInstallBusy}
+							<Loader2 class="h-3.5 w-3.5 animate-spin" />
 							Installing Caddy...
 						{:else if wb.trustingCa}
-							Trusting...
+							<Loader2 class="h-3.5 w-3.5 animate-spin" />
+							Trusting CA...
 						{:else}
-							Trust CA
+							<ShieldCheck class="h-3.5 w-3.5" />
+							{#if caReady}
+								Re-trust Local SSL CA
+							{:else if !caddyAvailable}
+								Install Caddy & Trust CA
+							{:else}
+								Trust Local SSL CA
+							{/if}
 						{/if}
 					</button>
-				{/if}
+					{#if caReady}
+						<span class="text-xs" style="color: var(--success);">
+							Local root CA is trusted on {osMeta.name}.
+						</span>
+					{/if}
+				</div>
 			</div>
-		</div>
+		{:else}
+			<!-- Step 5: Summary & Quick-Start Shortcuts -->
+			<div class="space-y-4">
+				<div class="flex items-start justify-between gap-3">
+					<div>
+						<h3 class="text-sm font-semibold" style="color: var(--text-primary);">
+							{allReady ? "You're all set!" : 'Setup Summary'}
+						</h3>
+						<p class="mt-0.5 text-xs" style="color: var(--text-secondary);">
+							{allReady
+								? `Workbench is fully configured on ${osMeta.name}.`
+								: 'You can finish any remaining step below or revisit this guide anytime from Settings.'}
+						</p>
+					</div>
+					{#if !allReady}
+						<button
+							type="button"
+							disabled={anyBusy}
+							onclick={() => void runRemainingSteps()}
+							class="wb-btn-primary shrink-0 text-xs"
+						>
+							{#if wb.setupRunning}
+								<Loader2 class="h-3.5 w-3.5 animate-spin" />
+								Setting up...
+							{:else}
+								Set Up Remaining
+							{/if}
+						</button>
+					{/if}
+				</div>
+
+				<!-- Checklist summary -->
+				<div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+					{#each [
+						{ label: 'PATH Shims', ready: shellReady, step: 1 },
+						{ label: '*.test DNS', ready: dnsReady, step: 2 },
+						{ label: 'HTTPS Root CA', ready: caReady, step: 3 }
+					] as item}
+						<button
+							type="button"
+							onclick={() => (stepIndex = item.step)}
+							class="flex items-center justify-between rounded-xl p-3 text-left transition hover:opacity-90"
+							style="background-color: var(--bg-app);"
+						>
+							<span class="text-xs font-medium" style="color: var(--text-primary);">{item.label}</span>
+							<span
+								class="inline-flex items-center gap-1 text-[11px] font-medium"
+								style="color: {item.ready ? 'var(--success)' : 'var(--warning)'};"
+							>
+								{#if item.ready}
+									<CheckCircle2 class="h-3.5 w-3.5" />
+									Ready
+								{:else}
+									Pending
+								{/if}
+							</span>
+						</button>
+					{/each}
+				</div>
+
+				<!-- OS-specific shortcuts & next actions -->
+				<div class="rounded-xl p-3.5 space-y-2.5" style="background-color: var(--bg-app);">
+					<div class="flex items-center gap-1.5 wb-kicker">
+						<Keyboard class="h-3 w-3" />
+						Quick Shortcuts ({osMeta.name})
+					</div>
+					<div class="grid grid-cols-1 gap-2 sm:grid-cols-3 text-[11px]" style="color: var(--text-secondary);">
+						<div class="flex items-center justify-between gap-2">
+							<span>Command Palette</span>
+							<kbd class="rounded px-1.5 py-0.5 font-mono text-[10px]" style="background-color: var(--bg-surface); color: var(--text-primary);">{osMeta.modKey}K</kbd>
+						</div>
+						<div class="flex items-center justify-between gap-2">
+							<span>Rescan Projects</span>
+							<kbd class="rounded px-1.5 py-0.5 font-mono text-[10px]" style="background-color: var(--bg-surface); color: var(--text-primary);">{osMeta.modKey}R</kbd>
+						</div>
+						<div class="flex items-center justify-between gap-2">
+							<span>Switch Views</span>
+							<kbd class="rounded px-1.5 py-0.5 font-mono text-[10px]" style="background-color: var(--bg-surface); color: var(--text-primary);">{osMeta.modKey}1–9</kbd>
+						</div>
+					</div>
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2">
+					<button type="button" onclick={() => void finishAndGo('/services')} class="wb-btn text-xs">
+						<Layers class="h-3.5 w-3.5" />
+						Open Services
+					</button>
+					<button type="button" onclick={() => void finishAndGo('/domains')} class="wb-btn text-xs">
+						<Globe class="h-3.5 w-3.5" />
+						Manage Domains
+					</button>
+				</div>
+			</div>
+		{/if}
 
 		{#if errorMsg}
 			<div
@@ -318,40 +802,59 @@
 		{/if}
 	</div>
 
+	<!-- Footer Navigation -->
 	<div
-		class="flex items-center justify-between gap-2 border-t px-5 py-3"
+		class="flex items-center justify-between gap-2 border-t px-6 py-3.5"
 		style="border-color: var(--border-subtle); background-color: var(--bg-sidebar);"
 	>
 		<button
 			type="button"
 			disabled={anyBusy}
 			onclick={() => void wb.dismissInitialSetup()}
-			class="wb-btn"
+			class="wb-btn text-xs"
 		>
-			{allReady ? 'Close' : 'Skip for now'}
+			{stepIndex === STEPS.length - 1 ? 'Close' : 'Skip for now'}
 		</button>
-		{#if allReady}
-			<button
-				type="button"
-				onclick={() => void wb.dismissInitialSetup()}
-				class="wb-btn-primary"
-			>
-				Done
-			</button>
-		{:else}
-			<button
-				type="button"
-				disabled={anyBusy}
-				onclick={() => void runAllSteps()}
-				class="wb-btn-primary"
-			>
-				{#if wb.setupRunning}
-					<Loader2 class="h-3.5 w-3.5 animate-spin" />
-					Setting up...
-				{:else}
-					Set Up All
-				{/if}
-			</button>
-		{/if}
+
+		<div class="flex items-center gap-2">
+			{#if stepIndex > 0}
+				<button
+					type="button"
+					disabled={anyBusy}
+					onclick={() => {
+						errorMsg = null;
+						stepIndex -= 1;
+					}}
+					class="wb-btn text-xs"
+				>
+					<ArrowLeft class="h-3.5 w-3.5" />
+					Back
+				</button>
+			{/if}
+
+			{#if stepIndex < STEPS.length - 1}
+				<button
+					type="button"
+					disabled={anyBusy}
+					onclick={() => {
+						errorMsg = null;
+						stepIndex += 1;
+					}}
+					class="wb-btn-primary text-xs"
+				>
+					Next
+					<ArrowRight class="h-3.5 w-3.5" />
+				</button>
+			{:else}
+				<button
+					type="button"
+					disabled={anyBusy}
+					onclick={() => void finishAndGo()}
+					class="wb-btn-primary text-xs"
+				>
+					Finish & Start Building
+				</button>
+			{/if}
+		</div>
 	</div>
 </dialog>

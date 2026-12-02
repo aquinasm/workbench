@@ -166,6 +166,7 @@ export interface ShellIntegrationStatus {
 	shims_path: string;
 	installed: boolean;
 	workbench_home: string;
+	os_platform: 'macos' | 'windows' | 'linux' | string;
 }
 
 export interface UninstallReport {

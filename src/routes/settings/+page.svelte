@@ -18,7 +18,8 @@
 		Moon,
 		Monitor,
 		SlidersHorizontal,
-		Layers
+		Layers,
+		Sparkles
 	} from 'lucide-svelte';
 
 	const allServicesMeta = [
@@ -102,6 +103,10 @@
 				Configure appearance, workspaces, PATH shims, local DNS/HTTPS, and storage preferences.
 			</p>
 		</div>
+		<button type="button" onclick={() => wb.openOnboarding()} class="wb-btn shrink-0">
+			<Sparkles class="h-3.5 w-3.5" style="color: var(--accent);" />
+			Setup & Onboarding Guide
+		</button>
 	</header>
 
 	<div class="settings-grid">
