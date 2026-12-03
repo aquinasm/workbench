@@ -800,12 +800,41 @@ pub async fn add_local_site_cmd(
 }
 
 #[tauri::command]
+pub fn list_shares_cmd(shares: State<'_, crate::share::ShareManager>) -> Vec<crate::share::ShareStatus> {
+    shares.list()
+}
+
+#[tauri::command]
+pub async fn start_share_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
+    shares: State<'_, crate::share::ShareManager>,
+    domain: String,
+    allow: Vec<String>,
+) -> Result<Vec<crate::share::ShareStatus>, String> {
+    shares.start(&app, &sup, &domain, allow).await?;
+    Ok(shares.list())
+}
+
+#[tauri::command]
+pub fn stop_share_cmd(
+    app: AppHandle,
+    shares: State<'_, crate::share::ShareManager>,
+    domain: String,
+) -> Vec<crate::share::ShareStatus> {
+    shares.stop(&app, &domain);
+    shares.list()
+}
+
+#[tauri::command]
 pub async fn remove_local_site_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
+    shares: State<'_, crate::share::ShareManager>,
     domain: String,
 ) -> Result<Vec<LocalSite>, String> {
     let sites = remove_local_site(&domain)?;
+    shares.stop(&app, &domain);
     let (caddy_running, apache_running) = {
         let guard = sup.lock().await;
         (

@@ -1559,6 +1559,38 @@ pub fn generate_caddyfile(
         https_port, pma_port
     ));
 
+    // Public shares (see share.rs): one loopback listener per shared site that matches any Host.
+    for (domain, share_port) in crate::share::active_share_ports() {
+        if let Some(site) = valid_caddy_sites
+            .iter()
+            .find(|s| s.domain.eq_ignore_ascii_case(&domain))
+        {
+            out.push_str(&format!(
+                "# Public share: {}\nhttp://:{} {{\n\tbind 127.0.0.1\n",
+                site.domain, share_port
+            ));
+            write_share_guards(&mut out);
+            // Shares are always https for visitors (Cloudflare terminates TLS), and Caddy would
+            // otherwise overwrite the forwarded scheme with its own http.
+            write_caddy_site_body(&mut out, site, &php_ports, true);
+            out.push_str("}\n\n");
+        } else if let Some(site) = valid_apache_sites
+            .iter()
+            .find(|s| s.domain.eq_ignore_ascii_case(&domain))
+        {
+            let domain_only = site.domain.split(':').next().unwrap_or(&site.domain);
+            out.push_str(&format!(
+                "# Public share: {}\nhttp://:{} {{\n\tbind 127.0.0.1\n",
+                domain_only, share_port
+            ));
+            write_share_guards(&mut out);
+            out.push_str(&format!(
+                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+                apache_port, domain_only
+            ));
+        }
+    }
+
     for site in valid_caddy_sites {
         let host = if site.domain.contains(':') {
             site.domain.clone()
@@ -1595,6 +1627,19 @@ pub fn generate_caddyfile(
     }
 
     out
+}
+
+/// What a public share never serves, whatever the app does: dotfiles (`.env`, `.git`, …, but not
+/// `/.well-known/`) and the development tools Laravel apps mount in local environments. Shared
+/// requests are also kept out of search engines.
+fn write_share_guards(out: &mut String) {
+    out.push_str(
+        "\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n\t\tpath_regexp wbdot (^|/)\\.[^/]\n\t}\n\trespond @wb_dotfiles 404\n",
+    );
+    out.push_str(
+        "\t@wb_devtools path /telescope /telescope/* /horizon /horizon/* /pulse /pulse/* /_debugbar /_debugbar/* /_ignition /_ignition/* /clockwork /clockwork/* /__clockwork /__clockwork/* /log-viewer /log-viewer/* /_boost /_boost/* /browser-logs /browser-logs/*\n\trespond @wb_devtools 404\n",
+    );
+    out.push_str("\theader X-Robots-Tag \"noindex, nofollow\"\n");
 }
 
 fn write_caddy_site_body(
@@ -3686,6 +3731,16 @@ mod tests {
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "mariadb"));
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "redis"));
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "apache"));
+    }
+
+    #[test]
+    fn share_guards_block_dotfiles_and_dev_tools() {
+        let mut g = String::new();
+        write_share_guards(&mut g);
+        assert!(g.contains("respond @wb_dotfiles 404"));
+        assert!(g.contains("not path /.well-known/*"));
+        assert!(g.contains("/telescope/*") && g.contains("/_debugbar/*") && g.contains("/horizon/*"));
+        assert!(g.contains("X-Robots-Tag"));
     }
 
     #[test]
