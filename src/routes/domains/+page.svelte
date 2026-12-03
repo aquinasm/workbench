@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import QRCode from 'qrcode';
 	import { goto } from '$app/navigation';
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import { buildSiteUrl } from '$lib/format';
-	import type { LocalSite } from '$lib/types';
+	import type { LocalSite, ShareStatus } from '$lib/types';
 	import {
 		Globe,
 		Plus,
@@ -20,7 +21,8 @@
 		RefreshCw,
 		X,
 		AlertCircle,
-		Lock
+		Lock,
+		Share2
 	} from 'lucide-svelte';
 
 	const RESERVED_DOMAINS = new Set([
@@ -48,8 +50,95 @@
 	let exposeLanInput = $state(false);
 	let saving = $state(false);
 
+	// Public sharing (Cloudflare quick tunnels)
+	let shares = $state<ShareStatus[]>([]);
+	let shareDialogSite = $state<LocalSite | null>(null);
+	let shareAllowInput = $state('');
+	let shareBusy = $state(false);
+	let shareQr = $state<Record<string, string>>({});
+	let now = $state(Date.now());
+	let copiedShare = $state<string | null>(null);
+
+	function shareFor(domain: string): ShareStatus | undefined {
+		return shares.find((s) => s.site === domain.toLowerCase());
+	}
+	const dialogShare = $derived(shareDialogSite ? shareFor(shareDialogSite.domain) : undefined);
+
+	async function refreshShares() {
+		try {
+			shares = await api.listShares();
+			for (const s of shares) {
+				if (s.url && !shareQr[s.url]) {
+					const url = s.url;
+					QRCode.toDataURL(url, { margin: 1, width: 200 })
+						.then((d) => (shareQr = { ...shareQr, [url]: d }))
+						.catch(() => {});
+				}
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	function openShareDialog(site: LocalSite) {
+		shareDialogSite = site;
+		shareAllowInput = '';
+	}
+
+	async function startShare() {
+		if (!shareDialogSite) return;
+		const allow = shareAllowInput
+			.split(/[\s,;]+/)
+			.map((a) => a.trim())
+			.filter(Boolean);
+		shareBusy = true;
+		try {
+			shares = await api.startShare(shareDialogSite.domain, allow);
+		} catch (e) {
+			wb.showToast(`Couldn't share ${shareDialogSite.domain}: ${e}`, 'error');
+		} finally {
+			shareBusy = false;
+		}
+	}
+
+	async function stopShare(domain: string) {
+		try {
+			shares = await api.stopShare(domain);
+		} catch (e) {
+			wb.showToast(`Couldn't stop sharing: ${e}`, 'error');
+		}
+	}
+
+	async function copyShareUrl(url: string) {
+		try {
+			await navigator.clipboard.writeText(url);
+			copiedShare = url;
+			setTimeout(() => {
+				if (copiedShare === url) copiedShare = null;
+			}, 1500);
+		} catch {
+			// ignore clipboard failures
+		}
+	}
+
+	function timeLeft(iso: string | null): string {
+		if (!iso) return '';
+		const ms = Date.parse(iso) - now;
+		if (ms <= 0) return 'expiring';
+		const m = Math.floor(ms / 60000);
+		return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m left` : `${m}m left`;
+	}
+
 	onMount(() => {
 		void wb.refreshNetworkStatus();
+		void refreshShares();
+		const tick = setInterval(() => (now = Date.now()), 30000);
+		let unlisten: (() => void) | null = null;
+		void api.onSharesChanged(() => void refreshShares()).then((fn) => (unlisten = fn));
+		return () => {
+			clearInterval(tick);
+			unlisten?.();
+		};
 	});
 
 	function normalizeBase(raw: string): string {
@@ -732,6 +821,14 @@
 									{#if site.expose_lan}
 										<span class="wb-pill font-mono text-[10px]">LAN</span>
 									{/if}
+									{#if shareFor(site.domain)?.state === 'running'}
+										<span
+											class="wb-pill font-mono text-[10px]"
+											style="background-color: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success);"
+										>
+											Shared
+										</span>
+									{/if}
 								</div>
 								<div class="mt-0.5 truncate font-mono text-[11px]" style="color: var(--text-muted);">
 									{site.project_path}{site.docroot_subpath ? `/${site.docroot_subpath}` : ''}
@@ -761,6 +858,17 @@
 								title="Open in Browser"
 							>
 								<ExternalLink class="h-3.5 w-3.5" />
+							</button>
+							<button
+								type="button"
+								onclick={() => openShareDialog(site)}
+								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-elevated)]"
+								style="color: {shareFor(site.domain)?.state === 'running'
+									? 'var(--success)'
+									: 'var(--text-secondary)'};"
+								title="Share publicly"
+							>
+								<Share2 class="h-3.5 w-3.5" />
 							</button>
 							<button
 								type="button"
@@ -796,3 +904,183 @@
 		{/if}
 	</section>
 </div>
+
+{#if shareDialogSite}
+	{@const sh = dialogShare}
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center p-4"
+		style="background-color: rgba(0,0,0,0.45);"
+		role="presentation"
+		onclick={(e) => {
+			if (e.target === e.currentTarget) shareDialogSite = null;
+		}}
+	>
+		<div
+			class="w-full max-w-md space-y-4 rounded-[18px] p-5"
+			style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
+			role="dialog"
+			aria-label="Share {shareDialogSite.domain}"
+		>
+			<div class="flex items-start justify-between gap-2">
+				<div>
+					<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
+						Share {shareDialogSite.domain}
+					</h2>
+					<p class="text-xs" style="color: var(--text-secondary);">
+						Temporary public link through a Cloudflare quick tunnel. For previews only; it ends
+						when you stop it, after 8 hours, or when Workbench quits.
+					</p>
+				</div>
+				<button
+					type="button"
+					onclick={() => (shareDialogSite = null)}
+					class="rounded-full p-1.5 transition hover:bg-[var(--bg-surface-hover)]"
+					style="color: var(--text-muted);"
+				>
+					<X class="h-4 w-4" />
+				</button>
+			</div>
+
+			{#if !sh}
+				<label class="block space-y-1.5">
+					<span class="wb-kicker block">Only these people (optional)</span>
+					<textarea
+						bind:value={shareAllowInput}
+						rows="2"
+						placeholder="colleague@acme.com, *@client.com"
+						class="wb-bare-input w-full rounded-[10px] px-3 py-2 font-mono text-xs"
+						style="background-color: var(--bg-elevated); color: var(--text-primary);"
+					></textarea>
+					<span class="block text-[11px]" style="color: var(--text-muted);">
+						Leave empty to let anyone with the link in. Listed people get a one-time code by email
+						from Cloudflare.
+					</span>
+				</label>
+				<ul class="list-disc space-y-1 pl-4 text-[11px]" style="color: var(--text-muted);">
+					<li>Everything the site serves is public, as if it were deployed.</li>
+					<li>
+						Dotfiles (<span class="font-mono">.env</span>, <span class="font-mono">.git</span>) and
+						dev tools (Telescope, Horizon, Debugbar, …) are blocked for visitors.
+					</li>
+					<li style="color: var(--warning);">
+						Debug mode isn't switched off for visitors: if <span class="font-mono">APP_DEBUG</span>
+						is on, they see error details. Turn it off while sharing.
+					</li>
+					<li>
+						Links the app builds from its host or <span class="font-mono">APP_URL</span> may still
+						point at <span class="font-mono">{shareDialogSite.domain}</span>.
+					</li>
+					{#if shareDialogSite.mode === 'proxy'}
+						<li style="color: var(--warning);">
+							This site proxies a dev server: visitors see its error overlay and source code.
+						</li>
+					{/if}
+					<li>Caddy must be running. Limits: 200 concurrent requests, no server-sent events.</li>
+				</ul>
+				<div class="flex justify-end">
+					<button
+						type="button"
+						onclick={startShare}
+						disabled={shareBusy}
+						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
+						style="background-color: var(--accent); color: var(--accent-fg, #fff);"
+					>
+						{shareBusy ? 'Starting…' : 'Share'}
+					</button>
+				</div>
+			{:else if sh.state === 'running' && sh.url}
+				<div class="flex items-center gap-2 rounded-[10px] px-3 py-2" style="background-color: var(--bg-elevated);">
+					<span class="min-w-0 flex-1 truncate font-mono text-xs" style="color: var(--text-primary);">
+						{sh.url}
+					</span>
+					<button
+						type="button"
+						onclick={() => copyShareUrl(sh.url!)}
+						class="rounded-lg p-1.5 hover:bg-[var(--bg-surface-hover)]"
+						style="color: var(--text-secondary);"
+						title="Copy link"
+					>
+						{#if copiedShare === sh.url}
+							<Check class="h-3.5 w-3.5" style="color: var(--success);" />
+						{:else}
+							<Copy class="h-3.5 w-3.5" />
+						{/if}
+					</button>
+					<button
+						type="button"
+						onclick={() => api.openExternalUrl(sh.url!)}
+						class="rounded-lg p-1.5 hover:bg-[var(--bg-surface-hover)]"
+						style="color: var(--text-secondary);"
+						title="Open"
+					>
+						<ExternalLink class="h-3.5 w-3.5" />
+					</button>
+				</div>
+				{#if shareQr[sh.url]}
+					<img src={shareQr[sh.url]} alt="QR code for {sh.url}" class="mx-auto h-40 w-40 rounded-lg bg-white" />
+				{/if}
+				<p class="text-center text-[11px]" style="color: var(--text-muted);">
+					{timeLeft(sh.expires_at)}
+					{#if sh.allow.length}· only {sh.allow.join(', ')}{:else}· anyone with the link{/if}
+				</p>
+				<div class="flex justify-end">
+					<button
+						type="button"
+						onclick={() => stopShare(sh.site)}
+						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
+						style="background-color: var(--danger-soft); color: var(--danger);"
+					>
+						Stop sharing
+					</button>
+				</div>
+			{:else if sh.state === 'failed'}
+				<div class="flex items-start gap-2 text-xs" style="color: var(--danger);">
+					<AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+					<span>{sh.error ?? 'Sharing failed.'}</span>
+				</div>
+				{#if sh.log.length}
+					<pre
+						class="max-h-32 overflow-auto rounded-[10px] p-2 font-mono text-[10px]"
+						style="background-color: var(--bg-elevated); color: var(--text-muted);">{sh.log.slice(-12).join('\n')}</pre>
+				{/if}
+				<div class="flex justify-end gap-2">
+					<button
+						type="button"
+						onclick={() => stopShare(sh.site)}
+						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
+						style="background-color: var(--bg-elevated); color: var(--text-secondary);"
+					>
+						Dismiss
+					</button>
+					<button
+						type="button"
+						onclick={async () => {
+							shareAllowInput = sh.allow.join(', ');
+							await stopShare(sh.site);
+							await startShare();
+						}}
+						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
+						style="background-color: var(--accent); color: var(--accent-fg, #fff);"
+					>
+						Try again
+					</button>
+				</div>
+			{:else}
+				<div class="flex items-center gap-2 text-xs" style="color: var(--text-secondary);">
+					<RefreshCw class="h-3.5 w-3.5 animate-spin" />
+					Opening the tunnel… the first share downloads cloudflared.
+				</div>
+				<div class="flex justify-end">
+					<button
+						type="button"
+						onclick={() => stopShare(sh.site)}
+						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
+						style="background-color: var(--bg-elevated); color: var(--text-secondary);"
+					>
+						Cancel
+					</button>
+				</div>
+			{/if}
+		</div>
+	</div>
+{/if}
