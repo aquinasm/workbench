@@ -141,3 +141,14 @@ If you discover a security vulnerability, please follow the reporting process in
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+## Public sharing
+
+On the **Domains** page, click the share icon on a site to get a temporary public
+`https://<words>.trycloudflare.com` link through a [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/)
+(no account needed; `cloudflared` is downloaded and checksum-verified on first use).
+
+- Previews only: a share ends when you stop it, after 8 hours, or when Workbench quits.
+- Only the shared site is reachable; other sites and phpMyAdmin are not. Dotfiles (`.env`, `.git`) and Laravel dev tools (Telescope, Horizon, Debugbar, …) answer 404, and search engines are asked not to index it. Debug mode is not switched off for visitors, so turn `APP_DEBUG` off while sharing.
+- Optionally limit access to listed emails or `*@domain`; Cloudflare emails visitors a one-time code.
+- Caddy must be running. Cloudflare's limits apply: 200 concurrent requests, no server-sent events.
