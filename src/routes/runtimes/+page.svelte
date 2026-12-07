@@ -219,6 +219,28 @@
 		</div>
 	</header>
 
+	{#if wb.vcRedistStatus?.applicable && !wb.vcRedistStatus.compatible}
+		<div
+			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
+			style="background-color: color-mix(in srgb, var(--warning) 10%, var(--bg-surface)); border-color: color-mix(in srgb, var(--warning) 35%, var(--border-subtle)); color: var(--text-primary);"
+		>
+			<span>
+				<strong>Windows Visual C++ Redistributable is {wb.vcRedistStatus.installed ? `outdated (v${wb.vcRedistStatus.installed_version})` : 'missing'}.</strong>
+				PHP (VS17) requires <code class="font-mono">VCRUNTIME140.dll {wb.vcRedistStatus.required_version}+</code> to run <code class="font-mono">php</code> and <code class="font-mono">composer</code>.
+			</span>
+			<button
+				type="button"
+				disabled={wb.installingVcRedist}
+				onclick={() => wb.installVcRedist()}
+				class="inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+				style="background-color: var(--accent);"
+			>
+				<Download class="h-3.5 w-3.5" />
+				{wb.installingVcRedist ? 'Installing VC++ Runtime...' : 'Install / Update VC++ Runtime'}
+			</button>
+		</div>
+	{/if}
+
 	{#if wb.shellStatus && !wb.shellStatus.installed}
 		<div
 			class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"

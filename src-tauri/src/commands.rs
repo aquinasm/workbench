@@ -229,6 +229,7 @@ pub async fn wake_project_cmd(app: AppHandle, project_path: String) -> Result<()
 
     tokio::spawn(async move {
         let mut all_ok = true;
+        let vc_mismatch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for cmd_str in cmds {
             let _ = app.emit(
                 "wake-log",
@@ -277,10 +278,14 @@ pub async fn wake_project_cmd(app: AppHandle, project_path: String) -> Result<()
 
                     let app_out = app.clone();
                     let proj_out = proj.clone();
+                    let vc_out = std::sync::Arc::clone(&vc_mismatch);
                     let out_task = tokio::spawn(async move {
                         if let Some(out) = stdout {
                             let mut reader = BufReader::new(out).lines();
                             while let Ok(Some(line)) = reader.next_line().await {
+                                if line.to_ascii_lowercase().contains("vcruntime140.dll") {
+                                    vc_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 let _ = app_out.emit(
                                     "wake-log",
                                     WakeLogEvent {
@@ -295,10 +300,14 @@ pub async fn wake_project_cmd(app: AppHandle, project_path: String) -> Result<()
 
                     let app_err = app.clone();
                     let proj_err = proj.clone();
+                    let vc_err = std::sync::Arc::clone(&vc_mismatch);
                     let err_task = tokio::spawn(async move {
                         if let Some(err) = stderr {
                             let mut reader = BufReader::new(err).lines();
                             while let Ok(Some(line)) = reader.next_line().await {
+                                if line.to_ascii_lowercase().contains("vcruntime140.dll") {
+                                    vc_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 let _ = app_err.emit(
                                     "wake-log",
                                     WakeLogEvent {
@@ -365,6 +374,9 @@ pub async fn wake_project_cmd(app: AppHandle, project_path: String) -> Result<()
                 success: all_ok,
                 message: if all_ok {
                     "Project dependencies restored successfully.".to_string()
+                } else if vc_mismatch.load(std::sync::atomic::Ordering::Relaxed) {
+                    "PHP requires a newer Windows Visual C++ Redistributable (VCRUNTIME140.dll 14.44+). Click 'Install VC++ Runtime & Retry' in Wake Output."
+                        .to_string()
                 } else {
                     "Wake finished with errors. Check terminal output.".to_string()
                 },
@@ -1803,6 +1815,18 @@ pub async fn set_git_config_entry_cmd(
     tokio::task::spawn_blocking(move || crate::git::set_git_config_entry(key, value))
         .await
         .map_err(|e| format!("Failed updating Git config entry: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_vc_redist_status_cmd() -> Result<crate::runtimes::vcredist::VcRedistStatus, String> {
+    tokio::task::spawn_blocking(crate::runtimes::vcredist::get_vc_redist_status)
+        .await
+        .map_err(|e| format!("Failed checking Visual C++ Runtime: {}", e))
+}
+
+#[tauri::command]
+pub async fn install_vc_redist_cmd() -> Result<crate::runtimes::vcredist::VcRedistStatus, String> {
+    crate::runtimes::vcredist::install_vc_redist().await
 }
 
 #[cfg(test)]

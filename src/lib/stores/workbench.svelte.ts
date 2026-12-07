@@ -23,6 +23,7 @@ import type {
 	ServiceStatusInfo,
 	ShellIntegrationStatus,
 	UpdateCheckResult,
+	VcRedistStatus,
 	WakeLogEvent,
 	WorkbenchConfig
 } from '$lib/types';
@@ -89,7 +90,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0-beta.15',
+		current_version: '0.1.0-beta.16',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
@@ -118,6 +119,10 @@ class WorkbenchStore {
 	// Git binary & global config
 	gitStatus = $state<GitStatus | null>(null);
 	loadingGit = $state(false);
+
+	// Windows Visual C++ Redistributable (VCRUNTIME140.dll 14.44+ for VS17 PHP)
+	vcRedistStatus = $state<VcRedistStatus | null>(null);
+	installingVcRedist = $state(false);
 
 	// Database export / import live progress & result banner
 	dbTransfer = $state<DbTransferProgressEvent | null>(null);
@@ -289,6 +294,7 @@ class WorkbenchStore {
 			this.refreshCatalog(false),
 			this.refreshRustup(),
 			this.refreshGitStatus(),
+			this.refreshVcRedistStatus(),
 			this.refreshCaches(),
 			this.config.auto_check_updates !== false ? this.checkForUpdates(false) : Promise.resolve(),
 			this.loadGitHubStatus()
@@ -707,6 +713,8 @@ class WorkbenchStore {
 			await this.refreshRuntimes();
 			if (tool === 'git') {
 				await this.refreshGitStatus();
+			} else if (tool === 'php') {
+				await this.refreshVcRedistStatus();
 			}
 		} catch (e) {
 			const key = `${tool}:${version}`;
@@ -752,6 +760,40 @@ class WorkbenchStore {
 			// Ignore if Git probe fails
 		} finally {
 			this.loadingGit = false;
+		}
+	}
+
+	async refreshVcRedistStatus() {
+		try {
+			this.vcRedistStatus = await api.getVcRedistStatus();
+		} catch {
+			// Ignore on unsupported hosts
+		}
+	}
+
+	async installVcRedist(): Promise<boolean> {
+		if (this.installingVcRedist) return false;
+		this.installingVcRedist = true;
+		try {
+			const status = await api.installVcRedist();
+			this.vcRedistStatus = status;
+			if (status.compatible) {
+				this.showToast(
+					`Visual C++ Redistributable updated${status.installed_version ? ` (v${status.installed_version})` : ''}`,
+					'success'
+				);
+				return true;
+			}
+			this.showToast(
+				'Visual C++ Redistributable installed. Restart Windows if PHP still reports an older DLL.',
+				'info'
+			);
+			return true;
+		} catch (e) {
+			this.showToast(`VC++ Runtime install failed: ${e}`, 'error');
+			return false;
+		} finally {
+			this.installingVcRedist = false;
 		}
 	}
 

@@ -111,6 +111,29 @@
 		</button>
 	</header>
 
+	{#if wb.vcRedistStatus?.applicable && !wb.vcRedistStatus.compatible}
+		<div
+			class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3.5 text-xs"
+			style="background-color: color-mix(in srgb, var(--warning) 10%, var(--bg-surface)); border-color: color-mix(in srgb, var(--warning) 35%, var(--border-subtle)); color: var(--text-primary);"
+		>
+			<div class="flex items-start gap-2.5">
+				<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--warning);" />
+				<span>
+					<strong>Windows Visual C++ Redistributable is {wb.vcRedistStatus.installed ? `outdated (v${wb.vcRedistStatus.installed_version})` : 'missing'}.</strong>
+					PHP (VS17) requires <code class="font-mono">VCRUNTIME140.dll {wb.vcRedistStatus.required_version}+</code> for <code class="font-mono">php</code> and <code class="font-mono">composer</code>.
+				</span>
+			</div>
+			<button
+				type="button"
+				disabled={wb.installingVcRedist}
+				onclick={() => wb.installVcRedist()}
+				class="wb-btn-primary shrink-0 text-xs"
+			>
+				{wb.installingVcRedist ? 'Installing VC++ Runtime...' : 'Install / Update VC++ Runtime'}
+			</button>
+		</div>
+	{/if}
+
 	<div class="settings-grid">
 		<!-- Appearance & Storage Preferences -->
 		<section class="rounded-2xl p-5 space-y-5" style="background-color: var(--bg-surface);">

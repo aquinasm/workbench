@@ -123,6 +123,8 @@ pub fn run() {
             commands::get_git_status_cmd,
             commands::update_git_config_cmd,
             commands::set_git_config_entry_cmd,
+            commands::get_vc_redist_status_cmd,
+            commands::install_vc_redist_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Workbench");

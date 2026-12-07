@@ -37,6 +37,7 @@ import type {
 	SystemStats,
 	UninstallReport,
 	UpdateCheckResult,
+	VcRedistStatus,
 	WakeDoneEvent,
 	WakeLogEvent,
 	WorkbenchConfig
@@ -257,5 +258,9 @@ export const api = {
 	updateGitConfig: (config: GitGlobalConfig) =>
 		invoke<GitStatus>('update_git_config_cmd', { config }),
 	setGitConfigEntry: (key: string, value: string | null) =>
-		invoke<GitStatus>('set_git_config_entry_cmd', { key, value })
+		invoke<GitStatus>('set_git_config_entry_cmd', { key, value }),
+
+	// Windows Visual C++ Redistributable (required by VS17 PHP builds)
+	getVcRedistStatus: () => invoke<VcRedistStatus>('get_vc_redist_status_cmd'),
+	installVcRedist: () => invoke<VcRedistStatus>('install_vc_redist_cmd')
 };

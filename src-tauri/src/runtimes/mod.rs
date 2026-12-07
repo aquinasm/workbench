@@ -1,4 +1,5 @@
 pub mod php_ext;
+pub mod vcredist;
 
 use crate::config::{load_config, modify_config, shims_dir, workbench_home};
 use crate::manifests::{
@@ -821,6 +822,18 @@ pub async fn install_runtime(
     })?;
 
     let _ = sync_shims();
+
+    // VS17 Windows PHP builds require Visual C++ 2015–2022 Redistributable (VCRUNTIME140.dll >= 14.44).
+    // Automatically prompt to upgrade if missing or outdated so `php` / `composer` work immediately.
+    #[cfg(target_os = "windows")]
+    if tool == "php" {
+        let vc = tokio::task::spawn_blocking(vcredist::get_vc_redist_status)
+            .await
+            .ok();
+        if vc.map(|s| !s.compatible).unwrap_or(false) {
+            let _ = vcredist::install_vc_redist().await;
+        }
+    }
 
     let _ = app.emit(
         "runtime-progress",

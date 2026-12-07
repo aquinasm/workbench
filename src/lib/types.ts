@@ -280,6 +280,15 @@ export interface ShimSyncReport {
 	shims_created: string[];
 }
 
+export interface VcRedistStatus {
+	applicable: boolean;
+	installed: boolean;
+	compatible: boolean;
+	installed_version: string | null;
+	required_version: string;
+	download_url: string;
+}
+
 export interface ServiceAvailableVersion {
 	version: string;
 	series: string;
