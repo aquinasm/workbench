@@ -35,6 +35,17 @@ pub fn run() {
         .setup(|app| {
             dns::spawn_local_test_dns();
             tray::init_tray(app)?;
+            tauri::async_runtime::spawn(async {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = runtimes::php_ext::ensure_php_ca_bundle().await;
+                }
+                let _ = tokio::task::spawn_blocking(|| {
+                    runtimes::php_ext::ensure_all_managed_php_inis();
+                    let _ = runtimes::sync_shims();
+                })
+                .await;
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

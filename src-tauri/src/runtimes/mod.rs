@@ -810,6 +810,15 @@ pub async fn install_runtime(
     }
     let _ = fs::remove_dir_all(&staging_dir);
 
+    if tool == "php" {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = php_ext::ensure_php_ca_bundle().await;
+        }
+        let dir_for_ini = final_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || php_ext::ensure_php_ini(&dir_for_ini)).await;
+    }
+
     // If no default is set for this tool yet, set this newly installed version as default
     let is_default = modify_config(|cfg| {
         if !cfg.defaults.contains_key(tool) {
@@ -959,6 +968,8 @@ fn locate_shim_binary() -> Option<PathBuf> {
 }
 
 pub fn sync_shims() -> Result<ShimSyncReport, String> {
+    php_ext::ensure_all_managed_php_inis();
+
     let sdir = shims_dir();
     fs::create_dir_all(&sdir).map_err(|e| format!("Failed creating shims dir: {}", e))?;
 
@@ -1044,7 +1055,13 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                 } else {
                     base.join(name)
                 };
-                if name == "git" {
+                if name == "php" {
+                    format!(
+                        "#!/usr/bin/env sh\nexport PHPRC={}\nexec {} \"$@\"\n",
+                        sq(&base),
+                        sq(&bin)
+                    )
+                } else if name == "git" {
                     let mut env_prefix = String::new();
                     let exec_path = base.join("libexec/git-core");
                     if exec_path.is_dir() {
@@ -1075,7 +1092,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         {
             let script = if name == "composer" {
                 let phar = base.join("composer.phar");
-                format!("@echo off\r\n\"{}\\php.cmd\" \"{}\" %*\r\n", sdir.display(), phar.display())
+                format!("@echo off\r\ncall \"{}\\php.cmd\" \"{}\" %*\r\n", sdir.display(), phar.display())
             } else {
                 let candidates = match name {
                     "npm" | "npx" | "corepack" => vec![
@@ -1101,7 +1118,16 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                     .into_iter()
                     .find(|p| p.is_file())
                     .unwrap_or_else(|| base.join(format!("{}.exe", name)));
-                format!("@echo off\r\ncall \"{}\" %*\r\n", bin.display())
+                if name == "php" {
+                    format!(
+                        "@echo off\r\nsetlocal\r\nset \"PHPRC={}\"\r\nset \"PATH={};%PATH%\"\r\ncall \"{}\" %*\r\n",
+                        base.display(),
+                        base.display(),
+                        bin.display()
+                    )
+                } else {
+                    format!("@echo off\r\ncall \"{}\" %*\r\n", bin.display())
+                }
             };
             let target = sdir.join(format!("{}.cmd", name));
             fs::write(&target, script)

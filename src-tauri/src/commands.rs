@@ -228,6 +228,12 @@ pub async fn wake_project_cmd(app: AppHandle, project_path: String) -> Result<()
     let proj = project_path.clone();
 
     tokio::spawn(async move {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::runtimes::php_ext::ensure_php_ca_bundle().await;
+        }
+        let _ = tokio::task::spawn_blocking(crate::runtimes::php_ext::ensure_all_managed_php_inis).await;
+
         let mut all_ok = true;
         let vc_mismatch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         for cmd_str in cmds {

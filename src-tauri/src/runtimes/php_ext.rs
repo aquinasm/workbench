@@ -1,3 +1,4 @@
+use crate::config::workbench_home;
 use crate::runtimes::safe_runtime_install_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -26,6 +27,25 @@ const LARAVEL_CORE_EXTENSIONS: &[&str] = &[
     "tokenizer",
     "xml",
     "zip",
+];
+
+/// Extensions auto-enabled when bootstrapping a fresh Windows/dynamic `php.ini`
+/// so Composer (`openssl`, `curl`, `mbstring`, `zip`) and Laravel (`fileinfo`, `intl`, `pdo_mysql`, `gd`, etc.)
+/// work immediately out of the box.
+const DEFAULT_AUTO_EXTENSIONS: &[&str] = &[
+    "openssl",
+    "curl",
+    "mbstring",
+    "fileinfo",
+    "intl",
+    "pdo_mysql",
+    "pdo_sqlite",
+    "mysqli",
+    "sqlite3",
+    "zip",
+    "gd",
+    "exif",
+    "sodium",
 ];
 
 const ZEND_EXTENSIONS: &[&str] = &["opcache", "xdebug"];
@@ -80,9 +100,136 @@ fn find_php_binary(base: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub fn php_ca_bundle_path() -> PathBuf {
+    workbench_home().join("certs").join("cacert.pem")
+}
+
+/// Ensures a Mozilla CA bundle (`cacert.pem`) is cached under `~/.workbench/certs/` for Windows PHP `curl`/`openssl`.
+pub async fn ensure_php_ca_bundle() -> Option<PathBuf> {
+    let dest = php_ca_bundle_path();
+    if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 10_000).unwrap_or(false) {
+        return Some(dest);
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("Workbench/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+
+    let resp = client.get("https://curl.se/ca/cacert.pem").send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    if !body.contains("-----BEGIN CERTIFICATE-----") {
+        return None;
+    }
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_extension("pem.tmp");
+    if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+        Some(dest)
+    } else {
+        let _ = fs::remove_file(&tmp);
+        None
+    }
+}
+
+fn has_active_directive(content: &str, key: &str) -> bool {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let val = v.split(';').next().unwrap_or("").trim().trim_matches('"');
+                if !val.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn set_ini_directive(content: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let mut replaced = false;
+
+    for line in lines.iter_mut() {
+        let trimmed = line.trim();
+        let uncommented = trimmed.trim_start_matches(';').trim();
+        if let Some((k, _)) = uncommented.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                *line = format!("{} = {}", key, value);
+                replaced = true;
+                break;
+            }
+        }
+    }
+
+    if !replaced {
+        lines.push(format!("{} = {}", key, value));
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn apply_windows_php_defaults(base: &Path, mut content: String, is_new: bool) -> (String, bool) {
+    let mut changed = is_new;
+    let ext_dir = base.join("ext");
+
+    if ext_dir.is_dir() {
+        if !has_active_directive(&content, "extension_dir") {
+            let ext_quoted = format!("\"{}\"", ext_dir.to_string_lossy());
+            content = set_ini_directive(&content, "extension_dir", &ext_quoted);
+            changed = true;
+        }
+
+        // Enable essential Composer + Laravel extensions when bootstrapping a new php.ini
+        // or repairing a previously auto-generated php.ini that had zero dynamic extensions enabled.
+        if is_new || parse_ini_enabled_extensions(&content).is_empty() {
+            let available = scan_dynamic_extensions(base);
+            for ext in DEFAULT_AUTO_EXTENSIONS {
+                if available.contains(*ext) {
+                    content = toggle_extension_in_ini_str(&content, ext, true);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let ca_bundle = php_ca_bundle_path();
+    if ca_bundle.is_file() {
+        let ca_quoted = format!("\"{}\"", ca_bundle.to_string_lossy());
+        if !has_active_directive(&content, "curl.cainfo") {
+            content = set_ini_directive(&content, "curl.cainfo", &ca_quoted);
+            changed = true;
+        }
+        if !has_active_directive(&content, "openssl.cafile") {
+            content = set_ini_directive(&content, "openssl.cafile", &ca_quoted);
+            changed = true;
+        }
+    }
+
+    (content, changed)
+}
+
 pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
     let ini = base.join("php.ini");
     if ini.is_file() {
+        if let Ok(existing) = fs::read_to_string(&ini) {
+            let (repaired, changed) = apply_windows_php_defaults(base, existing, false);
+            if changed {
+                let _ = fs::write(&ini, repaired);
+            }
+        }
         return Ok(ini);
     }
 
@@ -94,9 +241,8 @@ pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
         "; Managed by Workbench\n".to_string()
     };
 
-    if base.join("ext").is_dir() && !content.contains("extension_dir = \"ext\"") {
-        content.push_str("\n; Workbench extension directory\nextension_dir = \"ext\"\n");
-    }
+    let (bootstrapped, _) = apply_windows_php_defaults(base, content, true);
+    content = bootstrapped;
 
     // Apply sensible local Laravel defaults
     let defaults = PhpIniSettings::default();
@@ -104,6 +250,25 @@ pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
 
     fs::write(&ini, content).map_err(|e| format!("Failed creating {}: {}", ini.display(), e))?;
     Ok(ini)
+}
+
+/// Ensures every Workbench-managed PHP version on disk has an initialized `php.ini`
+/// with active `extension_dir` and essential extensions (e.g. `openssl`, `curl`, `mbstring`).
+pub fn ensure_all_managed_php_inis() {
+    let php_root = workbench_home().join("runtimes").join("php");
+    let Ok(entries) = fs::read_dir(&php_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let _ = ensure_php_ini(&entry.path());
+    }
 }
 
 fn query_loaded_modules(php_bin: &Path, php_dir: &Path) -> HashSet<String> {
@@ -515,5 +680,37 @@ mod tests {
         let mut bad_exec = valid;
         bad_exec.max_execution_time = "30\nextension=evil".to_string();
         assert!(validate_php_ini_settings(&bad_exec).is_err());
+    }
+
+    #[test]
+    fn bootstraps_and_repairs_windows_php_ini_with_openssl_and_ext_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let php_dir = tmp.path();
+        let ext_dir = php_dir.join("ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("php_openssl.dll"), b"").unwrap();
+        fs::write(ext_dir.join("php_curl.dll"), b"").unwrap();
+        fs::write(ext_dir.join("php_mbstring.dll"), b"").unwrap();
+        fs::write(ext_dir.join("php_pdo_mysql.dll"), b"").unwrap();
+
+        // Simulate official Windows php.ini-development where extension_dir & extensions are commented out
+        let dev_ini = "; On windows:\n;extension_dir = \"ext\"\n;extension=curl\n;extension=mbstring\n;extension=openssl\n;extension=pdo_mysql\n;memory_limit = 128M\n";
+        fs::write(php_dir.join("php.ini-development"), dev_ini).unwrap();
+
+        let ini_path = ensure_php_ini(php_dir).unwrap();
+        let content = fs::read_to_string(&ini_path).unwrap();
+        assert!(has_active_directive(&content, "extension_dir"));
+        let enabled = parse_ini_enabled_extensions(&content);
+        assert!(enabled.contains("openssl"));
+        assert!(enabled.contains("curl"));
+        assert!(enabled.contains("mbstring"));
+        assert!(enabled.contains("pdo_mysql"));
+
+        // Simulate a previously broken php.ini generated before this fix (commented extension_dir, 0 extensions)
+        fs::write(&ini_path, dev_ini).unwrap();
+        ensure_php_ini(php_dir).unwrap();
+        let repaired = fs::read_to_string(&ini_path).unwrap();
+        assert!(has_active_directive(&repaired, "extension_dir"));
+        assert!(parse_ini_enabled_extensions(&repaired).contains("openssl"));
     }
 }

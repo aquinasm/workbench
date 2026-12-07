@@ -319,16 +319,47 @@ fn main() {
         if let Some(ver) = match_installed_version(&wb_home, "composer", req_composer.as_deref()) {
             if let Some(phar) = resolve_binary_path(&wb_home, "composer", &ver, "composer") {
                 let req_php = resolve_requested_version(&cwd, "php", &wb_home);
+                let mut managed_php_base: Option<PathBuf> = None;
                 let php_bin = req_php
                     .as_deref()
                     .and_then(|r| resolve_external_binary(&wb_home, "php", r, "php"))
                     .or_else(|| {
-                        match_installed_version(&wb_home, "php", req_php.as_deref())
-                            .and_then(|pv| resolve_binary_path(&wb_home, "php", &pv, "php"))
+                        match_installed_version(&wb_home, "php", req_php.as_deref()).and_then(
+                            |pv| {
+                                let bin = resolve_binary_path(&wb_home, "php", &pv, "php")?;
+                                managed_php_base = Some(wb_home.join("runtimes").join("php").join(pv));
+                                Some(bin)
+                            },
+                        )
                     })
                     .or_else(|| find_host_fallback("php", &shims_dir))
                     .unwrap_or_else(|| PathBuf::from("php"));
-                let mut cmd = Command::new(php_bin);
+                let mut cmd = Command::new(&php_bin);
+                if let Some(ref php_base) = managed_php_base {
+                    cmd.env("PHPRC", php_base);
+                }
+                let mut path_prefixes: Vec<PathBuf> = Vec::new();
+                if let Some(parent) = php_bin.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        path_prefixes.push(parent.to_path_buf());
+                    }
+                }
+                if let Some(ref php_base) = managed_php_base {
+                    if !path_prefixes.contains(php_base) {
+                        path_prefixes.push(php_base.clone());
+                    }
+                }
+                if !path_prefixes.is_empty() {
+                    if let Ok(existing_path) = env::var("PATH") {
+                        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+                        let prefix = path_prefixes
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(sep);
+                        cmd.env("PATH", format!("{}{}{}", prefix, sep, existing_path));
+                    }
+                }
                 cmd.arg(phar).args(passthrough_args);
                 exec_command(cmd);
             }

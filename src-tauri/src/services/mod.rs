@@ -1465,6 +1465,21 @@ require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())
         cmd.process_group(0);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
+        let wb_php_root = workbench_home().join("runtimes").join("php");
+        if php_bin.starts_with(&wb_php_root) {
+            if let Some(parent) = php_bin.parent() {
+                let php_base = if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+                    parent.parent().unwrap_or(parent)
+                } else {
+                    parent
+                };
+                let _ = crate::runtimes::php_ext::ensure_php_ini(php_base);
+                cmd.env("PHPRC", php_base);
+                let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+                let existing = std::env::var("PATH").unwrap_or_default();
+                cmd.env("PATH", format!("{}{}{}", php_base.display(), sep, existing));
+            }
+        }
         cmd.env("PHP_CLI_SERVER_WORKERS", "4")
             .args(["-S", &format!("127.0.0.1:{}", worker_port), "-t"])
             .arg(&docroot)
