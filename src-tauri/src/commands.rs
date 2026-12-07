@@ -719,8 +719,12 @@ pub async fn start_service_cmd(
 pub async fn stop_service_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
+    shares: State<'_, crate::share::ShareManager>,
     service_id: String,
 ) -> Result<(), String> {
+    if service_id == "caddy" {
+        shares.stop_all(&app);
+    }
     let res = stop_service(&sup, &service_id).await;
     let _ = app.emit("services-changed", ());
     crate::tray::refresh_tray_menu(&app, &sup).await;
@@ -755,7 +759,9 @@ pub async fn start_all_services_cmd(
 pub async fn stop_all_services_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
+    shares: State<'_, crate::share::ShareManager>,
 ) -> Result<(), String> {
+    shares.stop_all(&app);
     stop_all_services(&sup).await;
     let _ = app.emit("services-changed", ());
     crate::tray::refresh_tray_menu(&app, &sup).await;

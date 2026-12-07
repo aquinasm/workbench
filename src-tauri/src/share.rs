@@ -383,7 +383,10 @@ impl ShareManager {
                 _ = tokio::time::sleep_until(deadline) => {
                     if running {
                         self.push_log(site, id, "[workbench] the share expired");
-                        self.0.lock().unwrap().shares.remove(site);
+                        let mut g = self.0.lock().unwrap();
+                        if g.shares.get(site).is_some_and(|e| e.id == id) {
+                            g.shares.remove(site);
+                        }
                     } else if url.is_some() {
                         self.fail(site, id, connect_error(blocked));
                     } else {

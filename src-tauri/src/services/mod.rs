@@ -1585,7 +1585,7 @@ pub fn generate_caddyfile(
             ));
             write_share_guards(&mut out);
             out.push_str(&format!(
-                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {}\n\t\theader_up X-Forwarded-Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
                 apache_port, domain_only
             ));
         }
@@ -1635,6 +1635,9 @@ pub fn generate_caddyfile(
 fn write_share_guards(out: &mut String) {
     out.push_str(
         "\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n\t\tpath_regexp wbdot (^|/)\\.[^/]\n\t}\n\trespond @wb_dotfiles 404\n",
+    );
+    out.push_str(
+        "\t@wb_sensitive {\n\t\tpath /storage/logs/* *.sqlite *.sqlite3 *.db *.sql *.bak\n\t}\n\trespond @wb_sensitive 404\n",
     );
     out.push_str(
         "\t@wb_devtools path /telescope /telescope/* /horizon /horizon/* /pulse /pulse/* /_debugbar /_debugbar/* /_ignition /_ignition/* /clockwork /clockwork/* /__clockwork /__clockwork/* /log-viewer /log-viewer/* /_boost /_boost/* /browser-logs /browser-logs/*\n\trespond @wb_devtools 404\n",

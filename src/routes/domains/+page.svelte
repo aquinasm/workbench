@@ -129,13 +129,30 @@
 		return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m left` : `${m}m left`;
 	}
 
+	const activeShares = $derived(
+		Object.values(shares).filter((s) => s.state === 'running' || s.state === 'starting')
+	);
+
+	async function stopAllShares() {
+		await Promise.all(activeShares.map((s) => api.stopShare(s.site)));
+		await refreshShares();
+	}
+
 	onMount(() => {
 		void wb.refreshNetworkStatus();
 		void refreshShares();
 		const tick = setInterval(() => (now = Date.now()), 30000);
+		let disposed = false;
 		let unlisten: (() => void) | null = null;
-		void api.onSharesChanged(() => void refreshShares()).then((fn) => (unlisten = fn));
+		void api.onSharesChanged(() => void refreshShares()).then((fn) => {
+			if (disposed) {
+				fn();
+			} else {
+				unlisten = fn;
+			}
+		});
 		return () => {
+			disposed = true;
 			clearInterval(tick);
 			unlisten?.();
 		};
@@ -322,6 +339,14 @@
 	}
 </script>
 
+<svelte:window
+	onkeydown={(e) => {
+		if (e.key === 'Escape' && shareSite) {
+			shareSite = null;
+		}
+	}}
+/>
+
 <div class="mx-auto w-full max-w-6xl space-y-5">
 	<!-- Page Header -->
 	<header
@@ -338,6 +363,16 @@
 		</div>
 
 		<div class="flex flex-wrap items-center gap-2">
+			{#if activeShares.length > 0}
+				<button
+					type="button"
+					onclick={stopAllShares}
+					class="wb-btn-danger"
+					title="Stop all active public shares"
+				>
+					Stop Shares ({activeShares.length})
+				</button>
+			{/if}
 			<button
 				type="button"
 				disabled={wb.syncingDns}
@@ -975,6 +1010,12 @@
 							This site proxies a dev server: visitors see its error overlay and source code.
 						</li>
 					{/if}
+					{#if !shareSite.docroot_subpath}
+						<li>
+							Docroot is the project root: sensitive files like <span class="font-mono">.env</span>, <span class="font-mono">.git</span>, <span class="font-mono">/storage/logs/*</span>, and <span class="font-mono">*.sql</span> are blocked, but other files in the root are reachable.
+						</li>
+					{/if}
+					<li>Visitors arrive via <span class="font-mono">127.0.0.1</span>, so any app logic trusting localhost IP will treat external visitors as local.</li>
 					<li>Caddy must be running. Limits: 200 concurrent requests, no server-sent events.</li>
 				</ul>
 				<div class="flex justify-end">
@@ -982,8 +1023,7 @@
 						type="button"
 						onclick={startShare}
 						disabled={shareBusy}
-						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold disabled:opacity-50"
-						style="background-color: var(--accent); color: var(--accent-fg, #fff);"
+						class="wb-btn-primary disabled:opacity-50"
 					>
 						{shareBusy ? 'Starting…' : 'Share'}
 					</button>
@@ -1027,8 +1067,7 @@
 					<button
 						type="button"
 						onclick={() => stopShare(sh.site)}
-						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
-						style="background-color: var(--danger-soft); color: var(--danger);"
+						class="wb-btn-danger"
 					>
 						Stop sharing
 					</button>
@@ -1047,8 +1086,7 @@
 					<button
 						type="button"
 						onclick={() => stopShare(sh.site)}
-						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
-						style="background-color: var(--bg-elevated); color: var(--text-secondary);"
+						class="wb-btn"
 					>
 						Dismiss
 					</button>
@@ -1059,8 +1097,7 @@
 							await stopShare(sh.site);
 							await startShare();
 						}}
-						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
-						style="background-color: var(--accent); color: var(--accent-fg, #fff);"
+						class="wb-btn-primary"
 					>
 						Try again
 					</button>
