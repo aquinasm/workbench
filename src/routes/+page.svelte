@@ -136,7 +136,7 @@
 	const totalCacheBytes = $derived(wb.caches.reduce((sum, c) => sum + c.size_bytes, 0));
 
 	const activeDefaults = $derived.by(() => {
-		const tools = ['php', 'node', 'composer', 'flutter'].filter(
+		const tools = ['php', 'node', 'composer', 'flutter', 'git'].filter(
 			(t) => !disabledRuntimeSet.has(t)
 		);
 		const list = tools.map((tool) => {

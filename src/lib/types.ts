@@ -58,9 +58,40 @@ export interface GitHubStatus {
 	connected: boolean;
 	user_login: string | null;
 	user_name: string | null;
+	user_email?: string | null;
 	user_avatar: string | null;
 	auth_source: 'token' | null;
 	total_repos_count?: number | null;
+}
+
+export interface GitGlobalConfig {
+	user_name: string;
+	user_email: string;
+	default_branch: string;
+	pull_rebase: string;
+	push_auto_setup_remote: boolean;
+	fetch_prune: boolean;
+	core_autocrlf: string;
+	core_editor: string;
+	credential_helper: string;
+	commit_gpgsign: boolean;
+	gpg_format: string;
+	user_signingkey: string;
+}
+
+export interface GitConfigEntry {
+	key: string;
+	value: string;
+}
+
+export interface GitStatus {
+	installed: boolean;
+	version: string | null;
+	binary_path: string | null;
+	source: string | null;
+	config_path: string;
+	config: GitGlobalConfig;
+	entries: GitConfigEntry[];
 }
 
 export interface GitHubRepo {

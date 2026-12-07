@@ -86,6 +86,7 @@ fn tool_for_binary(bin_name: &str) -> &'static str {
         "composer" => "composer",
         "node" | "npm" | "npx" | "corepack" => "node",
         "flutter" | "dart" => "flutter",
+        "git" => "git",
         _ => "unknown",
     }
 }
@@ -223,6 +224,12 @@ fn resolve_binary_path(wb_home: &Path, tool: &str, version: &str, bin_name: &str
         "corepack" => vec![base.join("corepack.cmd"), base.join("bin/corepack.cmd")],
         "flutter" => vec![base.join("bin/flutter.bat"), base.join("flutter/bin/flutter.bat")],
         "dart" => vec![base.join("bin/dart.bat"), base.join("flutter/bin/dart.bat")],
+        "git" => vec![
+            base.join("cmd/git.exe"),
+            base.join("mingw64/bin/git.exe"),
+            base.join("bin/git.exe"),
+            base.join("git.exe"),
+        ],
         "composer" => vec![base.join("composer.phar")],
         _ => vec![base.join(format!("{}.exe", bin_name))],
     };
@@ -344,14 +351,40 @@ fn main() {
         if let Some(ver) = match_installed_version(&wb_home, tool, req.as_deref()) {
             if let Some(target_bin) = resolve_binary_path(&wb_home, tool, &ver, &invoked) {
                 let mut cmd = Command::new(&target_bin);
+                let tool_base = wb_home.join("runtimes").join(tool).join(&ver);
                 if tool == "php" {
-                    let php_dir = wb_home.join("runtimes").join("php").join(&ver);
-                    cmd.env("PHPRC", &php_dir);
+                    cmd.env("PHPRC", &tool_base);
+                } else if tool == "git" {
+                    let exec_path = tool_base.join("libexec/git-core");
+                    if exec_path.is_dir() && env::var_os("GIT_EXEC_PATH").is_none() {
+                        cmd.env("GIT_EXEC_PATH", &exec_path);
+                    }
+                    let template_dir = tool_base.join("share/git-core/templates");
+                    if template_dir.is_dir() && env::var_os("GIT_TEMPLATE_DIR").is_none() {
+                        cmd.env("GIT_TEMPLATE_DIR", &template_dir);
+                    }
                 }
+                let mut extra_path_dirs: Vec<PathBuf> = Vec::new();
                 if let Some(bin_parent) = target_bin.parent() {
+                    extra_path_dirs.push(bin_parent.to_path_buf());
+                }
+                if tool == "git" {
+                    for sub in ["cmd", "mingw64/bin", "usr/bin", "bin"] {
+                        let candidate = tool_base.join(sub);
+                        if candidate.is_dir() && !extra_path_dirs.contains(&candidate) {
+                            extra_path_dirs.push(candidate);
+                        }
+                    }
+                }
+                if !extra_path_dirs.is_empty() {
                     if let Ok(existing_path) = env::var("PATH") {
                         let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
-                        cmd.env("PATH", format!("{}{}{}", bin_parent.display(), sep, existing_path));
+                        let prefix = extra_path_dirs
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(sep);
+                        cmd.env("PATH", format!("{}{}{}", prefix, sep, existing_path));
                     }
                 }
                 cmd.args(passthrough_args);
@@ -438,6 +471,7 @@ mod tests {
         );
         assert_eq!(tool_for_binary("corepack"), "node");
         assert_eq!(tool_for_binary("dart"), "flutter");
+        assert_eq!(tool_for_binary("git"), "git");
         assert_eq!(
             compare_versions("8.3.10", "8.3.2"),
             std::cmp::Ordering::Greater

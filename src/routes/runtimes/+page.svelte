@@ -1,8 +1,10 @@
 <script lang="ts">
+	import { page } from '$app/stores';
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import { formatBytes } from '$lib/format';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+	import GitConfigPanel from '$lib/components/GitConfigPanel.svelte';
 	import TechIcon from '$lib/components/TechIcon.svelte';
 	import type { PhpIniSettings, PhpVersionDetails } from '$lib/types';
 	import {
@@ -19,7 +21,7 @@
 		Eye
 	} from 'lucide-svelte';
 
-	type TabKey = 'php' | 'node' | 'composer' | 'flutter' | 'rust';
+	type TabKey = 'php' | 'node' | 'composer' | 'flutter' | 'git' | 'rust';
 	let activeTab = $state<TabKey>('php');
 
 	const tabs: { key: TabKey; label: string }[] = [
@@ -27,6 +29,7 @@
 		{ key: 'node', label: 'Node.js & npm' },
 		{ key: 'composer', label: 'Composer' },
 		{ key: 'flutter', label: 'Flutter & Dart' },
+		{ key: 'git', label: 'Git' },
 		{ key: 'rust', label: 'Rust (rustup)' }
 	];
 
@@ -34,6 +37,20 @@
 	const enabledTabs = $derived(tabs.filter((t) => !disabledRuntimeSet.has(t.key)));
 	const disabledTabs = $derived(tabs.filter((t) => disabledRuntimeSet.has(t.key)));
 	const activeTabInfo = $derived(enabledTabs.find((t) => t.key === activeTab) ?? null);
+
+	let lastTabParam = '';
+	$effect(() => {
+		const requested = $page.url.searchParams.get('tab') as TabKey | null;
+		if (
+			requested &&
+			requested !== lastTabParam &&
+			tabs.some((t) => t.key === requested) &&
+			!disabledRuntimeSet.has(requested)
+		) {
+			lastTabParam = requested;
+			activeTab = requested;
+		}
+	});
 
 	$effect(() => {
 		if (disabledRuntimeSet.has(activeTab) && enabledTabs.length > 0) {
@@ -192,6 +209,7 @@
 				onclick={() => {
 					wb.refreshCatalog(true);
 					wb.refreshRustup();
+					wb.refreshGitStatus();
 				}}
 				class="wb-btn"
 			>
@@ -209,8 +227,8 @@
 			<span>
 				<strong>Shell integration is not enabled yet.</strong> Enable it so
 				<code class="font-mono">php</code>, <code class="font-mono">node</code>,
-				<code class="font-mono">composer</code>, and <code class="font-mono">flutter</code>
-				automatically switch versions in your terminal.
+				<code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, and
+				<code class="font-mono">git</code> automatically resolve in your terminal.
 			</span>
 			<a
 				href="/settings"
@@ -238,8 +256,8 @@
 			</div>
 		</div>
 
-		<div class="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
-			{#each ['php', 'node', 'composer', 'flutter'].filter((t) => !disabledRuntimeSet.has(t)) as tool}
+		<div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+			{#each ['php', 'node', 'composer', 'flutter', 'git'].filter((t) => !disabledRuntimeSet.has(t)) as tool}
 				{@const installed = wb.runtimes.filter((r) => r.tool === tool && r.installed)}
 				{@const currentDefault = installed.find((r) => r.is_default)?.version ?? ''}
 				<label class="space-y-1">
@@ -465,6 +483,14 @@
 			{/if}
 		</section>
 	{:else}
+		{#if filteredRuntimes.length === 0}
+			<div
+				class="rounded-xl border p-6 text-center text-xs"
+				style="background-color: var(--bg-surface); border-color: var(--border-subtle); color: var(--text-muted);"
+			>
+				No {activeTabInfo?.label ?? activeTab} versions found yet. Click <strong>Refresh</strong> above to sync the remote catalog.
+			</div>
+		{:else}
 		<div
 			class="divide-y overflow-hidden rounded-[16px]"
 			style="background-color: var(--bg-surface); border-color: var(--border-subtle); box-shadow: var(--shadow-card);"
@@ -527,6 +553,8 @@
 											· Includes <code class="font-mono">npm</code>, <code class="font-mono">npx</code> & <code class="font-mono">corepack</code>
 										{:else if rt.tool === 'flutter'}
 											· Includes <code class="font-mono">flutter</code> & <code class="font-mono">dart</code>
+										{:else if rt.tool === 'git'}
+											· Includes <code class="font-mono">git</code> CLI & HTTPS/SSH cloning support
 										{/if}
 									</span>
 								{/if}
@@ -752,6 +780,11 @@
 				</div>
 			{/each}
 		</div>
+		{/if}
+
+		{#if activeTab === 'git'}
+			<GitConfigPanel />
+		{/if}
 	{/if}
 
 	{#if disabledTabs.length > 0}

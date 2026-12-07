@@ -26,7 +26,8 @@
 		Key,
 		LogOut,
 		Loader2,
-		Sparkles
+		Sparkles,
+		AlertTriangle
 	} from 'lucide-svelte';
 
 	let activeTab = $state<'local' | 'github'>('local');
@@ -121,6 +122,14 @@
 	let cloneUseSsh = $state(false);
 	let cloningInProgress = $state(false);
 
+	const gitInstalled = $derived(wb.gitStatus?.installed === true);
+	const installableGit = $derived(
+		wb.runtimes.find((r) => r.tool === 'git' && !r.is_external && r.available_on_platform) ?? null
+	);
+	const gitInstallProgress = $derived(
+		installableGit ? wb.downloadProgress[`git:${installableGit.version}`] ?? null : null
+	);
+
 	const availableGitHubLanguages = $derived.by(() => {
 		const set = new Set<string>();
 		for (const r of wb.githubRepos) {
@@ -168,6 +177,9 @@
 		cloneFolderName = repo.name;
 		cloneUseSsh = false;
 		cloneModalOpen = true;
+		if (!wb.gitStatus || !wb.gitStatus.installed) {
+			void wb.refreshGitStatus();
+		}
 	}
 
 	async function handlePickCloneTargetParent() {
@@ -1041,6 +1053,69 @@
 						<span>SSH</span>
 					</label>
 				</div>
+
+				<!-- Git Availability / Identity Status -->
+				{#if wb.gitStatus && !gitInstalled}
+					<div
+						class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border p-3 text-xs"
+						style="background-color: color-mix(in srgb, var(--warning) 10%, var(--bg-app)); border-color: color-mix(in srgb, var(--warning) 35%, var(--border-subtle)); color: var(--text-primary);"
+					>
+						<div class="flex items-start gap-2 min-w-0 flex-1">
+							<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--warning);" />
+							<div>
+								<div class="font-semibold">Git is not installed</div>
+								<p class="text-[11px]" style="color: var(--text-secondary);">
+									Install Git to clone repositories from GitHub.
+								</p>
+							</div>
+						</div>
+						{#if installableGit}
+							<button
+								type="button"
+								disabled={Boolean(gitInstallProgress)}
+								onclick={() => wb.installRuntime('git', installableGit.version)}
+								class="wb-btn-primary shrink-0 py-1.5 px-3 text-xs"
+							>
+								{#if gitInstallProgress}
+									<Loader2 class="h-3.5 w-3.5 animate-spin" />
+									<span>{gitInstallProgress.percent}%</span>
+								{:else}
+									<Download class="h-3.5 w-3.5" />
+									<span>Install Git</span>
+								{/if}
+							</button>
+						{:else}
+							<button
+								type="button"
+								onclick={() => {
+									cloneModalOpen = false;
+									void goto('/runtimes?tab=git');
+								}}
+								class="wb-btn-primary shrink-0 py-1.5 px-3 text-xs"
+							>
+								Install in Runtimes
+							</button>
+						{/if}
+					</div>
+				{:else if wb.gitStatus && gitInstalled && (!wb.gitStatus.config.user_name || !wb.gitStatus.config.user_email)}
+					<div
+						class="flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px]"
+						style="background-color: var(--bg-app); color: var(--text-secondary);"
+					>
+						<span>Git identity (<code class="font-mono">user.name</code> / <code class="font-mono">user.email</code>) is not configured yet.</span>
+						<button
+							type="button"
+							onclick={() => {
+								cloneModalOpen = false;
+								void goto('/runtimes?tab=git');
+							}}
+							class="shrink-0 font-semibold hover:underline"
+							style="color: var(--accent);"
+						>
+							Configure Git
+						</button>
+					</div>
+				{/if}
 			</div>
 
 			<div class="flex items-center justify-end gap-2 border-t pt-4" style="border-color: var(--border-subtle);">
@@ -1054,7 +1129,7 @@
 				</button>
 				<button
 					type="button"
-					disabled={cloningInProgress || !cloneTargetParent.trim() || !cloneFolderName.trim()}
+					disabled={cloningInProgress || !cloneTargetParent.trim() || !cloneFolderName.trim() || (wb.gitStatus != null && !gitInstalled)}
 					onclick={handleConfirmClone}
 					class="wb-btn-primary text-xs font-semibold"
 				>

@@ -298,13 +298,20 @@ pub fn extra_search_dirs() -> Vec<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
-        for p in [
+        let mut win_dirs = vec![
             PathBuf::from("C:\\Program Files\\nodejs"),
+            PathBuf::from("C:\\Program Files\\Git\\cmd"),
+            PathBuf::from("C:\\Program Files\\Git\\bin"),
+            PathBuf::from("C:\\Program Files (x86)\\Git\\cmd"),
             PathBuf::from("C:\\flutter\\bin"),
             PathBuf::from("C:\\php"),
             home.join(".cargo\\bin"),
             home.join("scoop\\shims"),
-        ] {
+        ];
+        if let Some(local) = dirs::data_local_dir() {
+            win_dirs.push(local.join("Programs\\Git\\cmd"));
+        }
+        for p in win_dirs {
             if p.is_dir() {
                 dirs_list.push(p);
             }
@@ -403,6 +410,12 @@ fn probe_tool(bins: &[&str], args: &[&str]) -> (bool, Option<String>, Option<Str
             combined.lines().next().map(|l| l.trim().to_string())
         });
 
+    // On macOS, `/usr/bin/git` exists as an xcrun stub even when Xcode Command Line Tools are not installed.
+    // Treat `git` as absent if `git --version` fails.
+    if bins.contains(&"git") && version.is_none() {
+        return (false, None, None, None);
+    }
+
     (
         true,
         version,
@@ -423,6 +436,7 @@ pub fn detect_system_tools() -> Vec<DetectedTool> {
         ("npm", "npm", "runtime", &["npm"], &["-v"]),
         ("pnpm", "pnpm", "runtime", &["pnpm"], &["-v"]),
         ("flutter", "Flutter", "runtime", &["flutter"], &["--version"]),
+        ("git", "Git", "runtime", &["git"], &["--version"]),
         ("rust", "Rust (rustc)", "runtime", &["rustc"], &["-V"]),
         ("cargo", "Cargo", "runtime", &["cargo"], &["-V"]),
         ("mariadb", "MariaDB / MySQL", "service", &["mariadbd", "mysqld", "mariadb"], &["--version"]),
@@ -448,7 +462,7 @@ pub fn detect_system_tools() -> Vec<DetectedTool> {
         .collect()
 }
 
-/// Probes only the 4 external runtime tools managed in the Runtimes catalog in parallel.
+/// Probes the external runtime tools managed in the Runtimes catalog in parallel.
 pub fn detect_runtime_tools() -> Vec<DetectedTool> {
     use rayon::prelude::*;
 
@@ -457,6 +471,7 @@ pub fn detect_runtime_tools() -> Vec<DetectedTool> {
         ("composer", "Composer", "runtime", &["composer"], &["--version"]),
         ("node", "Node.js", "runtime", &["node"], &["-v"]),
         ("flutter", "Flutter", "runtime", &["flutter"], &["--version"]),
+        ("git", "Git", "runtime", &["git"], &["--version"]),
     ];
 
     specs

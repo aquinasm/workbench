@@ -339,6 +339,65 @@ async function refreshFlutterRuntimes(existingRuntimes) {
 	}
 }
 
+async function refreshGitRuntimes(existingRuntimes) {
+	try {
+		const ghHeaders = process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {};
+		const [brewGit, winRel] = await Promise.all([
+			fetchJson('https://formulae.brew.sh/api/formula/git.json').catch(() => null),
+			fetchJson('https://api.github.com/repos/git-for-windows/git/releases/latest', ghHeaders).catch(() => null)
+		]);
+
+		const brewVer = brewGit?.versions?.stable ?? null;
+		const winTag = String(winRel?.tag_name || '');
+		const winVerMatch = winTag.match(/^v?(\d+\.\d+\.\d+)/);
+		const winVer = winVerMatch ? winVerMatch[1] : null;
+		const ver = brewVer || winVer;
+		if (!ver) return existingRuntimes;
+
+		const minGitAsset = (winRel?.assets || []).find(
+			(a) => /^MinGit-[\d.]+-64-bit\.zip$/i.test(a.name) && !a.name.toLowerCase().includes('busybox')
+		);
+		const prev = existingRuntimes.find((r) => r.tool === 'git');
+		const winTarget = minGitAsset
+			? {
+					url: minGitAsset.browser_download_url,
+					format: 'zip',
+					strip_components: 0,
+					sha256: assetSha256(winRel?.assets, minGitAsset.name, '')
+				}
+			: prev?.targets?.['windows-x86_64'];
+
+		const series = seriesOf('git', ver);
+		const updatedGit = {
+			tool: 'git',
+			series,
+			version: ver,
+			label: `Git ${series} (Latest)`,
+			channel: 'stable',
+			size_hint_mb: minGitAsset?.size ? Math.max(1, Math.round(minGitAsset.size / (1024 * 1024))) : (prev?.size_hint_mb ?? 52),
+			targets: {
+				'macos-aarch64': {
+					url: 'https://formulae.brew.sh/api/formula/git.json',
+					format: 'homebrew-bottle',
+					strip_components: 2
+				},
+				'linux-x86_64': {
+					url: 'https://formulae.brew.sh/api/formula/git.json',
+					format: 'homebrew-bottle',
+					strip_components: 2
+				},
+				...(winTarget ? { 'windows-x86_64': winTarget } : {})
+			}
+		};
+
+		const others = existingRuntimes.filter((r) => r.tool !== 'git');
+		return [...others, updatedGit];
+	} catch (err) {
+		console.warn(`[warn] Git refresh skipped: ${err.message}`);
+		return existingRuntimes;
+	}
+}
+
 async function refreshCaddyService(services) {
 	try {
 		const ghHeaders = process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {};
@@ -493,6 +552,7 @@ async function main() {
 	runtimes = await refreshComposerRuntimes(runtimes);
 	runtimes = await refreshPhpRuntimes(runtimes);
 	runtimes = await refreshFlutterRuntimes(runtimes);
+	runtimes = await refreshGitRuntimes(runtimes);
 	runtimes = runtimes.map((r) => ({
 		...r,
 		series: r.series || seriesOf(r.tool, r.version)

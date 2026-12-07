@@ -270,6 +270,31 @@
           "strip_components": 1
         }
       }
+    },
+    {
+      "tool": "git",
+      "version": "2.56.1",
+      "label": "Git 2.56 (Latest)",
+      "channel": "stable",
+      "size_hint_mb": 52,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/git.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/git.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+          "format": "zip",
+          "strip_components": 0,
+          "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28"
+        }
+      }
     }
   ]
 }

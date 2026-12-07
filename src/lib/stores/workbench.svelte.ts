@@ -8,8 +8,10 @@ import type {
 	CloneResult,
 	DbTransferProgressEvent,
 	DeleteMode,
+	GitGlobalConfig,
 	GitHubRepo,
 	GitHubStatus,
+	GitStatus,
 	GlobalCacheInfo,
 	LocalSite,
 	NetworkStatus,
@@ -87,7 +89,7 @@ class WorkbenchStore {
 
 	// GitHub Releases update status
 	updateInfo = $state<UpdateCheckResult>({
-		current_version: '0.1.0-beta.14',
+		current_version: '0.1.0-beta.15',
 		latest_version: null,
 		update_available: false,
 		release_url: null,
@@ -112,6 +114,10 @@ class WorkbenchStore {
 	githubRepos = $state<GitHubRepo[]>([]);
 	loadingGitHub = $state(false);
 	cloningRepoFullName = $state<string | null>(null);
+
+	// Git binary & global config
+	gitStatus = $state<GitStatus | null>(null);
+	loadingGit = $state(false);
 
 	// Database export / import live progress & result banner
 	dbTransfer = $state<DbTransferProgressEvent | null>(null);
@@ -282,6 +288,7 @@ class WorkbenchStore {
 			this.config.scan_roots.length > 0 ? this.scanProjects() : Promise.resolve(),
 			this.refreshCatalog(false),
 			this.refreshRustup(),
+			this.refreshGitStatus(),
 			this.refreshCaches(),
 			this.config.auto_check_updates !== false ? this.checkForUpdates(false) : Promise.resolve(),
 			this.loadGitHubStatus()
@@ -698,6 +705,9 @@ class WorkbenchStore {
 			await api.installRuntime(tool, version);
 			this.showToast(`Installed ${tool} ${version}`, 'success');
 			await this.refreshRuntimes();
+			if (tool === 'git') {
+				await this.refreshGitStatus();
+			}
 		} catch (e) {
 			const key = `${tool}:${version}`;
 			const next = { ...this.downloadProgress };
@@ -711,7 +721,11 @@ class WorkbenchStore {
 		try {
 			await api.uninstallRuntime(tool, version);
 			this.showToast(`Uninstalled ${tool} ${version}`, 'info');
-			await Promise.all([this.refreshRuntimes(), this.refreshStats()]);
+			await Promise.all([
+				this.refreshRuntimes(),
+				this.refreshStats(),
+				tool === 'git' ? this.refreshGitStatus() : Promise.resolve()
+			]);
 		} catch (e) {
 			this.showToast(`Uninstall failed: ${e}`, 'error');
 		}
@@ -722,8 +736,47 @@ class WorkbenchStore {
 			await api.setDefaultRuntime(tool, version);
 			this.showToast(`Default ${tool} set to ${version}`, 'success');
 			await this.refreshRuntimes();
+			if (tool === 'git') {
+				await this.refreshGitStatus();
+			}
 		} catch (e) {
 			this.showToast(`Failed setting default: ${e}`, 'error');
+		}
+	}
+
+	async refreshGitStatus() {
+		this.loadingGit = true;
+		try {
+			this.gitStatus = await api.getGitStatus();
+		} catch {
+			// Ignore if Git probe fails
+		} finally {
+			this.loadingGit = false;
+		}
+	}
+
+	async saveGitConfig(config: GitGlobalConfig) {
+		try {
+			this.gitStatus = await api.updateGitConfig(config);
+			this.showToast('Git global configuration saved', 'success');
+			return this.gitStatus;
+		} catch (e) {
+			this.showToast(`Failed saving Git config: ${e}`, 'error');
+			throw e;
+		}
+	}
+
+	async setGitConfigEntry(key: string, value: string | null) {
+		try {
+			this.gitStatus = await api.setGitConfigEntry(key, value);
+			this.showToast(
+				value && value.trim() ? `Updated git config: ${key}` : `Removed git config: ${key}`,
+				'success'
+			);
+			return this.gitStatus;
+		} catch (e) {
+			this.showToast(`Failed updating git config: ${e}`, 'error');
+			throw e;
 		}
 	}
 

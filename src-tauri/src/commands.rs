@@ -1779,6 +1779,32 @@ pub async fn disconnect_github_cmd() -> Result<(), String> {
     crate::github::disconnect_github().await
 }
 
+#[tauri::command]
+pub async fn get_git_status_cmd() -> Result<crate::git::GitStatus, String> {
+    tokio::task::spawn_blocking(crate::git::get_git_status)
+        .await
+        .map_err(|e| format!("Failed checking Git status: {}", e))?
+}
+
+#[tauri::command]
+pub async fn update_git_config_cmd(
+    config: crate::git::GitGlobalConfig,
+) -> Result<crate::git::GitStatus, String> {
+    tokio::task::spawn_blocking(move || crate::git::update_git_config(config))
+        .await
+        .map_err(|e| format!("Failed updating Git config: {}", e))?
+}
+
+#[tauri::command]
+pub async fn set_git_config_entry_cmd(
+    key: String,
+    value: Option<String>,
+) -> Result<crate::git::GitStatus, String> {
+    tokio::task::spawn_blocking(move || crate::git::set_git_config_entry(key, value))
+        .await
+        .map_err(|e| format!("Failed updating Git config entry: {}", e))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

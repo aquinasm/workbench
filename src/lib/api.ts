@@ -12,6 +12,8 @@ import type {
 	DbTransferProgressEvent,
 	DeleteMode,
 	DetectedTool,
+	GitGlobalConfig,
+	GitStatus,
 	GitHubStatus,
 	GitHubRepo,
 	CloneRepoPayload,
@@ -248,5 +250,12 @@ export const api = {
 		invoke<CloneResult>('clone_github_repo_cmd', { payload }),
 	saveGitHubToken: (token: string) =>
 		invoke<GitHubStatus>('save_github_token_cmd', { token }),
-	disconnectGitHub: () => invoke<void>('disconnect_github_cmd')
+	disconnectGitHub: () => invoke<void>('disconnect_github_cmd'),
+
+	// Git binary & global ~/.gitconfig management
+	getGitStatus: () => invoke<GitStatus>('get_git_status_cmd'),
+	updateGitConfig: (config: GitGlobalConfig) =>
+		invoke<GitStatus>('update_git_config_cmd', { config }),
+	setGitConfigEntry: (key: string, value: string | null) =>
+		invoke<GitStatus>('set_git_config_entry_cmd', { key, value })
 };

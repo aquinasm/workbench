@@ -2,6 +2,7 @@
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+	import GitConfigPanel from '$lib/components/GitConfigPanel.svelte';
 	import TechIcon from '$lib/components/TechIcon.svelte';
 	import type { DeleteMode, UninstallReport } from '$lib/types';
 	import {
@@ -35,6 +36,7 @@
 		{ id: 'node', label: 'Node.js & npm' },
 		{ id: 'composer', label: 'Composer' },
 		{ id: 'flutter', label: 'Flutter & Dart' },
+		{ id: 'git', label: 'Git' },
 		{ id: 'rust', label: 'Rust (rustup)' }
 	] as const;
 
@@ -322,7 +324,8 @@
 							</h2>
 							<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
 								Auto-resolves pinned <code class="font-mono">php</code>, <code class="font-mono">node</code>,
-								<code class="font-mono">composer</code>, and <code class="font-mono">flutter</code> versions per project.
+								<code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, and
+								<code class="font-mono">git</code> versions per project.
 							</p>
 						</div>
 					</div>
@@ -492,6 +495,9 @@
 			</div>
 		</section>
 	</div>
+
+	<!-- Git Global Configuration -->
+	<GitConfigPanel compact={true} />
 
 	<!-- Enabled Services & Runtimes -->
 	<section class="rounded-2xl p-5 space-y-4" style="background-color: var(--bg-surface);">

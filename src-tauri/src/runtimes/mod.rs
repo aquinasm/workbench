@@ -100,7 +100,7 @@ fn load_manifest() -> RuntimesManifestFile {
 
 pub fn validate_runtime_tool(tool: &str) -> Result<(), String> {
     match tool {
-        "php" | "composer" | "node" | "flutter" => Ok(()),
+        "php" | "composer" | "node" | "flutter" | "git" => Ok(()),
         _ => Err(format!("Unsupported runtime tool: {}", tool)),
     }
 }
@@ -285,7 +285,7 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
 
     // Also include any manually-placed or older managed versions found on disk not in the manifest
     let runtimes_root = workbench_home().join("runtimes");
-    for tool in ["php", "composer", "node", "flutter"] {
+    for tool in ["php", "composer", "node", "flutter", "git"] {
         let tool_dir = runtimes_root.join(tool);
         if let Ok(entries) = fs::read_dir(&tool_dir) {
             for entry in entries.flatten() {
@@ -524,6 +524,7 @@ fn ensure_executable_bins(dir: &Path) {
         dir.join("bin/npx"),
         dir.join("bin/flutter"),
         dir.join("bin/dart"),
+        dir.join("bin/git"),
     ] {
         if candidate.is_file() {
             let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755));
@@ -948,7 +949,9 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
     let sdir = shims_dir();
     fs::create_dir_all(&sdir).map_err(|e| format!("Failed creating shims dir: {}", e))?;
 
-    let shim_names = ["php", "composer", "node", "npm", "npx", "corepack", "flutter", "dart"];
+    let shim_names = [
+        "php", "composer", "node", "npm", "npx", "corepack", "flutter", "dart", "git",
+    ];
     let mut created = Vec::new();
 
     if let Some(shim_bin) = locate_shim_binary() {
@@ -1001,6 +1004,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
             "composer" => "composer",
             "node" | "npm" | "npx" | "corepack" => "node",
             "flutter" | "dart" => "flutter",
+            "git" => "git",
             _ => continue,
         };
         let Some(ver) = cfg.defaults.get(tool) else {
@@ -1027,7 +1031,26 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                 } else {
                     base.join(name)
                 };
-                format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&bin))
+                if name == "git" {
+                    let mut env_prefix = String::new();
+                    let exec_path = base.join("libexec/git-core");
+                    if exec_path.is_dir() {
+                        env_prefix.push_str(&format!(
+                            "export GIT_EXEC_PATH=\"${{GIT_EXEC_PATH:-{}}}\"\n",
+                            exec_path.to_string_lossy().replace('"', "\\\"")
+                        ));
+                    }
+                    let template_dir = base.join("share/git-core/templates");
+                    if template_dir.is_dir() {
+                        env_prefix.push_str(&format!(
+                            "export GIT_TEMPLATE_DIR=\"${{GIT_TEMPLATE_DIR:-{}}}\"\n",
+                            template_dir.to_string_lossy().replace('"', "\\\"")
+                        ));
+                    }
+                    format!("#!/usr/bin/env sh\n{}exec {} \"$@\"\n", env_prefix, sq(&bin))
+                } else {
+                    format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&bin))
+                }
             };
             let target = sdir.join(name);
             fs::write(&target, script)
@@ -1049,6 +1072,12 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                     "flutter" | "dart" => vec![
                         base.join("bin").join(format!("{}.bat", name)),
                         base.join("flutter/bin").join(format!("{}.bat", name)),
+                    ],
+                    "git" => vec![
+                        base.join("cmd/git.exe"),
+                        base.join("mingw64/bin/git.exe"),
+                        base.join("bin/git.exe"),
+                        base.join("git.exe"),
                     ],
                     _ => vec![
                         base.join(format!("{}.exe", name)),
@@ -1241,6 +1270,7 @@ mod tests {
     fn validates_runtime_tool_and_version() {
         assert!(validate_runtime_tool("php").is_ok());
         assert!(validate_runtime_tool("node").is_ok());
+        assert!(validate_runtime_tool("git").is_ok());
         assert!(validate_runtime_tool("ruby").is_err());
 
         assert!(validate_runtime_version("8.4.23").is_ok());

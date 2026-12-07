@@ -437,7 +437,7 @@
 							Shell Integration & PATH Shims ({osMeta.name})
 						</h3>
 						<p class="mt-1 text-xs leading-relaxed" style="color: var(--text-secondary);">
-							Workbench prepends its shims folder to your <code class="font-mono">{osMeta.shellLabel}</code> PATH so running <code class="font-mono">php</code>, <code class="font-mono">node</code>, <code class="font-mono">composer</code>, or <code class="font-mono">flutter</code> automatically resolves each project’s pinned version.
+							Workbench prepends its shims folder to your <code class="font-mono">{osMeta.shellLabel}</code> PATH so running <code class="font-mono">php</code>, <code class="font-mono">node</code>, <code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, or <code class="font-mono">git</code> automatically resolves your configured version.
 						</p>
 					</div>
 					<span

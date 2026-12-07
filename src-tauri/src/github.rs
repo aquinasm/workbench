@@ -9,6 +9,7 @@ pub struct GitHubStatus {
     pub connected: bool,
     pub user_login: Option<String>,
     pub user_name: Option<String>,
+    pub user_email: Option<String>,
     pub user_avatar: Option<String>,
     pub auth_source: Option<String>, // "token"
     pub total_repos_count: Option<u32>,
@@ -59,6 +60,8 @@ struct GitHubUserApiResp {
     login: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
     #[serde(default)]
     avatar_url: Option<String>,
     #[serde(default)]
@@ -137,6 +140,7 @@ pub async fn get_github_status() -> Result<GitHubStatus, String> {
             connected: false,
             user_login: None,
             user_name: None,
+            user_email: None,
             user_avatar: None,
             auth_source: None,
             total_repos_count: None,
@@ -162,6 +166,7 @@ pub async fn get_github_status() -> Result<GitHubStatus, String> {
             connected: false,
             user_login: None,
             user_name: None,
+            user_email: None,
             user_avatar: None,
             auth_source: None,
             total_repos_count: None,
@@ -182,6 +187,7 @@ pub async fn get_github_status() -> Result<GitHubStatus, String> {
         connected: true,
         user_login: Some(user.login),
         user_name: user.name,
+        user_email: user.email,
         user_avatar: user.avatar_url,
         auth_source: Some(source),
         total_repos_count: Some(total),
@@ -481,13 +487,8 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
         None
     };
 
-    let clone_status = tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("git");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
+    let clone_status = tokio::task::spawn_blocking(move || -> Result<std::process::Output, String> {
+        let mut cmd = crate::git::resolve_git_command()?;
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         // Pass PAT via Git's env-scoped extraheader (never in argv or .git/config) for private HTTPS clones
         if let Some(tok) = auth_token {
@@ -496,11 +497,12 @@ pub async fn clone_github_repo(payload: CloneRepoPayload) -> Result<CloneResult,
                 .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
                 .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {}", basic));
         }
-        cmd.args(["clone", "--", &clone_url, &dest_str]).output()
+        cmd.args(["clone", "--", &clone_url, &dest_str])
+            .output()
+            .map_err(|e| format!("Failed executing git clone: {}", e))
     })
     .await
-    .map_err(|e| format!("Clone task panicked: {}", e))?
-    .map_err(|e| format!("Failed executing git clone: {}", e))?;
+    .map_err(|e| format!("Clone task panicked: {}", e))??;
 
     if !clone_status.status.success() {
         let stderr = String::from_utf8_lossy(&clone_status.stderr).trim().to_string();
@@ -565,6 +567,7 @@ pub async fn save_github_token(token: String) -> Result<GitHubStatus, String> {
         connected: true,
         user_login: Some(user.login),
         user_name: user.name,
+        user_email: user.email,
         user_avatar: user.avatar_url,
         auth_source: Some("token".to_string()),
         total_repos_count: Some(total),

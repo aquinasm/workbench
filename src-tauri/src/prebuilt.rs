@@ -370,9 +370,20 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
                     // without creating them on disk.
                     continue;
                 }
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(&target_owned, &out_path);
+                if entry_type.is_hard_link() {
+                    if let Some(clean_target) = sanitize_bottle_rel(&target_owned) {
+                        if !has_symlink_ancestor(dest, &clean_target) {
+                            let target_abs = dest.join(&clean_target);
+                            if target_abs.is_file() && fs::hard_link(&target_abs, &out_path).is_err() {
+                                let _ = fs::copy(&target_abs, &out_path);
+                            }
+                        }
+                    }
+                } else {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::os::unix::fs::symlink(&target_owned, &out_path);
+                    }
                 }
             }
             continue;
@@ -391,8 +402,8 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
 fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(), String> {
     let final_str = final_dir.to_string_lossy().to_string();
 
-    // 1. Rewrite text config & wrapper script placeholders in bin/, sbin/, etc/, lib/pkgconfig/
-    for sub in ["bin", "sbin", "etc", "lib/pkgconfig"] {
+    // 1. Rewrite text config & wrapper script placeholders in bin/, sbin/, etc/, lib/pkgconfig/, libexec/
+    for sub in ["bin", "sbin", "etc", "lib/pkgconfig", "libexec"] {
         let dir = extract_dir.join(sub);
         if !dir.is_dir() {
             continue;
@@ -837,5 +848,49 @@ mod tests {
             Some("homebrew/core/redis".to_string())
         );
         assert!(ghcr_repo_from_blob_url("https://example.com/file.tar.gz").is_none());
+    }
+
+    #[test]
+    fn unpack_bottle_extracts_valid_internal_hard_link() {
+        let tmp = tempdir().unwrap();
+        let tar_gz = tmp.path().join("git-hardlink.tar.gz");
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        {
+            let file = File::create(&tar_gz).unwrap();
+            let enc = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let data = b"#!/bin/sh\necho git\n";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(data.len() as u64);
+            file_hdr.set_mode(0o755);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "git/2.56.1/bin/git", &data[..])
+                .unwrap();
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Link);
+            link_hdr.set_size(0);
+            link_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut link_hdr,
+                    "git/2.56.1/libexec/git-core/git-upload-pack",
+                    "git/2.56.1/bin/git",
+                )
+                .unwrap();
+
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        unpack_bottle_tar_gz(&tar_gz, &dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("libexec/git-core/git-upload-pack")).unwrap(),
+            "#!/bin/sh\necho git\n"
+        );
     }
 }
