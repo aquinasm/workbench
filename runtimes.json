@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-05T11:32:12.674Z",
+  "generated_at": "2026-12-07T06:18:01.638Z",
   "runtimes": [
     {
       "tool": "php",
@@ -298,6 +298,32 @@
           "filename": "composer.phar",
           "strip_components": 0,
           "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+        }
+      }
+    },
+    {
+      "tool": "git",
+      "series": "2.56",
+      "version": "2.56.1",
+      "label": "Git 2.56 (Latest)",
+      "channel": "stable",
+      "size_hint_mb": 50,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/git.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/git.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+          "format": "zip",
+          "strip_components": 0,
+          "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28"
         }
       }
     }
