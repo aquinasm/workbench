@@ -29,6 +29,9 @@
   "bundle": {
     "active": true,
     "targets": ["dmg", "app", "deb", "rpm", "appimage", "msi"],
+    "externalBin": [
+      "binaries/workbench-shim"
+    ],
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

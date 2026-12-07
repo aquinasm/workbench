@@ -246,12 +246,26 @@ fn resolve_binary_path(wb_home: &Path, tool: &str, version: &str, bin_name: &str
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
 fn find_host_fallback(bin_name: &str, shims_dir: &Path) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     let canonical_shims = fs::canonicalize(shims_dir).ok();
     for dir in env::split_paths(&path_var) {
+        if same_dir(&dir, shims_dir) {
+            continue;
+        }
         if let (Some(ref cs), Ok(cd)) = (&canonical_shims, fs::canonicalize(&dir)) {
-            if &cd == cs {
+            if same_dir(&cd, cs) {
                 continue;
             }
         }
@@ -296,10 +310,20 @@ fn exec_command(mut cmd: Command) -> ! {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let invoked = Path::new(&args[0])
+    let mut invoked = Path::new(&args[0])
         .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    if tool_for_binary(&invoked) == "unknown" {
+        if let Ok(exe) = env::current_exe() {
+            if let Some(stem) = exe.file_stem() {
+                let candidate = stem.to_string_lossy().to_ascii_lowercase();
+                if tool_for_binary(&candidate) != "unknown" {
+                    invoked = candidate;
+                }
+            }
+        }
+    }
 
     let tool = tool_for_binary(&invoked);
     let wb_home = workbench_home();

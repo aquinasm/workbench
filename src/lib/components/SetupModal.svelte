@@ -84,13 +84,13 @@
 			return {
 				name: 'Windows',
 				modKey: 'Ctrl+',
-				shellLabel: 'PowerShell',
+				shellLabel: 'Windows User PATH',
 				profilePath:
 					wb.shellStatus?.profile_path ||
-					'%USERPROFILE%\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1',
+					'HKCU\\Environment\\Path (User PATH)',
 				shimsPath: wb.shellStatus?.shims_path || '%LOCALAPPDATA%\\Workbench\\shims',
-				reloadCmd: '. $PROFILE',
-				verifyCmd: 'where.exe php; where.exe node',
+				reloadCmd: 'Open a new terminal (or restart apps like Claude / VS Code)',
+				verifyCmd: 'where.exe git; where.exe node; where.exe php',
 				dnsSummary:
 					'Updates the Windows hosts file for your linked .test domains and configures netsh portproxy rules forwarding :80 and :443 to Caddy.',
 				dnsSteps: [
@@ -520,7 +520,7 @@
 						>
 							<Info class="mt-0.5 h-3.5 w-3.5 shrink-0" style="color: var(--accent);" />
 							<span>
-								If PowerShell blocks profile scripts, run <code class="font-mono">Set-ExecutionPolicy -Scope CurrentUser RemoteSigned</code> once.
+								Adds native <code class="font-mono">.exe</code> shims to your Windows User <code class="font-mono">PATH</code> so Command Prompt, PowerShell, Git Bash, VS Code, and Claude all detect Workbench runtimes. Restart already-open apps to pick up the new <code class="font-mono">PATH</code>.
 							</span>
 						</div>
 					{/if}

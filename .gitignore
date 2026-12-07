@@ -4,6 +4,7 @@ node_modules/
 build/
 dist/
 src-tauri/target/
+src-tauri/binaries/
 
 # Environment files
 .env

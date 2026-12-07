@@ -42,8 +42,8 @@ fn detect_shell_profile() -> (String, PathBuf) {
     #[cfg(target_os = "windows")]
     {
         return (
-            "PowerShell / Windows PATH".to_string(),
-            home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+            "Windows User PATH + PowerShell".to_string(),
+            home.join("Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"),
         );
     }
 
@@ -74,6 +74,146 @@ fn detect_shell_profile() -> (String, PathBuf) {
     }
 }
 
+fn normalize_windows_path_entry(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+pub fn contains_windows_path(path_value: &str, target_dir: &str) -> bool {
+    let needle = normalize_windows_path_entry(target_dir);
+    if needle.is_empty() {
+        return false;
+    }
+    path_value
+        .split(';')
+        .any(|part| normalize_windows_path_entry(part) == needle)
+}
+
+pub fn prepend_windows_path(path_value: &str, target_dir: &str) -> String {
+    let clean_target = target_dir.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    let needle = clean_target.to_ascii_lowercase();
+    let mut parts: Vec<String> = Vec::new();
+    if !clean_target.is_empty() {
+        parts.push(clean_target.to_string());
+    }
+    for entry in path_value.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if normalize_windows_path_entry(trimmed) == needle {
+            continue;
+        }
+        parts.push(trimmed.to_string());
+    }
+    parts.join(";")
+}
+
+pub fn remove_from_windows_path(path_value: &str, target_dir: &str) -> (String, bool) {
+    let needle = normalize_windows_path_entry(target_dir);
+    let mut parts: Vec<String> = Vec::new();
+    let mut removed = false;
+    for entry in path_value.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if normalize_windows_path_entry(trimmed) == needle {
+            removed = true;
+            continue;
+        }
+        parts.push(trimmed.to_string());
+    }
+    (parts.join(";"), removed)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_user_path() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("powershell");
+    cmd.creation_flags(0x08000000);
+    let out = cmd
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false); \
+             if ($k) { \
+               $v = $k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+               $k.Close(); \
+               [Console]::Out.Write($v) \
+             }",
+        ])
+        .output()
+        .map_err(|e| format!("Failed reading Windows User PATH: {}", e))?;
+    if !out.status.success() {
+        return Err("Failed querying HKCU\\Environment\\Path".to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_user_path(new_path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let escaped = new_path.replace('\'', "''");
+    let script = format!(
+        "$val = '{val}'; \
+         $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+         if (-not $k) {{ $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }}; \
+         $k.SetValue('Path', $val, [Microsoft.Win32.RegistryValueKind]::ExpandString); \
+         $k.Close(); \
+         try {{ \
+           Add-Type -Namespace WbWin32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue; \
+           $res = [UIntPtr]::Zero; \
+           [WbWin32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res) | Out-Null \
+         }} catch {{}}",
+        val = escaped
+    );
+    let mut cmd = Command::new("powershell");
+    cmd.creation_flags(0x08000000);
+    let out = cmd
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|e| format!("Failed updating Windows User PATH: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Failed writing HKCU\\Environment\\Path".to_string()
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn is_in_windows_user_path(shims: &Path) -> bool {
+    let shims_str = shims.to_string_lossy();
+    read_windows_user_path()
+        .map(|raw| contains_windows_path(&raw, &shims_str))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_profiles() -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    vec![
+        home.join("Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"),
+        home.join("Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1"),
+    ]
+}
+
 fn build_shell_block(shell_name: &str, shims: &Path) -> Result<String, String> {
     let shims_str = shims.to_string_lossy();
     if shims_str.contains('\n') || shims_str.contains('\r') || shims_str.contains('\0') {
@@ -85,7 +225,7 @@ fn build_shell_block(shell_name: &str, shims: &Path) -> Result<String, String> {
             "{}\nfish_add_path -p '{}'\n{}\n",
             MARKER_START, escaped, MARKER_END
         )
-    } else if shell_name.starts_with("PowerShell") {
+    } else if shell_name.contains("PowerShell") {
         let escaped = shims_str.replace('\'', "''");
         format!(
             "{}\n$env:PATH = '{};' + $env:PATH\n{}\n",
@@ -125,13 +265,22 @@ pub fn strip_workbench_block(content: &str) -> (String, bool) {
 pub fn get_shell_status() -> ShellIntegrationStatus {
     let (shell_name, profile_path) = detect_shell_profile();
     let shims = shims_dir();
-    let installed = fs::read_to_string(&profile_path)
-        .map(|c| c.contains(MARKER_START) && c.contains(MARKER_END))
-        .unwrap_or(false);
+    #[cfg(target_os = "windows")]
+    let (installed, display_profile) = (
+        is_in_windows_user_path(&shims),
+        "HKCU\\Environment\\Path (User PATH)".to_string(),
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (installed, display_profile) = (
+        fs::read_to_string(&profile_path)
+            .map(|c| c.contains(MARKER_START) && c.contains(MARKER_END))
+            .unwrap_or(false),
+        profile_path.to_string_lossy().to_string(),
+    );
 
     ShellIntegrationStatus {
         shell_name,
-        profile_path: profile_path.to_string_lossy().to_string(),
+        profile_path: display_profile,
         shims_path: shims.to_string_lossy().to_string(),
         installed,
         workbench_home: workbench_home().to_string_lossy().to_string(),
@@ -139,20 +288,13 @@ pub fn get_shell_status() -> ShellIntegrationStatus {
     }
 }
 
-pub fn install_shell_integration() -> Result<ShellIntegrationStatus, String> {
-    let (shell_name, profile_path) = detect_shell_profile();
-    let shims = shims_dir();
-    fs::create_dir_all(&shims)
-        .map_err(|e| format!("Failed to create shims dir: {}", e))?;
-
+fn write_profile_block(profile_path: &Path, block: &str) -> Result<(), String> {
     if let Some(parent) = profile_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create shell profile parent dir: {}", e))?;
     }
-
-    let existing = fs::read_to_string(&profile_path).unwrap_or_default();
+    let existing = fs::read_to_string(profile_path).unwrap_or_default();
     let (cleaned, _) = strip_workbench_block(&existing);
-    let block = build_shell_block(&shell_name, &shims)?;
 
     let mut updated = cleaned;
     if !updated.is_empty() && !updated.ends_with('\n') {
@@ -161,14 +303,69 @@ pub fn install_shell_integration() -> Result<ShellIntegrationStatus, String> {
     if !updated.is_empty() && !updated.ends_with("\n\n") {
         updated.push('\n');
     }
-    updated.push_str(&block);
+    updated.push_str(block);
 
-    fs::write(&profile_path, updated)
-        .map_err(|e| format!("Failed to write {}: {}", profile_path.display(), e))?;
+    fs::write(profile_path, updated)
+        .map_err(|e| format!("Failed to write {}: {}", profile_path.display(), e))
+}
+
+pub fn install_shell_integration() -> Result<ShellIntegrationStatus, String> {
+    let (shell_name, profile_path) = detect_shell_profile();
+    let shims = shims_dir();
+    fs::create_dir_all(&shims)
+        .map_err(|e| format!("Failed to create shims dir: {}", e))?;
+
+    let block = build_shell_block(&shell_name, &shims)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let shims_str = shims.to_string_lossy().to_string();
+        let current = read_windows_user_path().unwrap_or_default();
+        let updated = prepend_windows_path(&current, &shims_str);
+        write_windows_user_path(&updated)?;
+
+        // Also update current process PATH so immediate subprocesses inherit shims
+        if let Ok(proc_path) = std::env::var("PATH") {
+            let next_proc = prepend_windows_path(&proc_path, &shims_str);
+            std::env::set_var("PATH", next_proc);
+        }
+
+        // Best-effort update both Windows PowerShell 5.1 and PowerShell 7 profiles too
+        for ps_profile in windows_powershell_profiles() {
+            let _ = write_profile_block(&ps_profile, &block);
+        }
+        let _ = profile_path;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        write_profile_block(&profile_path, &block)?;
+    }
 
     let _ = crate::runtimes::sync_shims();
 
     Ok(get_shell_status())
+}
+
+/// On Windows, upgrades legacy installations that only wrote the PowerShell 7 profile
+/// (without adding Workbench shims to `HKCU\Environment\Path`).
+#[cfg(target_os = "windows")]
+pub fn upgrade_legacy_windows_shell_integration_if_needed() {
+    let shims = shims_dir();
+    if is_in_windows_user_path(&shims) {
+        return;
+    }
+    let has_legacy_ps_marker = windows_powershell_profiles().into_iter().any(|p| {
+        fs::read_to_string(&p)
+            .map(|c| c.contains(MARKER_START) && c.contains(MARKER_END))
+            .unwrap_or(false)
+    });
+    let setup_done = crate::config::load_config()
+        .map(|c| c.initial_setup_completed)
+        .unwrap_or(false);
+    if has_legacy_ps_marker || (setup_done && shims.is_dir()) {
+        let _ = install_shell_integration();
+    }
 }
 
 pub fn remove_shell_integration() -> Result<Vec<String>, String> {
@@ -179,9 +376,23 @@ pub fn remove_shell_integration() -> Result<Vec<String>, String> {
         home.join(".bash_profile"),
         home.join(".config/fish/config.fish"),
         home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
+        home.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
     ];
 
     let mut cleaned_profiles = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        let shims = shims_dir();
+        if let Ok(current) = read_windows_user_path() {
+            let (updated, changed) = remove_from_windows_path(&current, &shims.to_string_lossy());
+            if changed {
+                write_windows_user_path(&updated)?;
+                cleaned_profiles.push("HKCU\\Environment\\Path".to_string());
+            }
+        }
+    }
+
     for profile in candidates {
         if !profile.is_file() {
             continue;
@@ -326,7 +537,7 @@ pub fn extra_search_dirs() -> Vec<PathBuf> {
 
 pub fn classify_source(path: &Path) -> String {
     let s = path.to_string_lossy().to_lowercase();
-    if s.contains(".workbench") {
+    if s.contains(".workbench") || s.contains("\\workbench\\") || s.contains("/workbench/") {
         "Workbench".to_string()
     } else if s.contains("homebrew") || s.contains("cellar") {
         "Homebrew".to_string()
@@ -351,8 +562,15 @@ pub fn classify_source(path: &Path) -> String {
 
 pub fn find_binary_in_dirs(names: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let wb_shims = shims_dir();
+    #[cfg(target_os = "windows")]
+    let wb_shims_norm = normalize_windows_path_entry(&wb_shims.to_string_lossy());
     for dir in search_dirs {
         // Skip Workbench's own shims dir when probing host-installed tools
+        #[cfg(target_os = "windows")]
+        if normalize_windows_path_entry(&dir.to_string_lossy()) == wb_shims_norm {
+            continue;
+        }
+        #[cfg(not(target_os = "windows"))]
         if *dir == wb_shims {
             continue;
         }
@@ -511,7 +729,48 @@ mod tests {
         assert!(build_shell_block("zsh", Path::new("/tmp/bad\npath")).is_err());
         let fish = build_shell_block("fish", Path::new("/Users/o'neil/.workbench/shims")).unwrap();
         assert!(fish.contains("fish_add_path -p '/Users/o\\'neil/.workbench/shims'"));
-        let ps = build_shell_block("PowerShell / Windows PATH", Path::new("C:\\O'Neil\\.workbench\\shims")).unwrap();
-        assert!(ps.contains("C:\\O''Neil\\.workbench\\shims;"));
+        let ps = build_shell_block(
+            "Windows User PATH + PowerShell",
+            Path::new("C:\\O'Neil\\Workbench\\shims"),
+        )
+        .unwrap();
+        assert!(ps.contains("C:\\O''Neil\\Workbench\\shims;"));
+    }
+
+    #[test]
+    fn windows_user_path_helpers_deduplicate_case_insensitively_and_preserve_vars() {
+        let shims = r"C:\Users\Alice\AppData\Local\Workbench\shims";
+        let existing = r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Users\alice\AppData\Local\Workbench\shims\;C:\Windows\System32";
+
+        assert!(contains_windows_path(existing, shims));
+        assert!(!contains_windows_path(r"%USERPROFILE%\bin;C:\Tools", shims));
+
+        let prepended = prepend_windows_path(existing, shims);
+        assert_eq!(
+            prepended,
+            r"C:\Users\Alice\AppData\Local\Workbench\shims;%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Windows\System32"
+        );
+
+        let (removed_path, changed) = remove_from_windows_path(&prepended, &format!("{}\\", shims));
+        assert!(changed);
+        assert_eq!(
+            removed_path,
+            r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Windows\System32"
+        );
+
+        let (_, changed_again) = remove_from_windows_path(&removed_path, shims);
+        assert!(!changed_again);
+    }
+
+    #[test]
+    fn classify_source_recognizes_windows_workbench_paths() {
+        assert_eq!(
+            classify_source(Path::new(r"C:\Users\Alice\AppData\Local\Workbench\shims\git.exe")),
+            "Workbench"
+        );
+        assert_eq!(
+            classify_source(Path::new("/Users/alice/.workbench/shims/node")),
+            "Workbench"
+        );
     }
 }

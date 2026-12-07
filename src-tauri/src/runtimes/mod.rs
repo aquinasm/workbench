@@ -943,6 +943,23 @@ pub fn set_default_runtime(tool: &str, version: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn copy_if_changed(src: &Path, dst: &Path) -> Result<(), String> {
+    if let (Ok(src_bytes), Ok(dst_bytes)) = (fs::read(src), fs::read(dst)) {
+        if src_bytes == dst_bytes {
+            return Ok(());
+        }
+    }
+    fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("Failed copying {} to {}: {}", src.display(), dst.display(), e))
+}
+
 fn locate_shim_binary() -> Option<PathBuf> {
     let bin_name = if cfg!(target_os = "windows") {
         "workbench-shim.exe"
@@ -952,13 +969,13 @@ fn locate_shim_binary() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let beside = dir.join(bin_name);
-            if beside.is_file() {
+            if is_non_empty_file(&beside) {
                 return Some(beside);
             }
             // In dev mode, current_exe is in target/debug/workbench -> target/debug/workbench-shim
             if let Some(parent) = dir.parent() {
                 let candidate = parent.join(bin_name);
-                if candidate.is_file() {
+                if is_non_empty_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -984,8 +1001,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         } else {
             "workbench-shim"
         });
-        fs::copy(&shim_bin, &master)
-            .map_err(|e| format!("Failed copying workbench-shim binary: {}", e))?;
+        copy_if_changed(&shim_bin, &master)?;
 
         #[cfg(unix)]
         {
@@ -997,7 +1013,12 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
             #[cfg(target_os = "windows")]
             {
                 let target = sdir.join(format!("{}.exe", name));
-                let _ = fs::copy(&master, &target);
+                let _ = copy_if_changed(&master, &target);
+                // Clean up legacy .cmd fallback wrappers so CreateProcess/Claude/shells resolve the native .exe shim
+                let legacy_cmd = sdir.join(format!("{}.cmd", name));
+                if legacy_cmd.is_file() {
+                    let _ = fs::remove_file(&legacy_cmd);
+                }
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -1037,12 +1058,43 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         if validate_runtime_version(ver).is_err() {
             continue;
         }
+        let external_bin: Option<PathBuf> = if ver.starts_with("ext-") {
+            let key = format!("{}:{}", tool, ver);
+            let Some(primary_str) = cfg.external_paths.get(&key) else {
+                continue;
+            };
+            let primary = PathBuf::from(primary_str);
+            if !primary.is_file() {
+                continue;
+            }
+            if name == tool || (tool == "composer" && name == "composer") {
+                Some(primary)
+            } else if let Some(parent) = primary.parent() {
+                #[cfg(target_os = "windows")]
+                let sib = ["exe", "cmd", "bat"]
+                    .into_iter()
+                    .map(|ext| parent.join(format!("{}.{}", name, ext)))
+                    .find(|p| p.is_file());
+                #[cfg(not(target_os = "windows"))]
+                let sib = {
+                    let cand = parent.join(name);
+                    if cand.is_file() { Some(cand) } else { None }
+                };
+                sib.or(Some(primary))
+            } else {
+                Some(primary)
+            }
+        } else {
+            None
+        };
         let base = wb_home.join("runtimes").join(tool).join(ver);
         #[cfg(not(target_os = "windows"))]
         {
             use std::os::unix::fs::PermissionsExt;
             let sq = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
-            let script = if name == "composer" {
+            let script = if let Some(ext_bin) = external_bin {
+                format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&ext_bin))
+            } else if name == "composer" {
                 let phar = base.join("composer.phar");
                 format!(
                     "#!/usr/bin/env sh\nexec {} {} \"$@\"\n",
@@ -1090,7 +1142,9 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         }
         #[cfg(target_os = "windows")]
         {
-            let script = if name == "composer" {
+            let script = if let Some(ext_bin) = external_bin {
+                format!("@echo off\r\ncall \"{}\" %*\r\n", ext_bin.display())
+            } else if name == "composer" {
                 let phar = base.join("composer.phar");
                 format!("@echo off\r\ncall \"{}\\php.cmd\" \"{}\" %*\r\n", sdir.display(), phar.display())
             } else {
@@ -1125,6 +1179,23 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                         base.display(),
                         bin.display()
                     )
+                } else if name == "git" {
+                    let mut extra_dirs = Vec::new();
+                    for sub in ["cmd", "mingw64\\bin", "usr\\bin", "bin"] {
+                        let d = base.join(sub);
+                        if d.is_dir() {
+                            extra_dirs.push(d.display().to_string());
+                        }
+                    }
+                    if extra_dirs.is_empty() {
+                        format!("@echo off\r\ncall \"{}\" %*\r\n", bin.display())
+                    } else {
+                        format!(
+                            "@echo off\r\nsetlocal\r\nset \"PATH={};%PATH%\"\r\ncall \"{}\" %*\r\n",
+                            extra_dirs.join(";"),
+                            bin.display()
+                        )
+                    }
                 } else {
                     format!("@echo off\r\ncall \"{}\" %*\r\n", bin.display())
                 }

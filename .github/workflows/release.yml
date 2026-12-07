@@ -108,8 +108,16 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Build workbench-shim companion binary
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml -p workbench-shim
+      - name: Build & stage workbench-shim companion binary
+        shell: bash
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml -p workbench-shim
+          TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          EXT=""
+          if [[ "$TRIPLE" == *windows* ]]; then EXT=".exe"; fi
+          mkdir -p src-tauri/binaries
+          cp "src-tauri/target/release/workbench-shim${EXT}" "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}"
+          ls -lh "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}"
 
       - name: Build & Upload Tauri Bundles
         uses: tauri-apps/tauri-action@v0

@@ -41,6 +41,8 @@ pub fn run() {
                     let _ = runtimes::php_ext::ensure_php_ca_bundle().await;
                 }
                 let _ = tokio::task::spawn_blocking(|| {
+                    #[cfg(target_os = "windows")]
+                    shell::upgrade_legacy_windows_shell_integration_if_needed();
                     runtimes::php_ext::ensure_all_managed_php_inis();
                     let _ = runtimes::sync_shims();
                 })
