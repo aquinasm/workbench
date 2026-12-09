@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-05T11:32:12.674Z",
+  "generated_at": "2026-12-09T15:58:42.128Z",
   "services": [
     {
       "id": "caddy",
@@ -141,7 +141,7 @@
     {
       "id": "redis",
       "name": "Redis",
-      "version": "8.12.1",
+      "version": "8.12.2",
       "description": "In-memory cache & queue broker for Laravel Horizon / queues",
       "default_port": 6379,
       "size_hint_mb": 12,
