@@ -225,7 +225,29 @@ pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
     let ini = base.join("php.ini");
     if ini.is_file() {
         if let Ok(existing) = fs::read_to_string(&ini) {
-            let (repaired, changed) = apply_windows_php_defaults(base, existing, false);
+            let (mut repaired, mut changed) = apply_windows_php_defaults(base, existing, false);
+            // Repair ini files with the same extension enabled more than once.
+            for ext in parse_ini_enabled_extensions(&repaired) {
+                let active = repaired
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.starts_with(';')
+                            && (t.starts_with("extension") || t.starts_with("zend_extension"))
+                            && t.split_once('=')
+                                .map(|(_, v)| {
+                                    normalize_ext_name(
+                                        v.split(';').next().unwrap_or("").trim().trim_matches('"').trim_matches('\''),
+                                    ) == ext
+                                })
+                                .unwrap_or(false)
+                    })
+                    .count();
+                if active > 1 {
+                    repaired = toggle_extension_in_ini_str(&repaired, &ext, true);
+                    changed = true;
+                }
+            }
             if changed {
                 let _ = fs::write(&ini, repaired);
             }
@@ -374,9 +396,9 @@ pub fn toggle_extension_in_ini_str(content: &str, ext_name: &str, enable: bool) 
     };
 
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let mut matched = false;
+    let mut matches: Vec<usize> = Vec::new();
 
-    for line in lines.iter_mut() {
+    for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         let uncommented = trimmed.trim_start_matches(';').trim();
         let is_ext_line = uncommented.starts_with("extension=")
@@ -395,14 +417,22 @@ pub fn toggle_extension_in_ini_str(content: &str, ext_name: &str, enable: bool) 
                 .trim_matches('"')
                 .trim_matches('\'');
             if normalize_ext_name(val) == target {
-                matched = true;
-                if enable {
-                    *line = format!("{}={}", directive, target);
-                } else {
-                    *line = format!(";{}={}", directive, target);
-                }
+                matches.push(idx);
             }
         }
+    }
+
+    // php.ini-development mentions e.g. `;extension=mysqli` in its docs comment as well as
+    // in the real list. Enabling every match would load the module twice
+    // ("Module already loaded"), so exactly one line (the last, i.e. the real list entry) is active.
+    let matched = !matches.is_empty();
+    let keep = matches.last().copied();
+    for &idx in &matches {
+        lines[idx] = if enable && Some(idx) == keep {
+            format!("{}={}", directive, target)
+        } else {
+            format!(";{}={}", directive, target)
+        };
     }
 
     if enable && !matched {

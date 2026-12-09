@@ -1284,59 +1284,31 @@ fn run_import_from_file(
     // Note: `mariadb --force` often exits with status 0 even when statements fail!
     // Always inspect stderr so partial imports are NEVER silently reported as "success".
     if !status.success() || !real_errors.is_empty() {
-        let is_fatal = copy_res.is_err()
-            || real_errors.iter().any(|l| {
-                l.contains("ERROR 2002")
-                    || l.contains("ERROR 2003")
-                    || l.contains("ERROR 2006")
-                    || l.contains("ERROR 2013")
-                    || l.contains("ERROR 1153")
-                    || l.contains("ERROR 1045")
-                    || l.contains("ERROR 1049")
-                    || l.contains("ERROR 1064")
-                    || l.contains("unknown variable")
-                    || l.contains("unknown option")
-            });
-        if is_fatal || (!status.success() && real_errors.is_empty()) {
-            let preview: Vec<&str> = real_errors.iter().take(5).map(String::as_str).collect();
-            let msg = if preview.is_empty() {
-                format!("Import failed with status {}", status)
-            } else if real_errors.len() > 5 {
-                format!(
-                    "{}\n...and {} more error(s)",
-                    preview.join("\n"),
-                    real_errors.len() - 5
-                )
-            } else {
-                preview.join("\n")
-            };
-            emit_err(&msg);
-            return Err(msg);
-        }
-
-        let first_warn = real_errors
-            .first()
-            .map(String::as_str)
-            .unwrap_or("Some statements were skipped.");
-        let _ = app.emit(
-            "db-transfer-progress",
-            DbTransferProgressEvent {
-                op: "import".to_string(),
-                target: target_label.to_string(),
-                stage: "warning".to_string(),
-                bytes_processed: total_bytes,
-                total_bytes,
-                percent: 100,
-                file_path: Some(input_path.to_string()),
-                message: format!(
-                    "Imported into {} with {} error(s) skipped: {}",
-                    target_label,
-                    real_errors.len(),
-                    first_warn
-                ),
-            },
-        );
-        return Ok(());
+        // Any SQL error means the import is incomplete: report it as a failure so the UI never
+        // shows "success" for a partial import (`--force` already applied the remaining statements).
+        let preview: Vec<&str> = real_errors.iter().take(5).map(String::as_str).collect();
+        let msg = if preview.is_empty() {
+            format!("Import failed with status {}", status)
+        } else if real_errors.len() > 5 {
+            format!(
+                "{}\n...and {} more error(s)",
+                preview.join("\n"),
+                real_errors.len() - 5
+            )
+        } else {
+            preview.join("\n")
+        };
+        let msg = if copy_res.is_ok() && !real_errors.is_empty() {
+            format!(
+                "Import finished with {} error(s); the database may be incomplete:\n{}",
+                real_errors.len(),
+                msg
+            )
+        } else {
+            msg
+        };
+        emit_err(&msg);
+        return Err(msg);
     }
     if let Err(e) = copy_res {
         let msg = format!("Failed streaming SQL backup: {}", e);
