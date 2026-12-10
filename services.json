@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-09T15:58:42.128Z",
+  "generated_at": "2026-12-10T10:49:21.090Z",
   "services": [
     {
       "id": "caddy",
@@ -167,7 +167,7 @@
     {
       "id": "apache",
       "name": "Apache HTTP",
-      "version": "2.4.71",
+      "version": "2.4.72",
       "description": "Apache HTTP Server with full .htaccess support for PHP/Laravel apps",
       "default_port": 8081,
       "size_hint_mb": 22,

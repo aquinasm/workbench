@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-09T15:58:42.128Z",
+  "generated_at": "2026-12-10T10:49:21.090Z",
   "runtimes": [
     {
       "tool": "php",
@@ -95,7 +95,7 @@
           "strip_components": 0
         },
         "windows-x86_64": {
-          "url": "https://windows.php.net/downloads/releases/archives/php-8.3.32-nts-Win32-vs17-x64.zip",
+          "url": "https://windows.php.net/downloads/releases/archives/php-8.3.32-nts-Win32-vs16-x64.zip",
           "format": "zip",
           "strip_components": 0
         }
@@ -273,31 +273,31 @@
     {
       "tool": "composer",
       "series": "2.11",
-      "version": "2.11.3",
+      "version": "2.11.4",
       "label": "Composer 2.11 (Latest)",
       "channel": "stable",
       "size_hint_mb": 3,
       "targets": {
         "macos-aarch64": {
-          "url": "https://getcomposer.org/download/2.11.3/composer.phar",
+          "url": "https://getcomposer.org/download/2.11.4/composer.phar",
           "format": "raw",
           "filename": "composer.phar",
           "strip_components": 0,
-          "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+          "sha256": "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
         },
         "linux-x86_64": {
-          "url": "https://getcomposer.org/download/2.11.3/composer.phar",
+          "url": "https://getcomposer.org/download/2.11.4/composer.phar",
           "format": "raw",
           "filename": "composer.phar",
           "strip_components": 0,
-          "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+          "sha256": "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
         },
         "windows-x86_64": {
-          "url": "https://getcomposer.org/download/2.11.3/composer.phar",
+          "url": "https://getcomposer.org/download/2.11.4/composer.phar",
           "format": "raw",
           "filename": "composer.phar",
           "strip_components": 0,
-          "sha256": "04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+          "sha256": "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
         }
       }
     },
