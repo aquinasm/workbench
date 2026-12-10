@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { api } from '$lib/api';
+	import { parseLogLine, type LogLevel } from '$lib/logParser';
 	import { RefreshCw, FolderOpen, Copy, X, Search } from 'lucide-svelte';
 
 	interface Props {
@@ -23,76 +24,9 @@
 	let levelFilter = $state<'all' | 'error' | 'warn' | 'info'>('all');
 	let searchQuery = $state('');
 	let copied = $state(false);
+	let stickToBottom = $state(true);
 	let scrollEl: HTMLDivElement | undefined = $state();
-
-	type LogLevel = 'error' | 'warn' | 'info' | 'http' | 'plain';
-
-	interface ParsedLine {
-		idx: number;
-		level: LogLevel;
-		timestamp: string | null;
-		badge: string | null;
-		message: string;
-		raw: string;
-	}
-
-	function parseLogLine(raw: string, idx: number): ParsedLine {
-		const lower = raw.toLowerCase();
-
-		// Extract leading timestamp (ISO, MariaDB YYYY-MM-DD HH:MM:SS, Redis, Apache [Date])
-		let timestamp: string | null = null;
-		let rest = raw;
-		const tsMatch = raw.match(
-			/^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|\d+:[A-Z]\s+\d+\s+[A-Za-z]+\s+\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+|\[[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}[^\]]*\])\s*(.*)$/
-		);
-		if (tsMatch) {
-			timestamp = tsMatch[1];
-			rest = tsMatch[2];
-		}
-
-		// Classify severity
-		let level: LogLevel = 'plain';
-		let badge: string | null = null;
-		if (
-			lower.includes('[error]') ||
-			lower.includes('error:') ||
-			lower.includes('fatal') ||
-			lower.includes('emerg') ||
-			lower.includes('crit') ||
-			lower.includes('exception') ||
-			/\s5\d{2}\s/.test(raw)
-		) {
-			level = 'error';
-			badge = 'ERR';
-		} else if (
-			lower.includes('[warning]') ||
-			lower.includes('warn') ||
-			/\s4\d{2}\s/.test(raw)
-		) {
-			level = 'warn';
-			badge = 'WARN';
-		} else if (
-			/\b(GET|POST|PUT|PATCH|DELETE|HEAD)\b/.test(raw) ||
-			/\s2\d{2}\s/.test(raw) ||
-			/\s3\d{2}\s/.test(raw)
-		) {
-			level = 'http';
-			badge = 'HTTP';
-		} else if (
-			lower.includes('[note]') ||
-			lower.includes('info') ||
-			lower.includes('notice') ||
-			lower.includes('ready for connections') ||
-			lower.includes('started ') ||
-			lower.includes('listening') ||
-			lower.includes('server initialized')
-		) {
-			level = 'info';
-			badge = 'INFO';
-		}
-
-		return { idx, level, timestamp, badge, message: rest, raw };
-	}
+	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 	const parsed = $derived(lines.map((l, i) => parseLogLine(l, i)));
 
@@ -110,18 +44,39 @@
 	const errorCount = $derived(parsed.filter((p) => p.level === 'error').length);
 	const warnCount = $derived(parsed.filter((p) => p.level === 'warn').length);
 
+	function handleScroll() {
+		if (!scrollEl) return;
+		const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+		stickToBottom = dist <= 24;
+	}
+
 	$effect(() => {
 		const _len = filtered.length;
-		if (scrollEl) {
+		const _tail = _len > 0 ? filtered[_len - 1].raw : '';
+		void _tail;
+		if (scrollEl && stickToBottom) {
 			scrollEl.scrollTop = scrollEl.scrollHeight;
 		}
+	});
+
+	$effect(() => {
+		return () => {
+			if (copyTimer) {
+				clearTimeout(copyTimer);
+				copyTimer = null;
+			}
+		};
 	});
 
 	async function copyAll() {
 		try {
 			await navigator.clipboard.writeText(filtered.map((f) => f.raw).join('\n'));
 			copied = true;
-			setTimeout(() => (copied = false), 1500);
+			if (copyTimer) clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => {
+				copied = false;
+				copyTimer = null;
+			}, 1500);
 		} catch {
 			// ignore
 		}
@@ -249,6 +204,7 @@
 	<!-- Colored Log Output -->
 	<div
 		bind:this={scrollEl}
+		onscroll={handleScroll}
 		class="selectable max-h-80 overflow-y-auto px-3 py-2 font-mono text-[12px] leading-relaxed"
 		style="background-color: var(--bg-app);"
 	>

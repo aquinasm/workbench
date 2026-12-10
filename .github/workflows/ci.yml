@@ -70,11 +70,17 @@ jobs:
       - name: Frontend type & Svelte check
         run: npm run check
 
+      - name: Frontend unit tests
+        run: npm test
+
       - name: Build frontend
         run: npm run build
 
+      - name: Build workbench-shim sidecar
+        run: cargo build --manifest-path src-tauri/Cargo.toml -p workbench-shim
+
       - name: Rust Clippy lint check
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D clippy::correctness
 
       - name: Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace

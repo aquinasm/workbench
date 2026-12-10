@@ -276,3 +276,32 @@ fn save_config_unlocked(cfg: &WorkbenchConfig) -> Result<(), String> {
 pub fn is_valid_dir(path: &str) -> bool {
     Path::new(path).is_dir()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_config_strips_github_token_while_preserving_fields() {
+        let mut cfg = WorkbenchConfig::default();
+        cfg.scan_roots = vec!["/work".to_string()];
+        cfg.github_token = Some("ghp_secret_token_123".to_string());
+        cfg.theme = "dark".to_string();
+
+        let sanitized = sanitize_config_for_frontend(cfg);
+        assert!(sanitized.github_token.is_none());
+        assert_eq!(sanitized.scan_roots, vec!["/work".to_string()]);
+        assert_eq!(sanitized.theme, "dark");
+    }
+
+    #[test]
+    fn config_patch_deserializes_partial_fields() {
+        let json = r#"{"theme":"light","stale_days":30,"initial_setup_completed":true}"#;
+        let patch: WorkbenchConfigPatch = serde_json::from_str(json).unwrap();
+        assert_eq!(patch.theme.as_deref(), Some("light"));
+        assert_eq!(patch.stale_days, Some(30));
+        assert_eq!(patch.initial_setup_completed, Some(true));
+        assert!(patch.delete_mode.is_none());
+        assert!(patch.disabled_services.is_none());
+    }
+}

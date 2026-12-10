@@ -1,4 +1,5 @@
 import { api } from '$lib/api';
+import { applyProjectPinUpdate } from '$lib/projectHelpers';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
 	AppUpdateProgressEvent,
@@ -857,7 +858,10 @@ class WorkbenchStore {
 			const updatedPins = await api.setProjectPin(projectPath, tool, version);
 			this.projects = this.projects.map((p) =>
 				p.path === projectPath
-					? { ...p, version_hints: { ...p.version_hints, ...updatedPins } }
+					? {
+							...p,
+							version_hints: applyProjectPinUpdate(p.version_hints, tool, version, updatedPins)
+						}
 					: p
 			);
 			this.showToast(
@@ -1042,23 +1046,27 @@ class WorkbenchStore {
 		}
 	}
 
-	async addLocalSite(site: LocalSite) {
+	async addLocalSite(site: LocalSite, previousDomain?: string): Promise<boolean> {
 		try {
-			const sites = await api.addLocalSite(site);
+			const sites = await api.addLocalSite(site, previousDomain);
 			this.config = { ...this.config, sites };
 			this.showToast(`Linked ${site.domain}`, 'success');
+			return true;
 		} catch (e) {
 			this.showToast(`Failed linking site: ${e}`, 'error');
+			return false;
 		}
 	}
 
-	async removeLocalSite(domain: string) {
+	async removeLocalSite(domain: string): Promise<boolean> {
 		try {
 			const sites = await api.removeLocalSite(domain);
 			this.config = { ...this.config, sites };
 			this.showToast(`Unlinked ${domain}`, 'info');
+			return true;
 		} catch (e) {
 			this.showToast(`Failed removing site: ${e}`, 'error');
+			return false;
 		}
 	}
 

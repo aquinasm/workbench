@@ -138,7 +138,8 @@ export const api = {
 	stopAllServices: () => invoke<void>('stop_all_services_cmd'),
 	getServiceLogs: (serviceId: string) =>
 		invoke<ServiceLogsResponse>('get_service_logs_cmd', { serviceId }),
-	addLocalSite: (site: LocalSite) => invoke<LocalSite[]>('add_local_site_cmd', { site }),
+	addLocalSite: (site: LocalSite, previousDomain?: string) =>
+		invoke<LocalSite[]>('add_local_site_cmd', { site, previousDomain: previousDomain ?? null }),
 	removeLocalSite: (domain: string) => invoke<LocalSite[]>('remove_local_site_cmd', { domain }),
 	listShares: () => invoke<ShareStatus[]>('list_shares_cmd'),
 	startShare: (domain: string, allow: string[]) =>

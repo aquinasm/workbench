@@ -12,13 +12,13 @@ use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tar::Archive;
 use tauri::{AppHandle, Emitter};
@@ -110,6 +110,88 @@ impl ServiceSupervisor {
 }
 
 pub type SharedSupervisor = Arc<Mutex<ServiceSupervisor>>;
+
+static SERVICE_OP_LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    OnceLock::new();
+static PHP_WORKERS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SERVICE_INSTALLS_IN_FLIGHT: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+
+fn service_op_lock(service_id: &str) -> Arc<Mutex<()>> {
+    let map = SERVICE_OP_LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(
+        guard
+            .entry(service_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn php_workers_lock() -> &'static Mutex<()> {
+    PHP_WORKERS_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct InFlightGuard {
+    key: String,
+    set: &'static std::sync::Mutex<HashSet<String>>,
+}
+
+impl InFlightGuard {
+    fn try_acquire(
+        cell: &'static OnceLock<std::sync::Mutex<HashSet<String>>>,
+        key: String,
+    ) -> Option<Self> {
+        let set = cell.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.insert(key.clone()) {
+            Some(Self { key, set })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+struct StagingDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.active && self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn write_caddyfile_atomic(caddyfile: &Path, content: &str) -> Result<(), String> {
+    let Some(parent) = caddyfile.parent() else {
+        return Err("Invalid Caddyfile path".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("Failed creating data dir: {}", e))?;
+    let tmp = parent.join(format!(".Caddyfile.{}.tmp", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("Failed writing Caddyfile: {}", e))?;
+    fs::rename(&tmp, caddyfile).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed replacing Caddyfile: {}", e)
+    })
+}
 
 fn load_services_manifest() -> ServicesManifestFile {
     load_cached_services_manifest()
@@ -654,6 +736,12 @@ pub async fn install_service(
     }
 
     let final_dir = service_install_dir(&svc.id, &svc.version);
+    let _install_guard = InFlightGuard::try_acquire(
+        &SERVICE_INSTALLS_IN_FLIGHT,
+        format!("{}:{}", svc.id, svc.version),
+    )
+    .ok_or_else(|| format!("{} {} is already being installed", svc.name, svc.version))?;
+
     let staging = workbench_home()
         .join("runtimes")
         .join("services")
@@ -663,6 +751,7 @@ pub async fn install_service(
         let _ = fs::remove_dir_all(&staging);
     }
     fs::create_dir_all(&staging).map_err(|e| format!("Failed creating staging dir: {}", e))?;
+    let mut staging_cleanup = StagingDirGuard::new(staging.clone());
 
     let _ = app.emit(
         "service-progress",
@@ -1007,6 +1096,7 @@ pub async fn install_service(
     if had_existing {
         let _ = fs::remove_dir_all(&backup_dir);
     }
+    staging_cleanup.disarm();
     let _ = fs::remove_dir_all(&staging);
 
     let _ = modify_config(|cfg| {
@@ -1035,6 +1125,9 @@ pub async fn uninstall_service(
     service_id: &str,
     version: Option<&str>,
 ) -> Result<(), String> {
+    let op_lock = service_op_lock(service_id);
+    let _op_guard = op_lock.lock().await;
+
     let installed = list_installed_service_versions(service_id);
     if installed.is_empty() {
         return Ok(());
@@ -1053,7 +1146,7 @@ pub async fn uninstall_service(
 
     // Stop managed process first if removing the currently active version
     if active.as_deref() == Some(target_ver.as_str()) {
-        let _ = stop_service(sup, service_id).await;
+        let _ = stop_service_unlocked(sup, service_id).await;
     }
 
     let install_dir = service_install_dir(service_id, &target_ver);
@@ -1100,6 +1193,9 @@ pub async fn switch_service_version(
         ));
     }
 
+    let op_lock = service_op_lock(service_id);
+    let _op_guard = op_lock.lock().await;
+
     let prev_version = {
         let cfg = load_config()?;
         let installed = list_installed_service_versions(service_id);
@@ -1112,7 +1208,7 @@ pub async fn switch_service_version(
     };
 
     if was_running {
-        stop_service(sup, service_id).await?;
+        stop_service_unlocked(sup, service_id).await?;
     }
 
     modify_config(|cfg| {
@@ -1122,7 +1218,7 @@ pub async fn switch_service_version(
     })?;
 
     if was_running {
-        match start_service(app, sup, service_id, None).await {
+        match start_service_unlocked(app, sup, service_id, None).await {
             Ok(info) => return Ok(info),
             Err(start_err) => {
                 // Auto-rollback to previous version on startup failure
@@ -1132,7 +1228,7 @@ pub async fn switch_service_version(
                             .insert(service_id.to_string(), prev.clone());
                         Ok(((), true))
                     });
-                    let _ = start_service(app, sup, service_id, None).await;
+                    let _ = start_service_unlocked(app, sup, service_id, None).await;
                 }
                 return Err(format!(
                     "Failed starting {} {} (rolled back): {}",
@@ -1432,6 +1528,11 @@ fn resolve_project_php_binary(project_path: &str) -> Option<PathBuf> {
 }
 
 async fn stop_php_site_workers(sup: &SharedSupervisor) {
+    let _workers_guard = php_workers_lock().lock().await;
+    stop_php_site_workers_unlocked(sup).await;
+}
+
+async fn stop_php_site_workers_unlocked(sup: &SharedSupervisor) {
     let workers: Vec<RunningProcess> = {
         let mut guard = sup.lock().await;
         guard.site_workers.drain().map(|(_, p)| p).collect()
@@ -1483,7 +1584,8 @@ async fn stop_php_site_workers(sup: &SharedSupervisor) {
 }
 
 async fn sync_php_site_workers(sup: &SharedSupervisor, sites: &[LocalSite]) {
-    stop_php_site_workers(sup).await;
+    let _workers_guard = php_workers_lock().lock().await;
+    stop_php_site_workers_unlocked(sup).await;
 
     let ports = php_site_worker_ports(sites);
     if ports.is_empty() {
@@ -1614,6 +1716,17 @@ pub fn generate_caddyfile(
     pma_port: u16,
     apache_port: u16,
 ) -> String {
+    let lan_ip = get_local_lan_ip();
+    generate_caddyfile_with_lan_ip(port, sites, pma_port, apache_port, lan_ip.as_deref())
+}
+
+pub fn generate_caddyfile_with_lan_ip(
+    port: u16,
+    sites: &[LocalSite],
+    pma_port: u16,
+    apache_port: u16,
+    lan_ip: Option<&str>,
+) -> String {
     let mut out = String::new();
     out.push_str("# Auto-generated by Workbench — do not edit manually\n");
     out.push_str("{\n\tauto_https disable_redirects\n}\n\n");
@@ -1629,7 +1742,6 @@ pub fn generate_caddyfile(
     let php_ports = php_site_worker_ports(sites);
 
     let https_port = if port == 80 { 443 } else { port.saturating_add(363) };
-    let lan_ip = get_local_lan_ip();
     let lan_exposed_site = valid_caddy_sites.iter().find(|s| s.expose_lan).copied();
 
     const CADDY_LOOPBACK_GUARD: &str =
@@ -1643,7 +1755,7 @@ pub fn generate_caddyfile(
     ));
 
     if let Some(lan_site) = lan_exposed_site {
-        if let Some(ref ip) = lan_ip {
+        if let Some(ip) = lan_ip {
             let dom = normalize_site_domain(&lan_site.domain);
             out.push_str(&format!("# LAN-exposed site: {}\n", dom));
             out.push_str(&format!("http://{}:{} {{\n", ip, port));
@@ -1998,6 +2110,17 @@ pub async fn start_service(
     service_id: &str,
     override_port: Option<u16>,
 ) -> Result<ServiceStatusInfo, String> {
+    let op_lock = service_op_lock(service_id);
+    let _op_guard = op_lock.lock().await;
+    start_service_unlocked(app, sup, service_id, override_port).await
+}
+
+async fn start_service_unlocked(
+    app: &AppHandle,
+    sup: &SharedSupervisor,
+    service_id: &str,
+    override_port: Option<u16>,
+) -> Result<ServiceStatusInfo, String> {
     let meta = BUILTIN_SERVICES
         .iter()
         .find(|s| s.id == service_id)
@@ -2052,11 +2175,10 @@ pub async fn start_service(
             let pma_port = cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088);
             let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
             let caddyfile = data_dir.join("Caddyfile");
-            fs::write(
+            write_caddyfile_atomic(
                 &caddyfile,
-                generate_caddyfile(port, &cfg.sites, pma_port, apache_port),
-            )
-            .map_err(|e| format!("Failed writing Caddyfile: {}", e))?;
+                &generate_caddyfile(port, &cfg.sites, pma_port, apache_port),
+            )?;
             let mut c = Command::new(bin);
             c.args(["run", "--config"]).arg(&caddyfile);
             c
@@ -2582,6 +2704,12 @@ fn attempt_windows_graceful_stop(service_id: &str, port: u16, pid: Option<u32>) 
 /// Gracefully terminates a supervised service (SIGTERM on Unix / service-specific shutdown on Windows),
 /// waiting up to 5 seconds for clean database/cache flush before falling back to force-kill.
 pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<(), String> {
+    let op_lock = service_op_lock(service_id);
+    let _op_guard = op_lock.lock().await;
+    stop_service_unlocked(sup, service_id).await
+}
+
+async fn stop_service_unlocked(sup: &SharedSupervisor, service_id: &str) -> Result<(), String> {
     let (mut proc_opt, should_stop_php_workers) = {
         let mut guard = sup.lock().await;
         let removed = guard.running.remove(service_id);
@@ -2705,6 +2833,9 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
 /// Gracefully reloads Caddy with the latest Caddyfile + PHP workers (zero dropped connections),
 /// falling back to a clean restart if Caddy's admin reload endpoint is unavailable.
 pub async fn reload_caddy_or_restart(app: &AppHandle, sup: &SharedSupervisor) -> Result<(), String> {
+    let op_lock = service_op_lock("caddy");
+    let _op_guard = op_lock.lock().await;
+
     let cfg = load_config()?;
     let port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
     let pma_port = cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088);
@@ -2713,13 +2844,11 @@ pub async fn reload_caddy_or_restart(app: &AppHandle, sup: &SharedSupervisor) ->
     sync_php_site_workers(sup, &cfg.sites).await;
 
     let data_dir = service_data_dir("caddy", "");
-    fs::create_dir_all(&data_dir).map_err(|e| format!("Failed creating data dir: {}", e))?;
     let caddyfile = data_dir.join("Caddyfile");
-    fs::write(
+    write_caddyfile_atomic(
         &caddyfile,
-        generate_caddyfile(port, &cfg.sites, pma_port, apache_port),
-    )
-    .map_err(|e| format!("Failed writing Caddyfile: {}", e))?;
+        &generate_caddyfile(port, &cfg.sites, pma_port, apache_port),
+    )?;
 
     if let Some(bin) = find_caddy_binary() {
         let cf = caddyfile.clone();
@@ -2746,7 +2875,8 @@ pub async fn reload_caddy_or_restart(app: &AppHandle, sup: &SharedSupervisor) ->
         }
     }
 
-    let _ = restart_service(app, sup, "caddy", None).await?;
+    stop_service_unlocked(sup, "caddy").await?;
+    let _ = start_service_unlocked(app, sup, "caddy", None).await?;
     Ok(())
 }
 
@@ -2756,8 +2886,10 @@ pub async fn restart_service(
     service_id: &str,
     port: Option<u16>,
 ) -> Result<ServiceStatusInfo, String> {
-    stop_service(sup, service_id).await?;
-    start_service(app, sup, service_id, port).await
+    let op_lock = service_op_lock(service_id);
+    let _op_guard = op_lock.lock().await;
+    stop_service_unlocked(sup, service_id).await?;
+    start_service_unlocked(app, sup, service_id, port).await
 }
 
 pub async fn start_all_services(
@@ -2962,7 +3094,75 @@ pub async fn get_service_logs(
     .map_err(|e| format!("Failed reading logs: {}", e))
 }
 
-pub fn add_local_site(mut site: LocalSite) -> Result<Vec<LocalSite>, String> {
+fn apply_local_site_mutation(
+    sites: &mut Vec<LocalSite>,
+    site: LocalSite,
+    previous_domain: Option<&str>,
+) -> Result<(), String> {
+    let prev_norm = previous_domain
+        .map(normalize_site_domain)
+        .filter(|d| !d.is_empty());
+
+    // Duplicate check: block assigning a domain that is already linked to a different project
+    if let Some(conflict) = sites
+        .iter()
+        .find(|s| s.domain.eq_ignore_ascii_case(&site.domain) && s.project_path != site.project_path)
+    {
+        return Err(format!(
+            "Domain '{}' is already linked to another project ({}). Unlink it first or choose a different domain.",
+            site.domain, conflict.project_path
+        ));
+    }
+
+    // Proxy port conflict check: block two distinct proxy sites from silently sharing the same dev port
+    if site.mode == "proxy" {
+        if let Some(target_port) = site.proxy_port {
+            if let Some(port_conflict) = sites.iter().find(|s| {
+                s.mode == "proxy"
+                    && s.proxy_port == Some(target_port)
+                    && !s.domain.eq_ignore_ascii_case(&site.domain)
+                    && !prev_norm
+                        .as_deref()
+                        .map(|prev| s.domain.eq_ignore_ascii_case(prev))
+                        .unwrap_or(false)
+            }) {
+                return Err(format!(
+                    "Proxy port {} is already assigned to '{}'. Use a distinct dev server port to avoid cross-project routing conflicts.",
+                    target_port, port_conflict.domain
+                ));
+            }
+        }
+    }
+
+    // If enabling LAN exposure on this Caddy site, ensure only one site claims the LAN port
+    if site.expose_lan && site.server == "caddy" {
+        for existing in sites.iter_mut() {
+            let is_replaced = existing.domain.eq_ignore_ascii_case(&site.domain)
+                || prev_norm
+                    .as_deref()
+                    .map(|prev| existing.domain.eq_ignore_ascii_case(prev))
+                    .unwrap_or(false);
+            if existing.server == "caddy" && !is_replaced {
+                existing.expose_lan = false;
+            }
+        }
+    }
+
+    sites.retain(|s| {
+        !s.domain.eq_ignore_ascii_case(&site.domain)
+            && !prev_norm
+                .as_deref()
+                .map(|prev| s.domain.eq_ignore_ascii_case(prev))
+                .unwrap_or(false)
+    });
+    sites.push(site);
+    Ok(())
+}
+
+pub fn add_or_replace_local_site(
+    mut site: LocalSite,
+    previous_domain: Option<&str>,
+) -> Result<Vec<LocalSite>, String> {
     site.domain = normalize_site_domain(&site.domain);
     validate_local_site(&site)?;
     if !Path::new(&site.project_path).is_dir() {
@@ -2973,48 +3173,13 @@ pub fn add_local_site(mut site: LocalSite) -> Result<Vec<LocalSite>, String> {
     }
 
     modify_config(|cfg| {
-        // Duplicate check: block assigning a domain that is already linked to a different project
-        if let Some(conflict) = cfg
-            .sites
-            .iter()
-            .find(|s| s.domain.eq_ignore_ascii_case(&site.domain) && s.project_path != site.project_path)
-        {
-            return Err(format!(
-                "Domain '{}' is already linked to another project ({}). Unlink it first or choose a different domain.",
-                site.domain, conflict.project_path
-            ));
-        }
-
-        // Proxy port conflict check: block two proxy sites from silently sharing the same dev port
-        if site.mode == "proxy" {
-            if let Some(target_port) = site.proxy_port {
-                if let Some(port_conflict) = cfg.sites.iter().find(|s| {
-                    s.mode == "proxy"
-                        && s.proxy_port == Some(target_port)
-                        && !s.domain.eq_ignore_ascii_case(&site.domain)
-                }) {
-                    return Err(format!(
-                        "Proxy port {} is already assigned to '{}'. Use a distinct dev server port to avoid cross-project routing conflicts.",
-                        target_port, port_conflict.domain
-                    ));
-                }
-            }
-        }
-
-        // If enabling LAN exposure on this Caddy site, ensure only one site claims the LAN port
-        if site.expose_lan && site.server == "caddy" {
-            for existing in cfg.sites.iter_mut() {
-                if existing.server == "caddy" && !existing.domain.eq_ignore_ascii_case(&site.domain) {
-                    existing.expose_lan = false;
-                }
-            }
-        }
-
-        cfg.sites
-            .retain(|s| !s.domain.eq_ignore_ascii_case(&site.domain));
-        cfg.sites.push(site);
+        apply_local_site_mutation(&mut cfg.sites, site, previous_domain)?;
         Ok((cfg.sites.clone(), true))
     })
+}
+
+pub fn add_local_site(site: LocalSite) -> Result<Vec<LocalSite>, String> {
+    add_or_replace_local_site(site, None)
 }
 
 pub fn remove_local_site(domain: &str) -> Result<Vec<LocalSite>, String> {
@@ -4232,9 +4397,10 @@ mod tests {
             },
         ];
 
-        let caddy = generate_caddyfile(8080, &sites, 8088, 8081);
+        let caddy = generate_caddyfile_with_lan_ip(8080, &sites, 8088, 8081, Some("192.168.1.50"));
         let php_ports = php_site_worker_ports(&sites);
         let shop_port = php_ports["shop.test"];
+        assert!(caddy.contains("http://192.168.1.50:8080 {\n"));
         assert!(caddy.contains("http://127.0.0.1:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("http://shop.test:8080 {\n\treverse_proxy"));
         assert!(caddy.contains("http://web.test:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
@@ -4242,6 +4408,9 @@ mod tests {
         assert!(caddy.contains("tls internal"));
         assert!(caddy.contains(&format!("reverse_proxy 127.0.0.1:{}", shop_port)));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:5173"));
+
+        let caddy_no_lan = generate_caddyfile_with_lan_ip(8080, &sites, 8088, 8081, None);
+        assert!(!caddy_no_lan.contains("# LAN-exposed site:"));
 
         // Reordering sites must NOT change any domain's assigned PHP worker port
         let mut reversed = sites.clone();
@@ -4347,5 +4516,73 @@ load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"
         let rdr_idx = patched_filter.find(&expected_rdr).unwrap();
         let block_idx = patched_filter.find("block all").unwrap();
         assert!(rdr_idx < block_idx);
+    }
+
+    #[test]
+    fn atomic_local_site_rename_preserves_port_and_rolls_back_on_conflict() {
+        let mut sites = vec![
+            LocalSite {
+                domain: "app.test".to_string(),
+                project_path: "/work/app".to_string(),
+                server: "caddy".to_string(),
+                mode: "proxy".to_string(),
+                proxy_port: Some(5173),
+                docroot_subpath: None,
+                https: true,
+                expose_lan: false,
+            },
+            LocalSite {
+                domain: "other.test".to_string(),
+                project_path: "/work/other".to_string(),
+                server: "caddy".to_string(),
+                mode: "php".to_string(),
+                proxy_port: None,
+                docroot_subpath: Some("public".to_string()),
+                https: false,
+                expose_lan: false,
+            },
+        ];
+
+        // Renaming onto another project's domain fails and leaves original domain intact
+        let conflict = LocalSite {
+            domain: "other.test".to_string(),
+            project_path: "/work/app".to_string(),
+            server: "caddy".to_string(),
+            mode: "proxy".to_string(),
+            proxy_port: Some(5173),
+            docroot_subpath: None,
+            https: true,
+            expose_lan: false,
+        };
+        assert!(apply_local_site_mutation(&mut sites, conflict, Some("app.test")).is_err());
+        assert!(sites.iter().any(|s| s.domain == "app.test"));
+
+        // Renaming to a free domain while keeping proxy port 5173 succeeds atomically
+        let renamed = LocalSite {
+            domain: "renamed.test".to_string(),
+            project_path: "/work/app".to_string(),
+            server: "caddy".to_string(),
+            mode: "proxy".to_string(),
+            proxy_port: Some(5173),
+            docroot_subpath: None,
+            https: true,
+            expose_lan: false,
+        };
+        assert!(apply_local_site_mutation(&mut sites, renamed, Some("app.test")).is_ok());
+        assert!(!sites.iter().any(|s| s.domain == "app.test"));
+        assert!(sites
+            .iter()
+            .any(|s| s.domain == "renamed.test" && s.proxy_port == Some(5173)));
+    }
+
+    #[test]
+    fn in_flight_guard_blocks_duplicate_and_releases_on_drop() {
+        static TEST_IN_FLIGHT: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+        let first = InFlightGuard::try_acquire(&TEST_IN_FLIGHT, "caddy:2.11".to_string());
+        assert!(first.is_some());
+        assert!(InFlightGuard::try_acquire(&TEST_IN_FLIGHT, "caddy:2.11".to_string()).is_none());
+        assert!(InFlightGuard::try_acquire(&TEST_IN_FLIGHT, "mariadb:11.4".to_string()).is_some());
+        drop(first);
+        assert!(InFlightGuard::try_acquire(&TEST_IN_FLIGHT, "caddy:2.11".to_string()).is_some());
     }
 }

@@ -3,7 +3,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -478,10 +478,8 @@ pub async fn refresh_remote_manifests() -> CatalogSyncStatus {
     }
 }
 
-/// Loads the verified local cache of `runtimes.json` (no bundled fallback).
-/// Returns an empty manifest when offline with no prior cache so disk-installed runtimes still work.
-pub fn load_cached_runtimes_manifest() -> RuntimesManifestFile {
-    let cache_dir = manifests_cache_dir();
+/// Loads the verified local cache of `runtimes.json` from an explicit cache directory.
+pub(crate) fn load_cached_runtimes_manifest_from_dir(cache_dir: &Path) -> RuntimesManifestFile {
     let path = cache_dir.join("runtimes.json");
     let Ok(bytes) = fs::read(&path) else {
         return RuntimesManifestFile::default();
@@ -501,10 +499,14 @@ pub fn load_cached_runtimes_manifest() -> RuntimesManifestFile {
     }
 }
 
-/// Loads the verified local cache of `services.json` (no bundled fallback).
-/// Returns an empty manifest when offline with no prior cache so disk-installed services still work.
-pub fn load_cached_services_manifest() -> ServicesManifestFile {
-    let cache_dir = manifests_cache_dir();
+/// Loads the verified local cache of `runtimes.json` (no bundled fallback).
+/// Returns an empty manifest when offline with no prior cache so disk-installed runtimes still work.
+pub fn load_cached_runtimes_manifest() -> RuntimesManifestFile {
+    load_cached_runtimes_manifest_from_dir(&manifests_cache_dir())
+}
+
+/// Loads the verified local cache of `services.json` from an explicit cache directory.
+pub(crate) fn load_cached_services_manifest_from_dir(cache_dir: &Path) -> ServicesManifestFile {
     let path = cache_dir.join("services.json");
     let Ok(bytes) = fs::read(&path) else {
         return ServicesManifestFile::default();
@@ -522,6 +524,12 @@ pub fn load_cached_services_manifest() -> ServicesManifestFile {
         Ok(m) if m.schema_version <= MAX_SUPPORTED_SCHEMA_VERSION => m,
         _ => ServicesManifestFile::default(),
     }
+}
+
+/// Loads the verified local cache of `services.json` (no bundled fallback).
+/// Returns an empty manifest when offline with no prior cache so disk-installed services still work.
+pub fn load_cached_services_manifest() -> ServicesManifestFile {
+    load_cached_services_manifest_from_dir(&manifests_cache_dir())
 }
 
 #[cfg(test)]
@@ -578,5 +586,25 @@ mod tests {
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zzzz").is_err());
         assert_eq!(decode_hex("0aFF").unwrap(), vec![0x0a, 0xff]);
+    }
+
+    #[test]
+    fn manifest_loader_from_dir_handles_missing_corrupt_and_future_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = load_cached_runtimes_manifest_from_dir(tmp.path());
+        assert!(empty.runtimes.is_empty());
+
+        fs::write(tmp.path().join("runtimes.json"), b"{not valid json").unwrap();
+        assert!(load_cached_runtimes_manifest_from_dir(tmp.path())
+            .runtimes
+            .is_empty());
+
+        fs::write(
+            tmp.path().join("runtimes.json"),
+            br#"{"schema_version":99,"runtimes":[]}"#,
+        )
+        .unwrap();
+        let rejected = load_cached_runtimes_manifest_from_dir(tmp.path());
+        assert!(rejected.schema_version <= MAX_SUPPORTED_SCHEMA_VERSION);
     }
 }

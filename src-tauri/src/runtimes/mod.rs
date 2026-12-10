@@ -10,11 +10,12 @@ use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use tar::Archive;
 use tauri::{AppHandle, Emitter};
 use xz2::read::XzDecoder;
@@ -591,6 +592,59 @@ fn ensure_executable_bins(dir: &Path) {
     }
 }
 
+static RUNTIME_INSTALLS_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct RuntimeInFlightGuard {
+    key: String,
+    set: &'static Mutex<HashSet<String>>,
+}
+
+impl RuntimeInFlightGuard {
+    fn try_acquire_in(set: &'static Mutex<HashSet<String>>, key: String) -> Option<Self> {
+        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.insert(key.clone()) {
+            Some(Self { key, set })
+        } else {
+            None
+        }
+    }
+
+    fn try_acquire(key: String) -> Option<Self> {
+        let set = RUNTIME_INSTALLS_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        Self::try_acquire_in(set, key)
+    }
+}
+
+impl Drop for RuntimeInFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+struct RuntimeStagingGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl RuntimeStagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RuntimeStagingGuard {
+    fn drop(&mut self) {
+        if self.active && self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 pub async fn install_runtime(
     app: &AppHandle,
     tool: &str,
@@ -624,6 +678,9 @@ pub async fn install_runtime(
     }
 
     let final_dir = safe_runtime_install_dir(tool, version)?;
+    let _install_guard = RuntimeInFlightGuard::try_acquire(format!("{}:{}", tool, version))
+        .ok_or_else(|| format!("{} {} is already being installed", tool, version))?;
+
     let staging_dir = workbench_home()
         .join("runtimes")
         .join(tool)
@@ -633,6 +690,7 @@ pub async fn install_runtime(
     }
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("Failed creating staging dir: {}", e))?;
+    let mut staging_cleanup = RuntimeStagingGuard::new(staging_dir.clone());
 
     let _ = app.emit(
         "runtime-progress",
@@ -875,6 +933,7 @@ pub async fn install_runtime(
     if had_existing {
         let _ = fs::remove_dir_all(&backup_dir);
     }
+    staging_cleanup.disarm();
     let _ = fs::remove_dir_all(&staging_dir);
 
     if tool == "php" {
@@ -1526,7 +1585,9 @@ mod tests {
 
     #[test]
     fn manifest_cache_defaults_cleanly_when_absent() {
-        let manifest = load_manifest();
+        let tmp = tempdir().unwrap();
+        let manifest = crate::manifests::load_cached_runtimes_manifest_from_dir(tmp.path());
+        assert!(manifest.runtimes.is_empty());
         assert!(manifest.schema_version <= crate::manifests::MAX_SUPPORTED_SCHEMA_VERSION);
     }
 
@@ -1666,5 +1727,25 @@ mod tests {
             .filter(|n| n.starts_with(".tmp-") || n.starts_with(".old-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn runtime_in_flight_guard_blocks_duplicate_and_cleans_up() {
+        static TEST_SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let set = TEST_SET.get_or_init(|| Mutex::new(HashSet::new()));
+        let g1 = RuntimeInFlightGuard::try_acquire_in(set, "php:8.4.23".to_string());
+        assert!(g1.is_some());
+        assert!(RuntimeInFlightGuard::try_acquire_in(set, "php:8.4.23".to_string()).is_none());
+        assert!(RuntimeInFlightGuard::try_acquire_in(set, "node:24.0.0".to_string()).is_some());
+        drop(g1);
+        assert!(RuntimeInFlightGuard::try_acquire_in(set, "php:8.4.23".to_string()).is_some());
+
+        let tmp = tempdir().unwrap();
+        let staging = tmp.path().join(".staging-test");
+        fs::create_dir_all(&staging).unwrap();
+        {
+            let _guard = RuntimeStagingGuard::new(staging.clone());
+        }
+        assert!(!staging.exists());
     }
 }

@@ -22,6 +22,22 @@ struct GlobalWorkbenchToml {
     external_paths: HashMap<String, String>,
 }
 
+const SHIM_DEPTH_ENV: &str = "WORKBENCH_SHIM_DEPTH";
+const MAX_SHIM_DEPTH: u32 = 16;
+
+fn next_shim_depth(raw: Option<&str>) -> Result<u32, String> {
+    let current = raw
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if current >= MAX_SHIM_DEPTH {
+        return Err(format!(
+            "recursion limit ({}) exceeded — check PATH and external tool paths for loops",
+            MAX_SHIM_DEPTH
+        ));
+    }
+    Ok(current + 1)
+}
+
 fn load_global_config(wb_home: &Path) -> GlobalWorkbenchToml {
     let global_cfg = wb_home.join("config.toml");
     fs::read_to_string(global_cfg)
@@ -30,11 +46,37 @@ fn load_global_config(wb_home: &Path) -> GlobalWorkbenchToml {
         .unwrap_or_default()
 }
 
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    if same_dir(a, b) {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => same_dir(&ca, &cb),
+        _ => false,
+    }
+}
+
+fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    is_same_path(parent, dir)
+}
+
+fn is_self_or_shim(candidate: &Path, shims_dir: &Path, self_exe: Option<&Path>) -> bool {
+    is_inside_dir(candidate, shims_dir)
+        || self_exe
+            .map(|se| is_same_path(candidate, se))
+            .unwrap_or(false)
+}
+
 fn resolve_external_binary(
     wb_home: &Path,
     tool: &str,
     requested: &str,
     bin_name: &str,
+    shims_dir: &Path,
+    self_exe: Option<&Path>,
 ) -> Option<PathBuf> {
     let cfg = load_global_config(wb_home);
     let key = format!("{}:{}", tool, requested);
@@ -42,23 +84,31 @@ fn resolve_external_binary(
     if !primary.is_file() {
         return None;
     }
-    if bin_name == tool || (tool == "composer" && bin_name == "composer") {
-        return Some(primary);
-    }
-    // Resolve sibling binary (e.g. npm/npx next to external node, or dart next to external flutter)
-    let parent = primary.parent()?;
-    #[cfg(target_os = "windows")]
-    for ext in ["exe", "cmd", "bat"] {
-        let sib = parent.join(format!("{}.{}", bin_name, ext));
-        if sib.is_file() {
-            return Some(sib);
-        }
-    }
-    let sib = parent.join(bin_name);
-    if sib.is_file() {
-        Some(sib)
+    let resolved = if bin_name == tool || (tool == "composer" && bin_name == "composer") {
+        primary
     } else {
-        Some(primary)
+        // Resolve sibling binary (e.g. npm/npx next to external node, or dart next to external flutter)
+        let parent = primary.parent()?;
+        #[cfg(target_os = "windows")]
+        let found = ["exe", "cmd", "bat"]
+            .into_iter()
+            .map(|ext| parent.join(format!("{}.{}", bin_name, ext)))
+            .find(|sib| sib.is_file())
+            .or_else(|| {
+                let sib = parent.join(bin_name);
+                sib.is_file().then_some(sib)
+            });
+        #[cfg(not(target_os = "windows"))]
+        let found = {
+            let sib = parent.join(bin_name);
+            sib.is_file().then_some(sib)
+        };
+        found.unwrap_or(primary)
+    };
+    if is_self_or_shim(&resolved, shims_dir, self_exe) {
+        None
+    } else {
+        Some(resolved)
     }
 }
 
@@ -174,6 +224,7 @@ pub fn match_installed_version(
         .flatten()
         .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| !name.starts_with('.'))
         .collect();
 
     if versions.is_empty() {
@@ -257,14 +308,18 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn find_host_fallback(bin_name: &str, shims_dir: &Path) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
+fn find_host_fallback_in_dirs(
+    bin_name: &str,
+    path_dirs: &[PathBuf],
+    shims_dir: &Path,
+    self_exe: Option<&Path>,
+) -> Option<PathBuf> {
     let canonical_shims = fs::canonicalize(shims_dir).ok();
-    for dir in env::split_paths(&path_var) {
-        if same_dir(&dir, shims_dir) {
+    for dir in path_dirs {
+        if same_dir(dir, shims_dir) {
             continue;
         }
-        if let (Some(ref cs), Ok(cd)) = (&canonical_shims, fs::canonicalize(&dir)) {
+        if let (Some(ref cs), Ok(cd)) = (&canonical_shims, fs::canonicalize(dir)) {
             if same_dir(&cd, cs) {
                 continue;
             }
@@ -273,7 +328,7 @@ fn find_host_fallback(bin_name: &str, shims_dir: &Path) -> Option<PathBuf> {
         {
             for ext in ["exe", "cmd", "bat"] {
                 let candidate = dir.join(format!("{}.{}", bin_name, ext));
-                if candidate.is_file() {
+                if candidate.is_file() && !is_self_or_shim(&candidate, shims_dir, self_exe) {
                     return Some(candidate);
                 }
             }
@@ -281,12 +336,22 @@ fn find_host_fallback(bin_name: &str, shims_dir: &Path) -> Option<PathBuf> {
         #[cfg(not(target_os = "windows"))]
         {
             let candidate = dir.join(bin_name);
-            if candidate.is_file() {
+            if candidate.is_file() && !is_self_or_shim(&candidate, shims_dir, self_exe) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn find_host_fallback(
+    bin_name: &str,
+    shims_dir: &Path,
+    self_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    let path_dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
+    find_host_fallback_in_dirs(bin_name, &path_dirs, shims_dir, self_exe)
 }
 
 #[cfg(windows)]
@@ -318,7 +383,8 @@ mod win_ctrl {
     }
 }
 
-fn exec_command(mut cmd: Command) -> ! {
+fn exec_command(mut cmd: Command, next_depth: u32) -> ! {
+    cmd.env(SHIM_DEPTH_ENV, next_depth.to_string());
     #[cfg(unix)]
     {
         let err = cmd.exec();
@@ -341,12 +407,13 @@ fn exec_command(mut cmd: Command) -> ! {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    let self_exe = env::current_exe().ok();
     let mut invoked = Path::new(&args[0])
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if tool_for_binary(&invoked) == "unknown" {
-        if let Ok(exe) = env::current_exe() {
+        if let Some(ref exe) = self_exe {
             if let Some(stem) = exe.file_stem() {
                 let candidate = stem.to_string_lossy().to_ascii_lowercase();
                 if tool_for_binary(&candidate) != "unknown" {
@@ -355,6 +422,14 @@ fn main() {
             }
         }
     }
+
+    let next_depth = match next_shim_depth(env::var(SHIM_DEPTH_ENV).ok().as_deref()) {
+        Ok(d) => d,
+        Err(msg) => {
+            eprintln!("workbench-shim: '{}': {}", invoked, msg);
+            process::exit(127);
+        }
+    };
 
     let tool = tool_for_binary(&invoked);
     let wb_home = workbench_home();
@@ -365,10 +440,17 @@ fn main() {
     if tool == "composer" {
         let req_composer = resolve_requested_version(&cwd, "composer", &wb_home);
         if let Some(ref req) = req_composer {
-            if let Some(ext_bin) = resolve_external_binary(&wb_home, "composer", req, "composer") {
+            if let Some(ext_bin) = resolve_external_binary(
+                &wb_home,
+                "composer",
+                req,
+                "composer",
+                &shims_dir,
+                self_exe.as_deref(),
+            ) {
                 let mut cmd = Command::new(ext_bin);
                 cmd.args(passthrough_args);
-                exec_command(cmd);
+                exec_command(cmd, next_depth);
             }
         }
         if let Some(ver) = match_installed_version(&wb_home, "composer", req_composer.as_deref()) {
@@ -377,7 +459,16 @@ fn main() {
                 let mut managed_php_base: Option<PathBuf> = None;
                 let php_bin = req_php
                     .as_deref()
-                    .and_then(|r| resolve_external_binary(&wb_home, "php", r, "php"))
+                    .and_then(|r| {
+                        resolve_external_binary(
+                            &wb_home,
+                            "php",
+                            r,
+                            "php",
+                            &shims_dir,
+                            self_exe.as_deref(),
+                        )
+                    })
                     .or_else(|| {
                         match_installed_version(&wb_home, "php", req_php.as_deref()).and_then(
                             |pv| {
@@ -387,7 +478,7 @@ fn main() {
                             },
                         )
                     })
-                    .or_else(|| find_host_fallback("php", &shims_dir))
+                    .or_else(|| find_host_fallback("php", &shims_dir, self_exe.as_deref()))
                     .unwrap_or_else(|| PathBuf::from("php"));
                 let mut cmd = Command::new(&php_bin);
                 if let Some(ref php_base) = managed_php_base {
@@ -416,13 +507,20 @@ fn main() {
                     }
                 }
                 cmd.arg(phar).args(passthrough_args);
-                exec_command(cmd);
+                exec_command(cmd, next_depth);
             }
         }
     } else if tool != "unknown" {
         let req = resolve_requested_version(&cwd, tool, &wb_home);
         if let Some(ref req_ver) = req {
-            if let Some(ext_bin) = resolve_external_binary(&wb_home, tool, req_ver, &invoked) {
+            if let Some(ext_bin) = resolve_external_binary(
+                &wb_home,
+                tool,
+                req_ver,
+                &invoked,
+                &shims_dir,
+                self_exe.as_deref(),
+            ) {
                 let mut cmd = Command::new(&ext_bin);
                 if let Some(bin_parent) = ext_bin.parent() {
                     if let Ok(existing_path) = env::var("PATH") {
@@ -431,7 +529,7 @@ fn main() {
                     }
                 }
                 cmd.args(passthrough_args);
-                exec_command(cmd);
+                exec_command(cmd, next_depth);
             }
         }
         if let Some(ver) = match_installed_version(&wb_home, tool, req.as_deref()) {
@@ -474,16 +572,16 @@ fn main() {
                     }
                 }
                 cmd.args(passthrough_args);
-                exec_command(cmd);
+                exec_command(cmd, next_depth);
             }
         }
     }
 
     // Fallback to host PATH binary if not yet installed in Workbench
-    if let Some(fallback) = find_host_fallback(&invoked, &shims_dir) {
+    if let Some(fallback) = find_host_fallback(&invoked, &shims_dir, self_exe.as_deref()) {
         let mut cmd = Command::new(fallback);
         cmd.args(passthrough_args);
-        exec_command(cmd);
+        exec_command(cmd, next_depth);
     }
 
     eprintln!(
@@ -562,5 +660,60 @@ mod tests {
             compare_versions("8.3.10", "8.3.2"),
             std::cmp::Ordering::Greater
         );
+    }
+
+    #[test]
+    fn match_installed_version_skips_staging_and_backup_dirs() {
+        let tmp = tempdir().unwrap();
+        let wb_home = tmp.path().join(".workbench");
+        fs::create_dir_all(wb_home.join("runtimes/php/.staging-9.9.9")).unwrap();
+        fs::create_dir_all(wb_home.join("runtimes/php/.backup-9.9.9")).unwrap();
+        assert_eq!(match_installed_version(&wb_home, "php", None), None);
+
+        fs::create_dir_all(wb_home.join("runtimes/php/8.4.23")).unwrap();
+        assert_eq!(
+            match_installed_version(&wb_home, "php", None).as_deref(),
+            Some("8.4.23")
+        );
+    }
+
+    #[test]
+    fn recursion_depth_guard_enforces_limit() {
+        assert_eq!(next_shim_depth(None), Ok(1));
+        assert_eq!(next_shim_depth(Some("bad")), Ok(1));
+        assert_eq!(next_shim_depth(Some("15")), Ok(16));
+        assert!(next_shim_depth(Some("16")).is_err());
+        assert!(next_shim_depth(Some("99")).is_err());
+    }
+
+    #[test]
+    fn host_fallback_skips_shims_dir_and_self_binary() {
+        let tmp = tempdir().unwrap();
+        let shims = tmp.path().join("shims");
+        let self_dir = tmp.path().join("loop-alias");
+        let real_dir = tmp.path().join("usr-bin");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&self_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let bin_filename = "php.exe";
+        #[cfg(not(target_os = "windows"))]
+        let bin_filename = "php";
+
+        let shim_bin = shims.join(bin_filename);
+        let self_bin = self_dir.join(bin_filename);
+        let real_bin = real_dir.join(bin_filename);
+        fs::write(&shim_bin, b"").unwrap();
+        fs::write(&self_bin, b"").unwrap();
+        fs::write(&real_bin, b"").unwrap();
+
+        let resolved = find_host_fallback_in_dirs(
+            "php",
+            &[shims.clone(), self_dir, real_dir],
+            &shims,
+            Some(&self_bin),
+        );
+        assert_eq!(resolved.as_deref(), Some(real_bin.as_path()));
     }
 }

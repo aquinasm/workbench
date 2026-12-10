@@ -99,9 +99,9 @@
 					'Windows will show a UAC Administrator prompt. If antivirus software locks the hosts file, allow edits to drivers\\etc\\hosts.'
 				],
 				caSummary:
-					'Installs Caddy’s local root CA into the Windows Trusted Root Certification Authorities store via `caddy trust`.',
+					'Installs Caddy’s local root CA into your Current User Trusted Root store cleanly (falling back to Local Machine via UAC if needed).',
 				caNotes: [
-					'Approve the Windows UAC prompt to add the local development root CA.',
+					'Current User trust normally succeeds with zero administrator UAC prompt; if Local Machine trust is needed, approve the Windows UAC prompt.',
 					'Works automatically in Chrome, Edge, and Brave. Restart any open browser windows if they cached an earlier SSL warning.'
 				],
 				caCopyCmd: 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
@@ -184,8 +184,13 @@
 		errorMsg = null;
 		try {
 			wb.shellStatus = await api.installShellIntegration();
-			wb.showToast('PATH shims installed cleanly', 'success');
-			return wb.shellStatus.installed;
+			if (wb.shellStatus.installed) {
+				wb.showToast('PATH shims installed cleanly', 'success');
+				return true;
+			}
+			errorMsg =
+				'Shell integration completed, but shims were not detected on PATH. Please retry or check Settings.';
+			return false;
 		} catch (e) {
 			errorMsg = `Shell integration failed: ${e}`;
 			return false;
@@ -242,6 +247,7 @@
 			}
 			if (shellReady && dnsReady && caReady) {
 				wb.showToast('Workbench setup complete!', 'success');
+				stepIndex = STEPS.length - 1;
 			}
 		} finally {
 			wb.setupRunning = false;
@@ -259,6 +265,9 @@
 <dialog
 	bind:this={dialogEl}
 	aria-labelledby="wb-onboarding-title"
+	oncancel={(e) => {
+		if (anyBusy) e.preventDefault();
+	}}
 	onclose={handleClose}
 	class="w-full max-w-2xl"
 >

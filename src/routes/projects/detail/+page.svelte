@@ -94,7 +94,7 @@
 						? 'static'
 						: 'php';
 			proxyPortInput = linkedSite.proxy_port ?? 5173;
-			docrootInput = linkedSite.docroot_subpath ?? 'public';
+			docrootInput = linkedSite.docroot_subpath ?? '';
 			httpsInput = linkedSite.https ?? false;
 			exposeLanInput = linkedSite.expose_lan ?? false;
 		} else {
@@ -137,27 +137,36 @@
 
 	async function saveSiteLink() {
 		if (!project || !resolvedDomain) return;
-		if (linkedSite && linkedSite.domain !== resolvedDomain) {
-			await wb.removeLocalSite(linkedSite.domain);
+		const previousDomain =
+			linkedSite && linkedSite.domain.toLowerCase() !== resolvedDomain.toLowerCase()
+				? linkedSite.domain
+				: undefined;
+		const ok = await wb.addLocalSite(
+			{
+				domain: resolvedDomain,
+				project_path: project.path,
+				server: serverInput,
+				mode: modeInput,
+				proxy_port: modeInput === 'proxy' ? proxyPortInput : null,
+				docroot_subpath: modeInput !== 'proxy' ? docrootInput.trim() || null : null,
+				https: httpsInput,
+				expose_lan: exposeLanInput
+			},
+			previousDomain
+		);
+		if (ok) {
+			await wb.refreshNetworkStatus();
 		}
-		await wb.addLocalSite({
-			domain: resolvedDomain,
-			project_path: project.path,
-			server: serverInput,
-			mode: modeInput,
-			proxy_port: modeInput === 'proxy' ? proxyPortInput : null,
-			docroot_subpath: modeInput === 'php' ? docrootInput.trim() || null : null,
-			https: serverInput === 'caddy' ? httpsInput : false,
-			expose_lan: exposeLanInput
-		});
-		await wb.refreshNetworkStatus();
 	}
 
 	async function hibernateArtifact(relPath?: string) {
 		if (!project) return;
 		busy = true;
-		await wb.hibernateOne(project.path, relPath ? [relPath] : undefined);
-		busy = false;
+		try {
+			await wb.hibernateOne(project.path, relPath ? [relPath] : undefined);
+		} finally {
+			busy = false;
+		}
 	}
 </script>
 
@@ -402,7 +411,7 @@
 										style="border-color: var(--border-subtle); background-color: var(--bg-app); color: var(--text-primary);"
 									/>
 								</label>
-							{:else if modeInput === 'php'}
+							{:else}
 								<label class="space-y-1.5">
 									<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">
 										Docroot Subfolder
@@ -410,7 +419,7 @@
 									<input
 										type="text"
 										bind:value={docrootInput}
-										placeholder="public"
+										placeholder={modeInput === 'php' ? 'public' : '(project root or dist)'}
 										class="w-full border px-2.5 py-1.5 font-mono text-xs"
 										style="border-color: var(--border-subtle); background-color: var(--bg-app); color: var(--text-primary);"
 									/>

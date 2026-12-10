@@ -158,21 +158,35 @@ fn has_active_directive(content: &str, key: &str) -> bool {
 
 fn set_ini_directive(content: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let mut replaced = false;
+    let mut active_matches: Vec<usize> = Vec::new();
+    let mut commented_matches: Vec<usize> = Vec::new();
 
-    for line in lines.iter_mut() {
+    for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        let uncommented = trimmed.trim_start_matches(';').trim();
+        let is_comment = trimmed.starts_with(';') || trimmed.starts_with('#');
+        let uncommented = trimmed.trim_start_matches([';', '#']).trim();
         if let Some((k, _)) = uncommented.split_once('=') {
             if k.trim().eq_ignore_ascii_case(key) {
-                *line = format!("{} = {}", key, value);
-                replaced = true;
-                break;
+                if is_comment {
+                    commented_matches.push(idx);
+                } else {
+                    active_matches.push(idx);
+                }
             }
         }
     }
 
-    if !replaced {
+    if let Some(&keep_idx) = active_matches.last() {
+        for &idx in &active_matches {
+            if idx == keep_idx {
+                lines[idx] = format!("{} = {}", key, value);
+            } else {
+                lines[idx] = format!(";{}", lines[idx].trim_start());
+            }
+        }
+    } else if let Some(&comment_idx) = commented_matches.last() {
+        lines[comment_idx] = format!("{} = {}", key, value);
+    } else {
         lines.push(format!("{} = {}", key, value));
     }
 
@@ -181,20 +195,35 @@ fn set_ini_directive(content: &str, key: &str, value: &str) -> String {
     out
 }
 
+fn write_ini_atomic(ini_path: &Path, content: &str) -> Result<(), String> {
+    let Some(parent) = ini_path.parent() else {
+        return Err(format!("Invalid php.ini path: {}", ini_path.display()));
+    };
+    let tmp = parent.join(format!(".php.ini.{}.tmp", std::process::id()));
+    fs::write(&tmp, content)
+        .map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, ini_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed replacing {}: {}", ini_path.display(), e)
+    })
+}
+
 fn apply_windows_php_defaults(base: &Path, mut content: String, is_new: bool) -> (String, bool) {
     let mut changed = is_new;
     let ext_dir = base.join("ext");
 
     if ext_dir.is_dir() {
-        if !has_active_directive(&content, "extension_dir") {
+        let missing_ext_dir = !has_active_directive(&content, "extension_dir");
+        if missing_ext_dir {
             let ext_quoted = format!("\"{}\"", ext_dir.to_string_lossy());
             content = set_ini_directive(&content, "extension_dir", &ext_quoted);
             changed = true;
         }
 
         // Enable essential Composer + Laravel extensions when bootstrapping a new php.ini
-        // or repairing a previously auto-generated php.ini that had zero dynamic extensions enabled.
-        if is_new || parse_ini_enabled_extensions(&content).is_empty() {
+        // or repairing a legacy unbootstrapped php.ini that lacked extension_dir and had 0 extensions.
+        // Preserve user intent if extension_dir is already configured and the user disabled all extensions.
+        if is_new || (missing_ext_dir && parse_ini_enabled_extensions(&content).is_empty()) {
             let available = scan_dynamic_extensions(base);
             for ext in DEFAULT_AUTO_EXTENSIONS {
                 if available.contains(*ext) {
@@ -222,6 +251,9 @@ fn apply_windows_php_defaults(base: &Path, mut content: String, is_new: bool) ->
 }
 
 pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
+    if !base.is_dir() {
+        return Err(format!("PHP directory does not exist: {}", base.display()));
+    }
     let ini = base.join("php.ini");
     if ini.is_file() {
         if let Ok(existing) = fs::read_to_string(&ini) {
@@ -249,7 +281,7 @@ pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
                 }
             }
             if changed {
-                let _ = fs::write(&ini, repaired);
+                let _ = write_ini_atomic(&ini, &repaired);
             }
         }
         return Ok(ini);
@@ -270,7 +302,7 @@ pub fn ensure_php_ini(base: &Path) -> Result<PathBuf, String> {
     let defaults = PhpIniSettings::default();
     content = apply_ini_settings_to_str(&content, &defaults);
 
-    fs::write(&ini, content).map_err(|e| format!("Failed creating {}: {}", ini.display(), e))?;
+    write_ini_atomic(&ini, &content)?;
     Ok(ini)
 }
 
@@ -322,16 +354,17 @@ fn query_loaded_modules(php_bin: &Path, php_dir: &Path) -> HashSet<String> {
 }
 
 fn normalize_ext_name(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = leaf.to_ascii_lowercase();
     if lower == "zend opcache" {
         return "opcache".to_string();
     }
-    lower
-        .strip_prefix("php_")
-        .unwrap_or(&lower)
+    let without_prefix = lower.strip_prefix("php_").unwrap_or(&lower);
+    without_prefix
         .strip_suffix(".dll")
-        .or_else(|| lower.strip_suffix(".so"))
-        .unwrap_or(&lower)
+        .or_else(|| without_prefix.strip_suffix(".so"))
+        .unwrap_or(without_prefix)
         .to_string()
 }
 
@@ -454,9 +487,16 @@ pub fn parse_ini_settings(content: &str) -> PhpIniSettings {
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = k.trim();
-        let val = v.split(';').next().unwrap_or("").trim().to_string();
-        match key {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        match key.as_str() {
             "memory_limit" => settings.memory_limit = val,
             "upload_max_filesize" => settings.upload_max_filesize = val,
             "post_max_size" => settings.post_max_size = val,
@@ -482,35 +522,19 @@ pub fn apply_ini_settings_to_str(content: &str, settings: &PhpIniSettings) -> St
         ),
     ];
 
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let mut seen: HashSet<&str> = HashSet::new();
-
-    for line in lines.iter_mut() {
-        let trimmed = line.trim();
-        let uncommented = trimmed.trim_start_matches(';').trim();
-        if let Some((k, _)) = uncommented.split_once('=') {
-            let key = k.trim();
-            if let Some((target_k, val)) = updates.iter().find(|(uk, _)| *uk == key) {
-                if seen.insert(*target_k) {
-                    *line = format!("{} = {}", target_k, val);
-                }
-            }
-        }
-    }
-
+    let mut out = content.to_string();
     for (key, val) in updates {
-        if !seen.contains(key) {
-            lines.push(format!("{} = {}", key, val));
-        }
+        out = set_ini_directive(&out, key, &val);
     }
-
-    let mut out = lines.join("\n");
-    out.push('\n');
     out
 }
 
 fn validate_ext_name(raw: &str) -> Result<String, String> {
-    let normalized = normalize_ext_name(raw);
+    let trimmed = raw.trim();
+    if trimmed.contains(['/', '\\', '\0']) || trimmed.contains("..") {
+        return Err(format!("Invalid PHP extension name: {}", raw));
+    }
+    let normalized = normalize_ext_name(trimmed);
     if normalized.is_empty()
         || normalized.len() > 64
         || !normalized
@@ -629,11 +653,13 @@ pub fn toggle_php_extension(
 ) -> Result<PhpVersionDetails, String> {
     let clean_ext = validate_ext_name(ext_name)?;
     let base = safe_runtime_install_dir("php", version)?;
+    if !base.is_dir() {
+        return Err(format!("PHP {} is not installed", version));
+    }
     let ini_path = ensure_php_ini(&base)?;
     let content = fs::read_to_string(&ini_path).unwrap_or_default();
     let updated = toggle_extension_in_ini_str(&content, &clean_ext, enable);
-    fs::write(&ini_path, updated)
-        .map_err(|e| format!("Failed updating {}: {}", ini_path.display(), e))?;
+    write_ini_atomic(&ini_path, &updated)?;
     inspect_php_version(version)
 }
 
@@ -643,11 +669,13 @@ pub fn update_php_ini_settings(
 ) -> Result<PhpVersionDetails, String> {
     let clean_settings = validate_php_ini_settings(&settings)?;
     let base = safe_runtime_install_dir("php", version)?;
+    if !base.is_dir() {
+        return Err(format!("PHP {} is not installed", version));
+    }
     let ini_path = ensure_php_ini(&base)?;
     let content = fs::read_to_string(&ini_path).unwrap_or_default();
     let updated = apply_ini_settings_to_str(&content, &clean_settings);
-    fs::write(&ini_path, updated)
-        .map_err(|e| format!("Failed updating {}: {}", ini_path.display(), e))?;
+    write_ini_atomic(&ini_path, &updated)?;
     inspect_php_version(version)
 }
 
@@ -742,5 +770,106 @@ mod tests {
         let repaired = fs::read_to_string(&ini_path).unwrap();
         assert!(has_active_directive(&repaired, "extension_dir"));
         assert!(parse_ini_enabled_extensions(&repaired).contains("openssl"));
+    }
+
+    #[test]
+    fn normalize_ext_name_handles_so_prefix_and_paths() {
+        assert_eq!(normalize_ext_name("php_xdebug.so"), "xdebug");
+        assert_eq!(normalize_ext_name("php_opcache"), "opcache");
+        assert_eq!(normalize_ext_name("php_pdo_mysql.dll"), "pdo_mysql");
+        assert_eq!(normalize_ext_name("/ext/php_redis.so"), "redis");
+        assert_eq!(normalize_ext_name(r#"C:\php\ext\php_gd.dll"#), "gd");
+        assert_eq!(normalize_ext_name("Zend OPcache"), "opcache");
+    }
+
+    #[test]
+    fn dedupes_php_ini_development_mysqli_and_respects_user_disable_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let php_dir = tmp.path();
+        let ext_dir = php_dir.join("ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("php_mysqli.dll"), b"").unwrap();
+        fs::write(ext_dir.join("php_openssl.dll"), b"").unwrap();
+
+        // Real php.ini-development layout: both extension_dir (Unix & Windows) and extension=mysqli appear twice
+        let dev_ini = "\
+;extension_dir = \"./\"
+; On windows:
+;extension_dir = \"ext\"
+; If you wish to use mysqli:
+;extension=mysqli
+; ...
+;extension=openssl
+;extension=mysqli
+";
+        fs::write(php_dir.join("php.ini-development"), dev_ini).unwrap();
+        let ini_path = ensure_php_ini(php_dir).unwrap();
+        let content = fs::read_to_string(&ini_path).unwrap();
+
+        // Only one extension=mysqli and one extension_dir should be active
+        assert_eq!(
+            content
+                .lines()
+                .filter(|l| l.trim() == "extension=mysqli")
+                .count(),
+            1
+        );
+        assert_eq!(
+            content
+                .lines()
+                .filter(|l| !l.trim().starts_with(';') && l.trim().starts_with("extension_dir"))
+                .count(),
+            1
+        );
+
+        // User explicitly disables all extensions -> ensure_php_ini must NOT re-enable them
+        let user_disabled = toggle_extension_in_ini_str(&content, "mysqli", false);
+        let user_disabled = toggle_extension_in_ini_str(&user_disabled, "openssl", false);
+        fs::write(&ini_path, &user_disabled).unwrap();
+        ensure_php_ini(php_dir).unwrap();
+        let after = fs::read_to_string(&ini_path).unwrap();
+        assert!(parse_ini_enabled_extensions(&after).is_empty());
+
+        // Duplicate active extension lines get repaired cleanly on launch
+        let dup_broken = format!("{}\nextension=mysqli\nextension=mysqli\n", user_disabled);
+        fs::write(&ini_path, dup_broken).unwrap();
+        ensure_php_ini(php_dir).unwrap();
+        let repaired = fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(
+            repaired
+                .lines()
+                .filter(|l| l.trim() == "extension=mysqli")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn apply_ini_settings_overrides_duplicate_directives() {
+        let initial = "\
+;memory_limit = 128M
+memory_limit = 64M
+memory_limit = 256M
+;opcache.enable = 0
+opcache.enable = \"1\"
+";
+        let next = PhpIniSettings {
+            memory_limit: "512M".to_string(),
+            upload_max_filesize: "128M".to_string(),
+            post_max_size: "128M".to_string(),
+            max_execution_time: "300".to_string(),
+            opcache_enable: false,
+        };
+        let updated = apply_ini_settings_to_str(initial, &next);
+        let parsed = parse_ini_settings(&updated);
+        assert_eq!(parsed.memory_limit, "512M");
+        assert!(!parsed.opcache_enable);
+        assert_eq!(
+            updated
+                .lines()
+                .filter(|l| !l.trim().starts_with(';') && l.trim().starts_with("memory_limit"))
+                .count(),
+            1
+        );
     }
 }

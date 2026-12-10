@@ -19,11 +19,11 @@ use crate::runtimes::{
     RustupStatus, ShimSyncReport,
 };
 use crate::services::{
-    add_local_site, generate_apache_conf, generate_caddyfile, get_network_status, get_service_logs,
-    install_service, list_services, reload_caddy_or_restart, remove_local_site, restart_service,
-    start_all_services, start_service, stop_all_services, stop_service, switch_service_version,
-    sync_hosts_file, trust_local_ca, uninstall_service, upgrade_service, NetworkStatus,
-    ServiceLogsResponse, ServiceStatusInfo, SharedSupervisor,
+    add_or_replace_local_site, generate_apache_conf, generate_caddyfile, get_network_status,
+    get_service_logs, install_service, list_services, reload_caddy_or_restart, remove_local_site,
+    restart_service, start_all_services, start_service, stop_all_services, stop_service,
+    switch_service_version, sync_hosts_file, trust_local_ca, uninstall_service, upgrade_service,
+    NetworkStatus, ServiceLogsResponse, ServiceStatusInfo, SharedSupervisor,
 };
 use crate::shell::{
     clean_uninstall_workbench, detect_system_tools, get_shell_status, install_shell_integration,
@@ -861,10 +861,26 @@ pub async fn get_service_logs_cmd(
 pub async fn add_local_site_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
+    shares: State<'_, crate::share::ShareManager>,
     site: LocalSite,
+    previous_domain: Option<String>,
 ) -> Result<Vec<LocalSite>, String> {
     let server = site.server.clone();
-    let sites = add_local_site(site)?;
+    let target_domain = site.domain.clone();
+    let prev_was_apache = load_config()
+        .map(|c| {
+            let match_dom = previous_domain.as_deref().unwrap_or(&target_domain);
+            c.sites.iter().any(|s| {
+                s.server == "apache" && s.domain.eq_ignore_ascii_case(match_dom.trim())
+            })
+        })
+        .unwrap_or(false);
+    let sites = add_or_replace_local_site(site, previous_domain.as_deref())?;
+    if let Some(ref prev) = previous_domain {
+        if !prev.eq_ignore_ascii_case(&target_domain) {
+            shares.stop(&app, prev);
+        }
+    }
     let (caddy_running, apache_running) = {
         let guard = sup.lock().await;
         (
@@ -876,7 +892,7 @@ pub async fn add_local_site_cmd(
     if caddy_running {
         let _ = reload_caddy_or_restart(&app, &sup).await;
     }
-    if server == "apache" && apache_running {
+    if (server == "apache" || prev_was_apache) && apache_running {
         let _ = restart_service(&app, &sup, "apache", None).await;
     }
     if caddy_running || apache_running {

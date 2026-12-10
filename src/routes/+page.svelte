@@ -73,12 +73,24 @@
 	onMount(() => {
 		let alive = true;
 		let timer: ReturnType<typeof setTimeout> | null = null;
+		let inFlight = false;
+		let pollGen = 0;
 
-		async function pollStats() {
-			if (!alive || document.hidden) return;
+		function scheduleNext(gen: number) {
+			if (!alive || document.hidden || gen !== pollGen) return;
+			if (timer) clearTimeout(timer);
+			timer = setTimeout(() => {
+				timer = null;
+				void pollStats(gen);
+			}, 1500);
+		}
+
+		async function pollStats(gen: number) {
+			if (!alive || document.hidden || inFlight || gen !== pollGen) return;
+			inFlight = true;
 			try {
 				const s = await api.getSystemStats();
-				if (!alive) return;
+				if (!alive || gen !== pollGen) return;
 				stats = s;
 				cpuHistory = pushSample(cpuHistory, s.cpu_percent);
 				memHistory = pushSample(memHistory, s.memory_percent);
@@ -87,26 +99,27 @@
 			} catch {
 				// Ignore transient telemetry errors
 			} finally {
-				if (alive && !document.hidden) {
-					timer = setTimeout(pollStats, 1500);
-				}
+				inFlight = false;
+				scheduleNext(gen);
 			}
 		}
 
 		function onVisibility() {
+			pollGen += 1;
 			if (timer) {
 				clearTimeout(timer);
 				timer = null;
 			}
 			if (!document.hidden && alive) {
-				void pollStats();
+				void pollStats(pollGen);
 			}
 		}
 
 		document.addEventListener('visibilitychange', onVisibility);
-		void pollStats();
+		void pollStats(pollGen);
 		return () => {
 			alive = false;
+			pollGen += 1;
 			document.removeEventListener('visibilitychange', onVisibility);
 			if (timer) clearTimeout(timer);
 		};

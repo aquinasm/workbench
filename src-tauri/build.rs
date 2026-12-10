@@ -33,9 +33,14 @@ fn main() {
 
         let _ = fs::create_dir_all(&bin_dir);
 
+        for cand in &candidates {
+            println!("cargo:rerun-if-changed={}", cand.display());
+        }
+
         let source = candidates
-            .into_iter()
-            .find(|p| fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false));
+            .iter()
+            .find(|p| fs::metadata(p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false))
+            .cloned();
 
         if let Some(src) = source {
             let needs_copy = match (fs::metadata(&src), fs::metadata(&sidecar)) {
@@ -46,7 +51,17 @@ fn main() {
             if needs_copy {
                 let _ = fs::copy(&src, &sidecar);
             }
-        } else if profile != "release" && !sidecar.is_file() {
+        } else if profile == "release" {
+            let valid_sidecar = fs::metadata(&sidecar)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if !valid_sidecar {
+                panic!(
+                    "Release build requires a compiled non-empty workbench-shim sidecar at {}. Run `cargo build --release -p workbench-shim` first.",
+                    sidecar.display()
+                );
+            }
+        } else if !sidecar.is_file() {
             // Allow `cargo check` / `cargo clippy` / `cargo test` without pre-building workbench-shim;
             // release builds must supply the compiled workbench-shim binary.
             let _ = fs::write(&sidecar, b"");

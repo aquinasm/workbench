@@ -1,19 +1,32 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use tokio::net::UdpSocket;
 
 pub const LOCAL_DNS_PORT: u16 = 15353;
 
-static DNS_RUNNING: AtomicBool = AtomicBool::new(false);
+const DNS_STOPPED: u8 = 0;
+const DNS_STARTING: u8 = 1;
+const DNS_RUNNING: u8 = 2;
+
+static DNS_STATE: AtomicU8 = AtomicU8::new(DNS_STOPPED);
 
 pub fn is_local_test_dns_running() -> bool {
-    DNS_RUNNING.load(Ordering::Relaxed)
+    DNS_STATE.load(Ordering::Acquire) == DNS_RUNNING
+}
+
+fn try_begin_dns_start(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            DNS_STOPPED,
+            DNS_STARTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 pub fn ensure_local_test_dns_running() {
-    if !is_local_test_dns_running() {
-        spawn_local_test_dns();
-    }
+    spawn_local_test_dns();
 }
 
 /// Spawns a lightweight, zero-dependency UDP DNS responder on `127.0.0.1:15353`
@@ -21,14 +34,17 @@ pub fn ensure_local_test_dns_running() {
 /// Paired with `/etc/resolver/test` on macOS, this gives instant wildcard `.test`
 /// resolution with zero `/etc/hosts` edits and zero repeated admin prompts.
 pub fn spawn_local_test_dns() {
+    if !try_begin_dns_start(&DNS_STATE) {
+        return;
+    }
     tauri::async_runtime::spawn(async {
         let addr: SocketAddr = ([127, 0, 0, 1], LOCAL_DNS_PORT).into();
         let Ok(socket) = UdpSocket::bind(addr).await else {
-            DNS_RUNNING.store(false, Ordering::Relaxed);
+            DNS_STATE.store(DNS_STOPPED, Ordering::Release);
             eprintln!("workbench-dns: failed to bind UDP {}", addr);
             return;
         };
-        DNS_RUNNING.store(true, Ordering::Relaxed);
+        DNS_STATE.store(DNS_RUNNING, Ordering::Release);
         let mut buf = [0u8; 512];
         loop {
             let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
@@ -171,5 +187,28 @@ mod tests {
         let q_com = make_query("example.com", 1);
         let r_com = build_dns_response(&q_com).expect("valid NXDOMAIN");
         assert_eq!(r_com[3] & 0x0F, 3); // NXDOMAIN
+    }
+
+    #[test]
+    fn dns_start_state_machine_prevents_concurrent_spawn() {
+        let state = AtomicU8::new(DNS_STOPPED);
+        assert!(try_begin_dns_start(&state));
+        assert_eq!(state.load(Ordering::Acquire), DNS_STARTING);
+        assert!(!try_begin_dns_start(&state));
+
+        state.store(DNS_RUNNING, Ordering::Release);
+        assert!(!try_begin_dns_start(&state));
+
+        state.store(DNS_STOPPED, Ordering::Release);
+        assert!(try_begin_dns_start(&state));
+
+        // Reject short/empty/compressed DNS packets cleanly
+        assert!(build_dns_response(&[]).is_none());
+        assert!(build_dns_response(&[0u8; 11]).is_none());
+        let compressed_q = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(build_dns_response(&compressed_q).is_none());
     }
 }

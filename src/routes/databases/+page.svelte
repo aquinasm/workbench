@@ -3,6 +3,11 @@
 	import { goto } from '$app/navigation';
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
+	import {
+		collationsForCharset,
+		defaultCollationForCharset,
+		isCollationValidForCharset
+	} from '$lib/dbCharsets';
 	import { formatBytes } from '$lib/format';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import DbTransferBanner from '$lib/components/DbTransferBanner.svelte';
@@ -272,6 +277,13 @@
 			}
 		} catch (e) {
 			wb.showToast(`${e}`, 'error');
+		}
+	}
+
+	function onDbCharsetChange(nextCharset: string) {
+		newDbCharset = nextCharset;
+		if (!isCollationValidForCharset(nextCharset, newDbCollation)) {
+			newDbCollation = defaultCollationForCharset(nextCharset);
 		}
 	}
 
@@ -856,7 +868,12 @@
 						</label>
 						<label class="w-36 space-y-1">
 							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Charset</span>
-							<select bind:value={newDbCharset} class="w-full px-3 py-2 font-mono text-xs" style="color: var(--text-primary);">
+							<select
+								value={newDbCharset}
+								onchange={(e) => onDbCharsetChange((e.currentTarget as HTMLSelectElement).value)}
+								class="w-full px-3 py-2 font-mono text-xs"
+								style="color: var(--text-primary);"
+							>
 								<option value="utf8mb4">utf8mb4</option>
 								<option value="utf8">utf8</option>
 								<option value="latin1">latin1</option>
@@ -865,9 +882,9 @@
 						<label class="w-48 space-y-1">
 							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Collation</span>
 							<select bind:value={newDbCollation} class="w-full px-3 py-2 font-mono text-xs" style="color: var(--text-primary);">
-								<option value="utf8mb4_unicode_ci">utf8mb4_unicode_ci</option>
-								<option value="utf8mb4_general_ci">utf8mb4_general_ci</option>
-								<option value="utf8mb4_0900_ai_ci">utf8mb4_0900_ai_ci</option>
+								{#each collationsForCharset(newDbCharset) as col (col)}
+									<option value={col}>{col}</option>
+								{/each}
 							</select>
 						</label>
 						<button type="button" disabled={busyAction || !newDbName.trim()} onclick={handleCreateDb} class="wb-btn-primary">

@@ -314,26 +314,33 @@
 		if (!canSubmit) return;
 		saving = true;
 		try {
-			// If renaming an existing domain, remove the old entry first
-			if (
+			const previousDomain =
 				editingOriginalDomain &&
 				editingOriginalDomain.toLowerCase() !== resolvedDomain.toLowerCase()
-			) {
-				await wb.removeLocalSite(editingOriginalDomain);
+					? editingOriginalDomain
+					: undefined;
+			const ok = await wb.addLocalSite(
+				{
+					domain: resolvedDomain,
+					project_path: projectPathInput.trim(),
+					server: serverInput,
+					mode: modeInput,
+					proxy_port: modeInput === 'proxy' ? Number(proxyPortInput) : null,
+					docroot_subpath:
+						modeInput !== 'proxy' && docrootInput.trim() ? docrootInput.trim() : null,
+					https: httpsInput,
+					expose_lan: exposeLanInput
+				},
+				previousDomain
+			);
+			if (ok) {
+				formOpen = false;
+				editingOriginalDomain = null;
+				if (previousDomain) {
+					await refreshShares();
+				}
+				await wb.refreshNetworkStatus();
 			}
-			await wb.addLocalSite({
-				domain: resolvedDomain,
-				project_path: projectPathInput.trim(),
-				server: serverInput,
-				mode: modeInput,
-				proxy_port: modeInput === 'proxy' ? Number(proxyPortInput) : null,
-				docroot_subpath:
-					modeInput !== 'proxy' && docrootInput.trim() ? docrootInput.trim() : null,
-				https: httpsInput,
-				expose_lan: exposeLanInput
-			});
-			formOpen = false;
-			editingOriginalDomain = null;
 		} finally {
 			saving = false;
 		}
