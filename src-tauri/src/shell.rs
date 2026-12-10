@@ -476,6 +476,7 @@ pub fn remove_shell_integration() -> Result<Vec<String>, String> {
 /// Never touches any user project directories.
 pub fn clean_uninstall_workbench() -> Result<UninstallReport, String> {
     let cleaned = remove_shell_integration()?;
+    crate::services::strip_hosts_block_if_writable();
     let wb_home = workbench_home();
     let removed_path = wb_home.to_string_lossy().to_string();
 

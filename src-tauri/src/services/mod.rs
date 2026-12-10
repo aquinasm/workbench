@@ -180,6 +180,12 @@ impl Drop for StagingDirGuard {
     }
 }
 
+fn hosts_sync_lock() -> &'static std::sync::Mutex<()> {
+    HOSTS_SYNC_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+static HOSTS_SYNC_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
 fn write_caddyfile_atomic(caddyfile: &Path, content: &str) -> Result<(), String> {
     let Some(parent) = caddyfile.parent() else {
         return Err("Invalid Caddyfile path".to_string());
@@ -1644,6 +1650,33 @@ require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())
             continue;
         }
 
+        // On Windows, reap any orphaned Workbench PHP worker squatting on this site's port
+        #[cfg(target_os = "windows")]
+        if !check_port_available(worker_port) {
+            let _ = tokio::task::spawn_blocking(move || {
+                use std::os::windows::process::CommandExt;
+                let script = format!(
+                    "Get-CimInstance Win32_Process -Filter \"Name = 'php.exe'\" -ErrorAction SilentlyContinue | \
+                     Where-Object {{ $_.CommandLine -like '*workbench-php-router.php*' -and $_.CommandLine -like '*127.0.0.1:{port}*' }} | \
+                     ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+                    port = worker_port
+                );
+                let mut c = std::process::Command::new("powershell");
+                c.creation_flags(0x08000000);
+                let _ = c
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &script,
+                    ])
+                    .status();
+            })
+            .await;
+        }
+
         let mut cmd = Command::new(&php_bin);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -3094,6 +3127,28 @@ pub async fn get_service_logs(
     .map_err(|e| format!("Failed reading logs: {}", e))
 }
 
+fn normalize_project_path_for_compare(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    let bytes = normalized.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if cfg!(target_os = "windows") || is_windows_drive {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn same_project_path(a: &str, b: &str) -> bool {
+    normalize_project_path_for_compare(a) == normalize_project_path_for_compare(b)
+}
+
 fn apply_local_site_mutation(
     sites: &mut Vec<LocalSite>,
     site: LocalSite,
@@ -3103,13 +3158,31 @@ fn apply_local_site_mutation(
         .map(normalize_site_domain)
         .filter(|d| !d.is_empty());
 
-    // Duplicate check: block assigning a domain that is already linked to a different project
-    if let Some(conflict) = sites
-        .iter()
-        .find(|s| s.domain.eq_ignore_ascii_case(&site.domain) && s.project_path != site.project_path)
-    {
+    let is_editing_same_domain = prev_norm
+        .as_deref()
+        .map(|prev| prev.eq_ignore_ascii_case(&site.domain))
+        .unwrap_or(false);
+    let is_rename = prev_norm
+        .as_deref()
+        .map(|prev| !prev.eq_ignore_ascii_case(&site.domain))
+        .unwrap_or(false);
+
+    // Duplicate check: block overwriting an existing domain unless editing it in place or
+    // re-saving the same project path without rename.
+    if let Some(conflict) = sites.iter().find(|s| {
+        if !s.domain.eq_ignore_ascii_case(&site.domain) {
+            return false;
+        }
+        if is_editing_same_domain {
+            false
+        } else if is_rename {
+            true
+        } else {
+            !same_project_path(&s.project_path, &site.project_path)
+        }
+    }) {
         return Err(format!(
-            "Domain '{}' is already linked to another project ({}). Unlink it first or choose a different domain.",
+            "Domain '{}' is already linked to {}. Unlink it first or choose a different domain.",
             site.domain, conflict.project_path
         ));
     }
@@ -3148,14 +3221,32 @@ fn apply_local_site_mutation(
         }
     }
 
-    sites.retain(|s| {
-        !s.domain.eq_ignore_ascii_case(&site.domain)
-            && !prev_norm
-                .as_deref()
-                .map(|prev| s.domain.eq_ignore_ascii_case(prev))
-                .unwrap_or(false)
+    let existing_idx = sites.iter().position(|s| {
+        prev_norm
+            .as_deref()
+            .map(|prev| s.domain.eq_ignore_ascii_case(prev))
+            .unwrap_or(false)
+            || s.domain.eq_ignore_ascii_case(&site.domain)
     });
-    sites.push(site);
+    if let Some(idx) = existing_idx {
+        sites[idx] = site;
+        let kept_domain = sites[idx].domain.clone();
+        let mut seen_idx = 0usize;
+        sites.retain(|s| {
+            let current = seen_idx;
+            seen_idx += 1;
+            if current == idx {
+                return true;
+            }
+            !s.domain.eq_ignore_ascii_case(&kept_domain)
+                && !prev_norm
+                    .as_deref()
+                    .map(|prev| s.domain.eq_ignore_ascii_case(prev))
+                    .unwrap_or(false)
+        });
+    } else {
+        sites.push(site);
+    }
     Ok(())
 }
 
@@ -3206,6 +3297,7 @@ pub struct NetworkStatus {
     pub apache_port: u16,
     pub portless_enabled: bool,
     pub wildcard_dns_enabled: bool,
+    pub auto_sync_enabled: bool,
     pub ca_trusted: bool,
 }
 
@@ -3513,6 +3605,7 @@ pub fn get_network_status() -> Result<NetworkStatus, String> {
     };
     let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
     let portless_enabled = is_portless_routing_active(caddy_port);
+    let auto_sync_enabled = wildcard_dns_enabled || is_hosts_writable(&hosts_path);
     let ca_trusted = is_local_ca_trusted();
 
     Ok(NetworkStatus {
@@ -3526,8 +3619,157 @@ pub fn get_network_status() -> Result<NetworkStatus, String> {
         apache_port,
         portless_enabled,
         wildcard_dns_enabled,
+        auto_sync_enabled,
         ca_trusted,
     })
+}
+
+#[cfg(target_os = "windows")]
+mod win_cert_store {
+    use std::ffi::c_void;
+
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 0x0001_0000;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *const c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    fn store_contains_der_cert(store_location_flag: u32, target_der: &[u8]) -> bool {
+        if target_der.is_empty() {
+            return false;
+        }
+        let store_name: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                store_location_flag | CERT_STORE_READONLY_FLAG,
+                store_name.as_ptr() as *const c_void,
+            )
+        };
+        if store.is_null() {
+            return false;
+        }
+
+        let mut found = false;
+        let mut ctx: *const CertContext = std::ptr::null();
+        loop {
+            ctx = unsafe { CertEnumCertificatesInStore(store, ctx) };
+            if ctx.is_null() {
+                break;
+            }
+            let (ptr, len) = unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded as usize) };
+            if !ptr.is_null() && len == target_der.len() {
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                if bytes == target_der {
+                    found = true;
+                    unsafe { CertFreeCertificateContext(ctx) };
+                    break;
+                }
+            }
+        }
+        unsafe { CertCloseStore(store, 0) };
+        found
+    }
+
+    pub fn is_der_cert_trusted(target_der: &[u8]) -> bool {
+        store_contains_der_cert(CERT_SYSTEM_STORE_LOCAL_MACHINE, target_der)
+            || store_contains_der_cert(CERT_SYSTEM_STORE_CURRENT_USER, target_der)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn decode_first_pem_cert_der(pem: &str) -> Option<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let start = pem.find(BEGIN)? + BEGIN.len();
+    let rest = &pem[start..];
+    let end = rest.find(END)?;
+    let b64: Vec<u8> = rest[..end]
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if b64.is_empty() || !b64.len().is_multiple_of(4) {
+        return None;
+    }
+
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity((b64.len() / 4) * 3);
+    let num_chunks = b64.len() / 4;
+    for (idx, chunk) in b64.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else {
+            let c = val(chunk[2])?;
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return None;
+                }
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            } else {
+                let d = val(chunk[3])?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn is_pem_cert_file_trusted(cert_path: &Path) -> bool {
+    let Ok(pem) = fs::read_to_string(cert_path) else {
+        return false;
+    };
+    let Some(der) = decode_first_pem_cert_der(&pem) else {
+        return false;
+    };
+    win_cert_store::is_der_cert_trusted(&der)
 }
 
 fn is_local_ca_trusted() -> bool {
@@ -3559,19 +3801,16 @@ fn is_local_ca_trusted() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let check_store = |user_store: bool| -> bool {
-            let mut cmd = std::process::Command::new("certutil");
-            cmd.creation_flags(0x08000000);
-            if user_store {
-                cmd.arg("-user");
-            }
-            cmd.args(["-verifystore", "Root", "Caddy Local Authority"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
-        check_store(true) || check_store(false)
+        if let Some(cert_path) = caddy_local_root_cert_path().filter(|p| p.is_file()) {
+            return is_pem_cert_file_trusted(&cert_path);
+        }
+        let fallback = workbench_home()
+            .join("data")
+            .join("workbench-caddy-local-root.crt");
+        if fallback.is_file() {
+            return is_pem_cert_file_trusted(&fallback);
+        }
+        false
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -3579,15 +3818,46 @@ fn is_local_ca_trusted() -> bool {
     }
 }
 
-pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
-    crate::dns::ensure_local_test_dns_running();
-    let cfg = load_config()?;
-    let hosts_path = hosts_file_path();
-    let existing = fs::read_to_string(&hosts_path)
-        .map_err(|e| format!("Failed reading {}: {}", hosts_path.display(), e))?;
-    let existing_clean = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
+fn is_hosts_writable(path: &Path) -> bool {
+    fs::OpenOptions::new().write(true).open(path).is_ok()
+}
 
-    let desired = desired_hosts_domains(&cfg.sites);
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_whoami_sid(raw: &str) -> Option<String> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let candidate = line.rsplit(',').next()?.trim().trim_matches('"').trim();
+    if candidate.starts_with("S-1-5-")
+        && candidate.len() > 6
+        && candidate.chars().all(|c| c.is_ascii_digit() || c == '-')
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_windows_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("whoami");
+    cmd.creation_flags(0x08000000);
+    let out = cmd.args(["/user", "/fo", "csv", "/nh"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_windows_whoami_sid(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "windows")]
+fn flush_windows_dns_cache() {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("ipconfig");
+    cmd.creation_flags(0x08000000);
+    let _ = cmd.arg("/flushdns").status();
+}
+
+fn build_hosts_updated_content(existing: &str, desired: &[String]) -> String {
+    let existing_clean = existing.strip_prefix('\u{feff}').unwrap_or(existing);
     // On macOS, wildcard /etc/resolver/test replaces per-domain /etc/hosts entries so we strip
     // any stale Workbench block from /etc/hosts instead of growing it forever.
     let mut updated = strip_workbench_hosts_block(existing_clean);
@@ -3595,7 +3865,7 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
         }
-        let block = build_hosts_block(&desired);
+        let block = build_hosts_block(desired);
         if !block.is_empty() {
             if !updated.is_empty() && !updated.ends_with("\n\n") {
                 updated.push('\n');
@@ -3603,7 +3873,74 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
             updated.push_str(&block);
         }
     }
+    updated
+}
 
+/// Silently synchronizes Workbench's managed `.test` domain entries into the hosts file without
+/// triggering any administrator/UAC elevation prompt. Returns `true` if sync is active/up to date.
+pub fn try_silent_hosts_sync() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::dns::ensure_local_test_dns_running();
+        is_wildcard_dns_active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _guard = hosts_sync_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Ok(cfg) = load_config() else {
+            return false;
+        };
+        let hosts_path = hosts_file_path();
+        let Ok(existing) = fs::read_to_string(&hosts_path) else {
+            return false;
+        };
+        let desired = desired_hosts_domains(&cfg.sites);
+        let updated = build_hosts_updated_content(&existing, &desired);
+        let normalized_existing = existing
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&existing)
+            .replace("\r\n", "\n");
+        let normalized_updated = updated.replace("\r\n", "\n");
+        if normalized_existing == normalized_updated {
+            return true;
+        }
+        if fs::write(&hosts_path, &updated).is_ok() {
+            #[cfg(target_os = "windows")]
+            flush_windows_dns_cache();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Best-effort cleanup of Workbench's hosts block during uninstall if the hosts file is writable.
+pub fn strip_hosts_block_if_writable() {
+    let _guard = hosts_sync_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hosts_path = hosts_file_path();
+    let Ok(existing) = fs::read_to_string(&hosts_path) else {
+        return;
+    };
+    let clean = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
+    if !clean.contains(HOSTS_MARKER_START) {
+        return;
+    }
+    let stripped = strip_workbench_hosts_block(clean);
+    if fs::write(&hosts_path, stripped).is_ok() {
+        #[cfg(target_os = "windows")]
+        flush_windows_dns_cache();
+    }
+}
+
+pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
+    crate::dns::ensure_local_test_dns_running();
+    let cfg = load_config()?;
+    let hosts_path = hosts_file_path();
+    let desired = desired_hosts_domains(&cfg.sites);
     let caddy_port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
     let caddy_https_port = if caddy_port == 80 {
         443
@@ -3611,11 +3948,26 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
         caddy_port.saturating_add(363)
     };
 
-    // Fast path (non-macOS): direct write if process already has permission AND portless routing is already active
-    #[cfg(not(target_os = "macos"))]
-    if is_portless_routing_active(caddy_port) && fs::write(&hosts_path, &updated).is_ok() {
-        return get_network_status();
-    }
+    let updated = {
+        let _guard = hosts_sync_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let existing = fs::read_to_string(&hosts_path)
+            .map_err(|e| format!("Failed reading {}: {}", hosts_path.display(), e))?;
+        let updated = build_hosts_updated_content(&existing, &desired);
+
+        // Fast path (non-macOS): direct write when process already has hosts ACL AND portless routing is active
+        #[cfg(not(target_os = "macos"))]
+        if is_portless_routing_active(caddy_port)
+            && is_hosts_writable(&hosts_path)
+            && fs::write(&hosts_path, &updated).is_ok()
+        {
+            #[cfg(target_os = "windows")]
+            flush_windows_dns_cache();
+            return get_network_status();
+        }
+        updated
+    };
 
     // Write staged hosts file inside Workbench data dir with create_new + 0600 and request native OS elevation
     let tmp_dir = workbench_home().join("data");
@@ -3819,12 +4171,24 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
 
     #[cfg(target_os = "windows")]
     {
+        let user_sid = current_windows_user_sid().unwrap_or_default();
+        let cert_for_sync = if !is_local_ca_trusted() {
+            caddy_local_root_cert_path()
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         let script_path =
             tmp_dir.join(format!(".dns-sync-{}-{}.ps1", std::process::id(), unique_ts));
         let ps_script = format!(
             r#"Set-StrictMode -Off
 $hostsPath = '{hosts}'
 $stagedPath = '{staged}'
+$userSid = '{sid}'
+$certPath = '{cert}'
 
 if (Test-Path $hostsPath) {{
     try {{
@@ -3846,6 +4210,12 @@ if (-not $copied) {{
     }} catch {{}}
 }}
 
+if (Test-Path $hostsPath) {{
+    if ($userSid -match '^S-1-5-[0-9-]+$') {{
+        try {{ & icacls.exe $hostsPath /grant ("*" + $userSid + ":(M)") /C /Q | Out-Null }} catch {{}}
+    }}
+}}
+
 try {{
     netsh interface portproxy delete v4tov4 listenport=80 listenaddress=127.0.0.1 2>$null
     netsh interface portproxy add v4tov4 listenport=80 listenaddress=127.0.0.1 connectport={cp} connectaddress=127.0.0.1
@@ -3857,6 +4227,17 @@ try {{
     netsh interface portproxy add v6tov6 listenport=443 listenaddress=::1 connectport={chp} connectaddress=::1
 }} catch {{}}
 
+if ($certPath -and (Test-Path -LiteralPath $certPath)) {{
+    $caInstalled = $false
+    try {{
+        Import-Certificate -FilePath $certPath -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+        $caInstalled = $true
+    }} catch {{}}
+    if (-not $caInstalled) {{
+        try {{ & certutil.exe -addstore -f ROOT $certPath | Out-Null }} catch {{}}
+    }}
+}}
+
 ipconfig /flushdns
 
 if (-not $copied) {{
@@ -3865,6 +4246,8 @@ if (-not $copied) {{
 "#,
             hosts = hosts_path.to_string_lossy().replace('\'', "''"),
             staged = staged_str.replace('\'', "''"),
+            sid = user_sid.replace('\'', "''"),
+            cert = cert_for_sync.replace('\'', "''"),
             cp = caddy_port,
             chp = caddy_https_port,
         );
@@ -3875,7 +4258,12 @@ if (-not $copied) {{
         let script_str = script_path.to_string_lossy().to_string();
 
         let runner = "try { \
-            $argLine = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $env:WB_SYNC_SCRIPT + '\"'; \
+            $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+            if ($isAdmin) { \
+                & powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $env:WB_SYNC_SCRIPT; \
+                exit $LASTEXITCODE \
+            } \
+            $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $env:WB_SYNC_SCRIPT + '\"'; \
             $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \
             exit $p.ExitCode \
         } catch { exit 1 }";
@@ -3952,7 +4340,7 @@ pub async fn trust_local_ca(app: &AppHandle, sup: &SharedSupervisor) -> Result<S
             let _ = start_service(app, sup, "caddy", None).await?;
         }
         // Give Caddy a moment to initialize its local PKI and bind :2019
-        for _ in 0..15 {
+        for _ in 0..25 {
             if !check_port_available(2019)
                 && cert_path.as_ref().map(|p| p.is_file()).unwrap_or(false)
             {
@@ -3968,33 +4356,37 @@ pub async fn trust_local_ca(app: &AppHandle, sup: &SharedSupervisor) -> Result<S
             .timeout(Duration::from_secs(3))
             .build()
         {
-            if let Ok(resp) = client.get("http://127.0.0.1:2019/pki/ca/local").send().await {
-                if let Ok(text) = resp.text().await {
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if let Some(pem) = json.get("root_certificate").and_then(|v| v.as_str()) {
-                            let mut written = false;
-                            if let Some(ref target) = cert_path {
-                                if let Some(parent) = target.parent() {
-                                    let _ = fs::create_dir_all(parent);
+            for _ in 0..3 {
+                if let Ok(resp) = client.get("http://127.0.0.1:2019/pki/ca/local").send().await {
+                    if let Ok(text) = resp.text().await {
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if let Some(pem) = json.get("root_certificate").and_then(|v| v.as_str()) {
+                                let mut written = false;
+                                if let Some(ref target) = cert_path {
+                                    if let Some(parent) = target.parent() {
+                                        let _ = fs::create_dir_all(parent);
+                                    }
+                                    if fs::write(target, pem).is_ok() {
+                                        written = true;
+                                    }
                                 }
-                                if fs::write(target, pem).is_ok() {
-                                    written = true;
+                                if !written {
+                                    let fallback_dir = workbench_home().join("data");
+                                    let _ = fs::create_dir_all(&fallback_dir);
+                                    let fallback = fallback_dir.join("workbench-caddy-local-root.crt");
+                                    if fs::write(&fallback, pem).is_ok() {
+                                        cert_path = Some(fallback);
+                                    }
                                 }
-                            }
-                            if !written {
-                                let fallback_dir = workbench_home().join("data");
-                                let _ = fs::create_dir_all(&fallback_dir);
-                                let fallback = fallback_dir.join("workbench-caddy-local-root.crt");
-                                if fs::write(&fallback, pem).is_ok() {
-                                    cert_path = Some(fallback);
-                                }
+                                break;
                             }
                         }
                     }
                 }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     #[cfg(target_os = "macos")]
@@ -4211,60 +4603,71 @@ fi
     {
         if let Some(ref cert) = cert_path {
             if cert.is_file() {
+                if is_pem_cert_file_trusted(cert) {
+                    return Ok("Caddy local root CA is already trusted on Windows.".to_string());
+                }
                 let cert_str = cert.to_string_lossy().to_string();
-                let cert_user = cert_str.clone();
-                let user_out = tokio::task::spawn_blocking(move || {
-                    use std::os::windows::process::CommandExt;
-                    let mut cmd = std::process::Command::new("certutil");
-                    cmd.creation_flags(0x08000000);
-                    cmd.args(["-user", "-addstore", "-f", "ROOT", &cert_user])
-                        .output()
-                })
-                .await
-                .map_err(|e| format!("Trust CA task failed: {}", e))?
-                .map_err(|e| format!("Failed running certutil: {}", e))?;
+                let tmp_dir = workbench_home().join("data");
+                fs::create_dir_all(&tmp_dir)
+                    .map_err(|e| format!("Failed creating staging dir for CA script: {}", e))?;
+                let unique_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let script_path =
+                    tmp_dir.join(format!(".ca-trust-{}-{}.ps1", std::process::id(), unique_ts));
+                let ps_body = format!(
+                    "Set-StrictMode -Off\n\
+                     $ErrorActionPreference = 'Stop'\n\
+                     $certPath = '{cert}'\n\
+                     $installed = $false\n\
+                     try {{\n\
+                         Import-Certificate -FilePath $certPath -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null\n\
+                         $installed = $true\n\
+                     }} catch {{}}\n\
+                     if (-not $installed) {{\n\
+                         & certutil.exe -addstore -f ROOT $certPath\n\
+                         if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                     }}\n",
+                    cert = cert_str.replace('\'', "''")
+                );
+                fs::write(&script_path, format!("\u{feff}{}", ps_body))
+                    .map_err(|e| format!("Failed writing CA install script: {}", e))?;
+                let script_str = script_path.to_string_lossy().to_string();
 
-                if user_out.status.success() {
-                    return Ok(
-                        "Caddy local root CA added to your Windows Trusted Root Certification Authorities (Current User)."
-                            .to_string(),
-                    );
-                }
-
-                let user_combined = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&user_out.stdout),
-                    String::from_utf8_lossy(&user_out.stderr)
-                )
-                .to_ascii_lowercase();
-                if user_combined.contains("1223")
-                    || user_combined.contains("0x800704c7")
-                    || user_combined.contains("cancel")
-                {
-                    return Err("Certificate trust prompt was cancelled.".to_string());
-                }
-
-                let cert_admin = cert_str;
                 let admin_out = tokio::task::spawn_blocking(move || {
                     use std::os::windows::process::CommandExt;
-                    let script = "try { \
-                        $argLine = '-addstore -f ROOT \"' + $env:WB_CERT + '\"'; \
-                        $p = Start-Process -FilePath 'certutil.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \
+                    let runner = "try { \
+                        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); \
+                        if ($isAdmin) { \
+                            & powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $env:WB_CA_SCRIPT; \
+                            exit $LASTEXITCODE \
+                        } \
+                        $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $env:WB_CA_SCRIPT + '\"'; \
+                        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \
                         exit $p.ExitCode \
                     } catch { exit 1223 }";
                     let mut cmd = std::process::Command::new("powershell");
                     cmd.creation_flags(0x08000000);
-                    cmd.env("WB_CERT", &cert_admin);
-                    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+                    cmd.env("WB_CA_SCRIPT", &script_str);
+                    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", runner])
                         .output()
                 })
                 .await
                 .map_err(|e| format!("Trust CA task failed: {}", e))?
-                .map_err(|e| format!("Failed launching UAC prompt for certutil: {}", e))?;
+                .map_err(|e| format!("Failed launching UAC prompt for CA trust: {}", e))?;
+
+                let _ = fs::remove_file(&script_path);
 
                 if admin_out.status.success() {
-                    return Ok(
-                        "Caddy local root CA added to Windows Trusted Root Certification Authorities."
+                    if is_pem_cert_file_trusted(cert) {
+                        return Ok(
+                            "Caddy local root CA added to Windows Trusted Root Certification Authorities."
+                                .to_string(),
+                        );
+                    }
+                    return Err(
+                        "Certificate installer finished, but the Caddy root CA was not verified in Windows Trusted Root Certification Authorities."
                             .to_string(),
                     );
                 }
@@ -4282,27 +4685,15 @@ fi
             }
         }
 
-        let out = tokio::task::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
-            let mut cmd = std::process::Command::new(_caddy);
-            cmd.creation_flags(0x08000000);
-            cmd.arg("trust").output()
-        })
-        .await
-        .map_err(|e| format!("Trust CA task failed: {}", e))?
-        .map_err(|e| format!("Failed running 'caddy trust': {}", e))?;
-
-        if out.status.success() {
-            return Ok("Caddy local root CA added to Windows Trusted Root Certification Authorities.".to_string());
+        if is_local_ca_trusted() {
+            return Ok("Caddy local root CA is already trusted on Windows.".to_string());
         }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let err = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(if err.is_empty() {
-            format!("'caddy trust' exited with status {}", out.status)
-        } else {
-            err
-        });
+
+        let _ = _caddy;
+        return Err(
+            "Caddy root certificate file could not be generated. Please ensure Caddy is running and try again."
+                .to_string(),
+        );
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -4584,5 +4975,149 @@ load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"
         assert!(InFlightGuard::try_acquire(&TEST_IN_FLIGHT, "mariadb:11.4".to_string()).is_some());
         drop(first);
         assert!(InFlightGuard::try_acquire(&TEST_IN_FLIGHT, "caddy:2.11".to_string()).is_some());
+    }
+
+    #[test]
+    fn decodes_pem_certificate_to_der_and_rejects_invalid() {
+        // "Hello!" -> SGVsbG8h (no padding), "Hello" -> SGVsbG8= (1 pad), "Hi" -> SGk= (wait: "Hi" -> SGk=, "A" -> QQ==)
+        let pem_no_pad = "-----BEGIN CERTIFICATE-----\nSGVs\nbG8h\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            decode_first_pem_cert_der(pem_no_pad).as_deref(),
+            Some(b"Hello!".as_slice())
+        );
+        let pem_one_pad = "-----BEGIN CERTIFICATE-----\nSGVsbG8=\n-----END CERTIFICATE-----";
+        assert_eq!(
+            decode_first_pem_cert_der(pem_one_pad).as_deref(),
+            Some(b"Hello".as_slice())
+        );
+        let pem_two_pad = "-----BEGIN CERTIFICATE-----\nQQ==\n-----END CERTIFICATE-----";
+        assert_eq!(
+            decode_first_pem_cert_der(pem_two_pad).as_deref(),
+            Some(b"A".as_slice())
+        );
+
+        assert!(decode_first_pem_cert_der("not a cert").is_none());
+        assert!(decode_first_pem_cert_der("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----").is_none());
+        assert!(decode_first_pem_cert_der("-----BEGIN CERTIFICATE-----\nQQ=A\n-----END CERTIFICATE-----").is_none());
+    }
+
+    #[test]
+    fn parses_windows_whoami_sid_safely() {
+        assert_eq!(
+            parse_windows_whoami_sid("\"xtremelite-pc\\\\aquinas\",\"S-1-5-21-4017232532-1805537802-2519521907-1002\"\r\n")
+                .as_deref(),
+            Some("S-1-5-21-4017232532-1805537802-2519521907-1002")
+        );
+        assert_eq!(
+            parse_windows_whoami_sid("\"user\",\"S-1-5-18;icacls foo\""),
+            None
+        );
+        assert_eq!(parse_windows_whoami_sid("not-a-sid"), None);
+    }
+
+    #[test]
+    fn normalizes_project_paths_for_cross_platform_comparison() {
+        assert!(same_project_path(r"C:\Work\App\", "c:/work/app"));
+        assert!(same_project_path(r"C:\", "c:/"));
+        #[cfg(not(target_os = "windows"))]
+        assert!(!same_project_path("/srv/App", "/srv/app"));
+    }
+
+    #[test]
+    fn apply_local_site_mutation_preserves_order_and_handles_edits_and_renames() {
+        let mut sites = vec![
+            LocalSite {
+                domain: "first.test".to_string(),
+                project_path: r"C:\Work\a".to_string(),
+                server: "caddy".to_string(),
+                mode: "proxy".to_string(),
+                proxy_port: Some(5173),
+                docroot_subpath: None,
+                https: true,
+                expose_lan: false,
+            },
+            LocalSite {
+                domain: "second.test".to_string(),
+                project_path: r"C:\Work\b".to_string(),
+                server: "caddy".to_string(),
+                mode: "php".to_string(),
+                proxy_port: None,
+                docroot_subpath: Some("public".to_string()),
+                https: false,
+                expose_lan: false,
+            },
+            LocalSite {
+                domain: "sameproj.test".to_string(),
+                project_path: r"C:\Work\a".to_string(),
+                server: "caddy".to_string(),
+                mode: "static".to_string(),
+                proxy_port: None,
+                docroot_subpath: None,
+                https: false,
+                expose_lan: false,
+            },
+        ];
+
+        // 1. Renaming index 0 preserves its index ahead of second.test
+        let renamed_first = LocalSite {
+            domain: "renamed.test".to_string(),
+            project_path: r"C:\Work\a".to_string(),
+            server: "caddy".to_string(),
+            mode: "proxy".to_string(),
+            proxy_port: Some(5173),
+            docroot_subpath: None,
+            https: true,
+            expose_lan: false,
+        };
+        assert!(apply_local_site_mutation(&mut sites, renamed_first, Some("first.test")).is_ok());
+        assert_eq!(sites[0].domain, "renamed.test");
+        assert_eq!(sites[1].domain, "second.test");
+
+        // 2. Renaming onto another domain already linked to the SAME project fails and leaves both intact
+        let collide_same_proj = LocalSite {
+            domain: "sameproj.test".to_string(),
+            project_path: r"C:\Work\a".to_string(),
+            server: "caddy".to_string(),
+            mode: "proxy".to_string(),
+            proxy_port: Some(5173),
+            docroot_subpath: None,
+            https: true,
+            expose_lan: false,
+        };
+        assert!(
+            apply_local_site_mutation(&mut sites, collide_same_proj, Some("renamed.test")).is_err()
+        );
+        assert!(sites.iter().any(|s| s.domain == "renamed.test"));
+        assert!(sites.iter().any(|s| s.domain == "sameproj.test"));
+
+        // 3. Editing renamed.test in place allows changing project_path without false duplicate error
+        let changed_path = LocalSite {
+            domain: "renamed.test".to_string(),
+            project_path: r"C:\Work\new_a".to_string(),
+            server: "caddy".to_string(),
+            mode: "proxy".to_string(),
+            proxy_port: Some(5173),
+            docroot_subpath: None,
+            https: true,
+            expose_lan: false,
+        };
+        assert!(
+            apply_local_site_mutation(&mut sites, changed_path, Some("renamed.test")).is_ok()
+        );
+        assert_eq!(sites[0].project_path, r"C:\Work\new_a");
+
+        // 4. Re-adding with previous_domain = None succeeds when Windows path casing/slashes match
+        let re_add = LocalSite {
+            domain: "renamed.test".to_string(),
+            project_path: "c:/work/new_a/".to_string(),
+            server: "caddy".to_string(),
+            mode: "proxy".to_string(),
+            proxy_port: Some(5173),
+            docroot_subpath: None,
+            https: true,
+            expose_lan: false,
+        };
+        assert!(apply_local_site_mutation(&mut sites, re_add, None).is_ok());
+        assert_eq!(sites[0].project_path, "c:/work/new_a/");
     }
 }

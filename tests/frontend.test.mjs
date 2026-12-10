@@ -15,6 +15,12 @@ import {
 } from '../src/lib/dbCharsets.ts';
 import { parseLogLine } from '../src/lib/logParser.ts';
 import { applyProjectPinUpdate } from '../src/lib/projectHelpers.ts';
+import {
+	normalizeDomainBase,
+	normalizeProjectPath,
+	resolveTestDomain,
+	validateDomainForm
+} from '../src/lib/domainHelpers.ts';
 
 test('formatBytes handles zero, invalid, and scaled units', () => {
 	assert.equal(formatBytes(0), '0 B');
@@ -56,6 +62,7 @@ test('buildSiteUrl handles portless, custom ports, default ports, and Apache HTT
 		apache_port: 8081,
 		portless_enabled: false,
 		wildcard_dns_enabled: false,
+		auto_sync_enabled: true,
 		ca_trusted: true
 	};
 	assert.equal(buildSiteUrl(caddyHttps, nonPortless), 'https://app.test:8443');
@@ -137,4 +144,79 @@ test('applyProjectPinUpdate clears deleted keys instead of keeping stale hints',
 	const afterClear = applyProjectPinUpdate({ php: '8.4.4', node: '20' }, 'php', null, {});
 	assert.deepEqual(afterClear, { node: '20' });
 	assert.equal('php' in afterClear, false);
+});
+
+test('domainHelpers normalizes domains, Windows paths, and validates renames cleanly', () => {
+	assert.equal(normalizeDomainBase('https://My_App.test/dashboard'), 'my-app');
+	assert.equal(normalizeDomainBase('foo..bar.test'), 'foo.bar');
+	assert.equal(resolveTestDomain('  accounts.malayali.test  '), 'accounts.malayali.test');
+	assert.equal(resolveTestDomain('...'), '');
+
+	assert.equal(
+		normalizeProjectPath('C:\\Users\\Aquinas\\Work\\app\\'),
+		normalizeProjectPath('c:/users/aquinas/work/app')
+	);
+
+	const sites = [
+		{
+			domain: 'app.test',
+			project_path: 'C:\\Work\\app',
+			server: 'caddy',
+			mode: 'proxy',
+			proxy_port: 5173,
+			https: true,
+			expose_lan: false
+		},
+		{
+			domain: 'api.test',
+			project_path: 'C:\\Work\\api',
+			server: 'caddy',
+			mode: 'proxy',
+			proxy_port: 5174,
+			https: true,
+			expose_lan: false
+		}
+	];
+
+	// Reserved domain rejected
+	assert.ok(
+		validateDomainForm({
+			domainInput: 'phpmyadmin',
+			sites,
+			mode: 'php',
+			proxyPort: 5173
+		})
+	);
+
+	// Renaming app.test -> app2.test keeping port 5173 is allowed
+	assert.equal(
+		validateDomainForm({
+			domainInput: 'app2',
+			sites,
+			editingOriginalDomain: 'app.test',
+			mode: 'proxy',
+			proxyPort: 5173
+		}),
+		null
+	);
+
+	// Renaming app.test onto api.test or stealing api.test's proxy port 5174 is rejected
+	assert.ok(
+		validateDomainForm({
+			domainInput: 'api',
+			sites,
+			editingOriginalDomain: 'app.test',
+			mode: 'proxy',
+			proxyPort: 5173
+		})
+	);
+	assert.ok(
+		validateDomainForm({
+			domainInput: 'app2',
+			sites,
+			editingOriginalDomain: 'app.test',
+			mode: 'proxy',
+			proxyPort: 5174
+		})
+	);
 });

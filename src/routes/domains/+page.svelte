@@ -1,10 +1,15 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import QRCode from 'qrcode';
 	import { goto } from '$app/navigation';
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import { buildSiteUrl } from '$lib/format';
+	import {
+		normalizeDomainBase,
+		resolveTestDomain,
+		validateDomainForm
+	} from '$lib/domainHelpers';
 	import type { LocalSite, ShareStatus } from '$lib/types';
 	import {
 		Globe,
@@ -25,14 +30,6 @@
 		Share2
 	} from 'lucide-svelte';
 
-	const RESERVED_DOMAINS = new Set([
-		'phpmyadmin.test',
-		'pma.test',
-		'localhost.test',
-		'workbench.test'
-	]);
-	const RESERVED_PROXY_PORTS = new Set([8080, 8443, 8081, 8088, 3306, 6379, 15353]);
-
 	let searchQuery = $state('');
 	let serverFilter = $state<'all' | 'caddy' | 'apache' | 'https'>('all');
 	let copiedDomain = $state<string | null>(null);
@@ -49,6 +46,8 @@
 	let httpsInput = $state(true);
 	let exposeLanInput = $state(false);
 	let saving = $state(false);
+	let formEl: HTMLFormElement | undefined = $state();
+	let domainInputEl: HTMLInputElement | undefined = $state();
 
 	// Public sharing (Cloudflare quick tunnels)
 	let shares = $state<ShareStatus[]>([]);
@@ -171,56 +170,26 @@
 		};
 	});
 
-	function normalizeBase(raw: string): string {
-		return raw
-			.trim()
-			.toLowerCase()
-			.replace(/^https?:\/\//, '')
-			.replace(/\/.*$/, '')
-			.replace(/\.test$/i, '')
-			.replace(/[^a-z0-9.-]+/g, '-')
-			.replace(/^[.-]+|[.-]+$/g, '');
-	}
-
-	const resolvedDomain = $derived.by(() => {
-		const base = normalizeBase(domainInput);
-		return base ? `${base}.test` : '';
-	});
+	const resolvedDomain = $derived(resolveTestDomain(domainInput));
 
 	const sites = $derived<LocalSite[]>(wb.config.sites ?? []);
 
-	const validationError = $derived.by(() => {
-		if (!domainInput.trim()) return null;
-		const dom = resolvedDomain;
-		if (!dom) return 'Enter a valid domain name (letters, numbers, hyphens).';
-		if (dom.length > 253) return 'Domain exceeds 253 characters.';
-		for (const label of dom.split('.')) {
-			if (!label || label.length > 63 || label.startsWith('-') || label.endsWith('-')) {
-				return 'Domain labels cannot be empty or start/end with a hyphen.';
-			}
-		}
-		if (RESERVED_DOMAINS.has(dom)) {
-			return `'${dom}' is a reserved system domain.`;
-		}
-		const conflict = sites.find(
-			(s) =>
-				s.domain.toLowerCase() === dom &&
-				s.domain.toLowerCase() !== (editingOriginalDomain ?? '').toLowerCase()
-		);
-		if (conflict) {
-			return `'${dom}' is already linked to ${conflict.project_path}.`;
-		}
-		if (modeInput === 'proxy') {
-			const p = Number(proxyPortInput);
-			if (!Number.isInteger(p) || p < 1024 || p > 65535) {
-				return 'Proxy port must be between 1024 and 65535.';
-			}
-			if (RESERVED_PROXY_PORTS.has(p)) {
-				return `Port ${p} conflicts with a Workbench internal service port.`;
-			}
-		}
-		return null;
-	});
+	const validationError = $derived(
+		validateDomainForm({
+			domainInput,
+			sites,
+			editingOriginalDomain,
+			mode: modeInput,
+			proxyPort: Number(proxyPortInput)
+		})
+	);
+
+	const dnsAutoReady = $derived(
+		wb.networkStatus != null &&
+			(wb.networkStatus.wildcard_dns_enabled || wb.networkStatus.auto_sync_enabled) &&
+			wb.networkStatus.portless_enabled &&
+			wb.networkStatus.missing_domains.length === 0
+	);
 
 	const canSubmit = $derived(
 		!!resolvedDomain && !!projectPathInput.trim() && !validationError && !saving
@@ -252,6 +221,19 @@
 		return pmaSvc?.url ?? 'http://127.0.0.1:8088';
 	});
 
+	function closeForm() {
+		formOpen = false;
+		editingOriginalDomain = null;
+	}
+
+	function focusDomainForm() {
+		void tick().then(() => {
+			formEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+			domainInputEl?.focus();
+			domainInputEl?.select();
+		});
+	}
+
 	function openAddForm() {
 		editingOriginalDomain = null;
 		domainInput = '';
@@ -263,11 +245,12 @@
 		httpsInput = true;
 		exposeLanInput = false;
 		formOpen = true;
+		focusDomainForm();
 	}
 
 	function openEditForm(site: LocalSite) {
 		editingOriginalDomain = site.domain;
-		domainInput = normalizeBase(site.domain);
+		domainInput = normalizeDomainBase(site.domain);
 		projectPathInput = site.project_path;
 		serverInput = site.server === 'apache' ? 'apache' : 'caddy';
 		modeInput = site.mode === 'proxy' ? 'proxy' : site.mode === 'static' ? 'static' : 'php';
@@ -276,6 +259,7 @@
 		httpsInput = site.https ?? false;
 		exposeLanInput = site.expose_lan ?? false;
 		formOpen = true;
+		focusDomainForm();
 	}
 
 	function onProjectSelected(path: string) {
@@ -283,7 +267,7 @@
 		if (!editingOriginalDomain && !domainInput.trim()) {
 			const proj = wb.projects.find((p) => p.path === path);
 			if (proj) {
-				domainInput = normalizeBase(proj.name);
+				domainInput = normalizeDomainBase(proj.name);
 				if (proj.kind === 'laravel') {
 					modeInput = 'php';
 					docrootInput = 'public';
@@ -304,7 +288,7 @@
 			projectPathInput = picked;
 			if (!editingOriginalDomain && !domainInput.trim()) {
 				const leaf = picked.split(/[\\/]/).filter(Boolean).pop() ?? '';
-				domainInput = normalizeBase(leaf);
+				domainInput = normalizeDomainBase(leaf);
 			}
 		}
 	}
@@ -314,11 +298,7 @@
 		if (!canSubmit) return;
 		saving = true;
 		try {
-			const previousDomain =
-				editingOriginalDomain &&
-				editingOriginalDomain.toLowerCase() !== resolvedDomain.toLowerCase()
-					? editingOriginalDomain
-					: undefined;
+			const previousDomain = editingOriginalDomain ?? undefined;
 			const ok = await wb.addLocalSite(
 				{
 					domain: resolvedDomain,
@@ -334,15 +314,23 @@
 				previousDomain
 			);
 			if (ok) {
-				formOpen = false;
-				editingOriginalDomain = null;
-				if (previousDomain) {
+				closeForm();
+				if (previousDomain && previousDomain.toLowerCase() !== resolvedDomain.toLowerCase()) {
 					await refreshShares();
 				}
-				await wb.refreshNetworkStatus();
 			}
 		} finally {
 			saving = false;
+		}
+	}
+
+	async function handleRemoveSite(domain: string) {
+		const ok = await wb.removeLocalSite(domain);
+		if (ok) {
+			if (editingOriginalDomain?.toLowerCase() === domain.toLowerCase()) {
+				closeForm();
+			}
+			await refreshShares();
 		}
 	}
 
@@ -401,11 +389,7 @@
 				title="Configure .test DNS and local HTTP/HTTPS routing"
 			>
 				<RefreshCw class="h-3.5 w-3.5 {wb.syncingDns ? 'animate-spin' : ''}" />
-				{#if wb.networkStatus?.wildcard_dns_enabled && wb.networkStatus?.portless_enabled}
-					Sync DNS
-				{:else}
-					Setup .test DNS
-				{/if}
+				{dnsAutoReady ? 'Sync DNS' : 'Setup .test DNS'}
 			</button>
 			<button
 				type="button"
@@ -443,6 +427,8 @@
 					<strong class="font-mono font-medium" style="color: var(--text-primary);">
 						{#if wb.networkStatus.wildcard_dns_enabled}
 							*.test
+						{:else if wb.networkStatus.auto_sync_enabled && wb.networkStatus.missing_domains.length === 0}
+							Auto-sync
 						{:else if wb.networkStatus.missing_domains.length === 0}
 							Synced ({wb.networkStatus.synced_domains.length})
 						{:else}
@@ -485,7 +471,7 @@
 			</div>
 
 			<div class="flex items-center gap-3">
-				{#if !wb.networkStatus.wildcard_dns_enabled || !wb.networkStatus.portless_enabled}
+				{#if !dnsAutoReady}
 					<span class="text-[11px]" style="color: var(--warning);">
 						Setup needed
 					</span>
@@ -503,6 +489,7 @@
 	<!-- Add / Edit Domain Form -->
 	{#if formOpen}
 		<form
+			bind:this={formEl}
 			onsubmit={handleSaveDomain}
 			class="rounded-[18px] p-5 space-y-4"
 			style="background-color: var(--bg-surface); box-shadow: var(--shadow-card);"
@@ -518,7 +505,7 @@
 				</div>
 				<button
 					type="button"
-					onclick={() => (formOpen = false)}
+					onclick={closeForm}
 					class="rounded-full p-1.5 transition hover:bg-[var(--bg-surface-hover)]"
 					style="color: var(--text-muted);"
 				>
@@ -535,6 +522,7 @@
 						style="background-color: var(--bg-elevated);"
 					>
 						<input
+							bind:this={domainInputEl}
 							type="text"
 							bind:value={domainInput}
 							placeholder="myapp"
@@ -669,7 +657,7 @@
 					{/if}
 				</span>
 				<div class="flex items-center gap-2">
-					<button type="button" onclick={() => (formOpen = false)} class="wb-btn">Cancel</button>
+					<button type="button" onclick={closeForm} class="wb-btn">Cancel</button>
 					<button type="submit" disabled={!canSubmit} class="wb-btn-primary">
 						{saving ? 'Saving...' : editingOriginalDomain ? 'Update Domain' : 'Create Domain'}
 					</button>
@@ -945,7 +933,7 @@
 							</button>
 							<button
 								type="button"
-								onclick={() => wb.removeLocalSite(site.domain)}
+								onclick={() => void handleRemoveSite(site.domain)}
 								class="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
 								style="color: var(--text-muted);"
 								title="Unlink Domain"

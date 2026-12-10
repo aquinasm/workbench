@@ -92,17 +92,17 @@
 				reloadCmd: 'Open a new terminal (or restart apps like Claude / VS Code)',
 				verifyCmd: 'where.exe git; where.exe node; where.exe php',
 				dnsSummary:
-					'Updates the Windows hosts file for your linked .test domains and configures netsh portproxy rules forwarding :80 and :443 to Caddy.',
+					'One-time Windows setup that enables automatic zero-prompt .test domain syncing and configures netsh portproxy rules forwarding :80 and :443 to Caddy.',
 				dnsSteps: [
-					'Syncs linked .test domains into C:\\Windows\\System32\\drivers\\etc\\hosts cleanly inside a managed Workbench block.',
+					'Grants your Windows account write access to C:\\Windows\\System32\\drivers\\etc\\hosts so future domain adds, renames, and removals sync automatically with zero UAC prompts.',
 					'Configures netsh interface portproxy rules for 127.0.0.1 and ::1 (:80 / :443) and flushes the Windows DNS cache.',
-					'Windows will show a UAC Administrator prompt. If antivirus software locks the hosts file, allow edits to drivers\\etc\\hosts.'
+					'Windows will show a single UAC Administrator prompt during this initial setup.'
 				],
 				caSummary:
-					'Installs Caddy’s local root CA into your Current User Trusted Root store cleanly (falling back to Local Machine via UAC if needed).',
+					'Installs Caddy’s local root CA into Windows Trusted Root Certification Authorities (Local Machine) for automatic HTTPS in Chrome, Edge, and Brave.',
 				caNotes: [
-					'Current User trust normally succeeds with zero administrator UAC prompt; if Local Machine trust is needed, approve the Windows UAC prompt.',
-					'Works automatically in Chrome, Edge, and Brave. Restart any open browser windows if they cached an earlier SSL warning.'
+					'Approve the Windows UAC Administrator prompt once so Chrome, Edge, and Brave trust https://*.test certificates without warnings.',
+					'Firefox uses its own trust setting: open about:config and set security.enterprise_roots.enabled = true.'
 				],
 				caCopyCmd: 'Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
 			};
@@ -141,7 +141,8 @@
 	const dnsReady = $derived(
 		wb.networkStatus != null &&
 			wb.networkStatus.missing_domains.length === 0 &&
-			wb.networkStatus.portless_enabled
+			wb.networkStatus.portless_enabled &&
+			(wb.networkStatus.wildcard_dns_enabled || wb.networkStatus.auto_sync_enabled)
 	);
 	const caReady = $derived(wb.networkStatus?.ca_trusted === true);
 	const caddyAvailable = $derived(wb.networkStatus?.caddy_available === true);

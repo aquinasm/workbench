@@ -420,7 +420,9 @@
 
 					{#if wb.networkStatus}
 						{@const allSynced =
-							wb.networkStatus.missing_domains.length === 0 && wb.networkStatus.portless_enabled}
+							wb.networkStatus.missing_domains.length === 0 &&
+							wb.networkStatus.portless_enabled &&
+							(wb.networkStatus.wildcard_dns_enabled || wb.networkStatus.auto_sync_enabled)}
 						<span
 							class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium"
 							style="background-color: {allSynced
@@ -451,10 +453,16 @@
 					>
 						<div class="flex items-center justify-between gap-2">
 							<span style="color: var(--text-muted);">DNS Resolver</span>
-							<strong style="color: {wb.networkStatus.wildcard_dns_enabled ? 'var(--success)' : 'var(--text-primary)'};">
+							<strong
+								style="color: {wb.networkStatus.wildcard_dns_enabled || wb.networkStatus.auto_sync_enabled
+									? 'var(--success)'
+									: 'var(--text-primary)'};"
+							>
 								{wb.networkStatus.wildcard_dns_enabled
 									? '*.test (Active)'
-									: wb.networkStatus.hosts_path}
+									: wb.networkStatus.auto_sync_enabled
+										? 'Auto-sync (hosts)'
+										: wb.networkStatus.hosts_path}
 							</strong>
 						</div>
 						<div class="flex items-center justify-between gap-2">

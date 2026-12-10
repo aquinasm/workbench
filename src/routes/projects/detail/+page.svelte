@@ -3,6 +3,12 @@
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
 	import { formatBytes, formatIdleDays, kindBadgeClass, kindLabel } from '$lib/format';
+	import {
+		normalizeDomainBase,
+		normalizeProjectPath,
+		resolveTestDomain,
+		validateDomainForm
+	} from '$lib/domainHelpers';
 	import TechIcon from '$lib/components/TechIcon.svelte';
 	import type { LocalSite, ProjectInfo } from '$lib/types';
 	import {
@@ -14,15 +20,21 @@
 		Trash2,
 		ShieldCheck,
 		Wifi,
-		ExternalLink
+		ExternalLink,
+		AlertCircle
 	} from 'lucide-svelte';
 
 	const projectPath = $derived($page.url.searchParams.get('path') ?? '');
 	const project = $derived<ProjectInfo | null>(
-		wb.projects.find((p) => p.path === projectPath) ?? null
+		wb.projects.find((p) => normalizeProjectPath(p.path) === normalizeProjectPath(projectPath)) ??
+			null
 	);
 	const linkedSite = $derived<LocalSite | null>(
-		project ? (wb.config.sites ?? []).find((s) => s.project_path === project.path) ?? null : null
+		project
+			? (wb.config.sites ?? []).find(
+					(s) => normalizeProjectPath(s.project_path) === normalizeProjectPath(project.path)
+				) ?? null
+			: null
 	);
 
 	let domainInput = $state('');
@@ -33,20 +45,24 @@
 	let httpsInput = $state(false);
 	let exposeLanInput = $state(false);
 	let busy = $state(false);
+	let savingSite = $state(false);
 
-	function stripTestSuffix(raw: string): string {
-		return raw
-			.trim()
-			.toLowerCase()
-			.replace(/\.test$/i, '')
-			.replace(/[^a-z0-9.-]+/g, '-')
-			.replace(/^[.-]+|[.-]+$/g, '');
-	}
-
-	const resolvedDomain = $derived.by(() => {
-		const base = stripTestSuffix(domainInput);
-		return base ? `${base}.test` : '';
-	});
+	const resolvedDomain = $derived(resolveTestDomain(domainInput));
+	const siteValidationError = $derived(
+		validateDomainForm({
+			domainInput,
+			sites: wb.config.sites ?? [],
+			editingOriginalDomain: linkedSite?.domain ?? null,
+			mode: modeInput,
+			proxyPort: Number(proxyPortInput)
+		})
+	);
+	const sitePendingDns = $derived(
+		linkedSite != null &&
+			(wb.networkStatus?.missing_domains ?? []).some(
+				(d) => d.toLowerCase() === linkedSite.domain.toLowerCase()
+			)
+	);
 
 	const portless = $derived(wb.networkStatus?.portless_enabled ?? false);
 	const httpPort = $derived(
@@ -85,7 +101,7 @@
 		if (key === hydratedFormKey) return;
 		hydratedFormKey = key;
 		if (linkedSite) {
-			domainInput = stripTestSuffix(linkedSite.domain);
+			domainInput = normalizeDomainBase(linkedSite.domain);
 			serverInput = linkedSite.server === 'apache' ? 'apache' : 'caddy';
 			modeInput =
 				linkedSite.mode === 'proxy'
@@ -135,27 +151,27 @@
 		return Array.from(tools);
 	}
 
-	async function saveSiteLink() {
-		if (!project || !resolvedDomain) return;
-		const previousDomain =
-			linkedSite && linkedSite.domain.toLowerCase() !== resolvedDomain.toLowerCase()
-				? linkedSite.domain
-				: undefined;
-		const ok = await wb.addLocalSite(
-			{
-				domain: resolvedDomain,
-				project_path: project.path,
-				server: serverInput,
-				mode: modeInput,
-				proxy_port: modeInput === 'proxy' ? proxyPortInput : null,
-				docroot_subpath: modeInput !== 'proxy' ? docrootInput.trim() || null : null,
-				https: httpsInput,
-				expose_lan: exposeLanInput
-			},
-			previousDomain
-		);
-		if (ok) {
-			await wb.refreshNetworkStatus();
+	async function saveSiteLink(e?: SubmitEvent) {
+		e?.preventDefault();
+		if (!project || !resolvedDomain || siteValidationError || savingSite) return;
+		savingSite = true;
+		try {
+			const previousDomain = linkedSite?.domain ?? undefined;
+			await wb.addLocalSite(
+				{
+					domain: resolvedDomain,
+					project_path: project.path,
+					server: serverInput,
+					mode: modeInput,
+					proxy_port: modeInput === 'proxy' ? Number(proxyPortInput) : null,
+					docroot_subpath: modeInput !== 'proxy' ? docrootInput.trim() || null : null,
+					https: httpsInput,
+					expose_lan: exposeLanInput
+				},
+				previousDomain
+			);
+		} finally {
+			savingSite = false;
 		}
 	}
 
@@ -322,7 +338,8 @@
 
 				<!-- Local Domain & Web Server -->
 				{#if project.kind !== 'flutter'}
-					<section
+					<form
+						onsubmit={saveSiteLink}
 						class="border p-5 space-y-4"
 						style="background-color: var(--bg-surface); border-color: var(--border-subtle);"
 					>
@@ -336,6 +353,7 @@
 							{#if linkedSite}
 								<button
 									type="button"
+									disabled={savingSite}
 									onclick={() => wb.removeLocalSite(linkedSite.domain)}
 									class="wb-btn-danger"
 								>
@@ -476,6 +494,33 @@
 							</label>
 						</div>
 
+						{#if siteValidationError}
+							<div
+								class="flex items-center gap-2 rounded-[10px] px-3 py-2 text-xs"
+								style="background-color: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger);"
+							>
+								<AlertCircle class="h-3.5 w-3.5 shrink-0" />
+								<span>{siteValidationError}</span>
+							</div>
+						{/if}
+
+						{#if sitePendingDns}
+							<div
+								class="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-xs"
+								style="background-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning);"
+							>
+								<span>{linkedSite?.domain} is not yet synced to your hosts file.</span>
+								<button
+									type="button"
+									disabled={wb.syncingDns}
+									onclick={() => wb.syncHostsDns()}
+									class="wb-btn !px-2.5 !py-1 !text-[11px]"
+								>
+									{wb.syncingDns ? 'Enabling...' : 'Enable Auto-Sync'}
+								</button>
+							</div>
+						{/if}
+
 						<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
 							<div class="flex flex-wrap items-center gap-3 min-w-0">
 								{#if localPreviewUrl}
@@ -502,15 +547,14 @@
 								{/if}
 							</div>
 							<button
-								type="button"
-								disabled={!resolvedDomain}
-								onclick={saveSiteLink}
+								type="submit"
+								disabled={!resolvedDomain || !!siteValidationError || savingSite}
 								class="wb-btn-primary shrink-0"
 							>
-								{linkedSite ? 'Update Site' : 'Link Local Site'}
+								{savingSite ? 'Saving...' : linkedSite ? 'Update Site' : 'Link Local Site'}
 							</button>
 						</div>
-					</section>
+					</form>
 				{/if}
 			</div>
 

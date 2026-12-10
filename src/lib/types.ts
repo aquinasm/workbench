@@ -35,6 +35,7 @@ export interface NetworkStatus {
 	apache_port: number;
 	portless_enabled: boolean;
 	wildcard_dns_enabled: boolean;
+	auto_sync_enabled: boolean;
 	ca_trusted: boolean;
 }
 

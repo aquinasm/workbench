@@ -1050,7 +1050,13 @@ class WorkbenchStore {
 		try {
 			const sites = await api.addLocalSite(site, previousDomain);
 			this.config = { ...this.config, sites };
-			this.showToast(`Linked ${site.domain}`, 'success');
+			await this.refreshNetworkStatus();
+			const verb = !previousDomain
+				? `Linked ${site.domain}`
+				: previousDomain.toLowerCase() !== site.domain.toLowerCase()
+					? `Renamed ${previousDomain} → ${site.domain}`
+					: `Updated ${site.domain}`;
+			this.showToast(verb, 'success');
 			return true;
 		} catch (e) {
 			this.showToast(`Failed linking site: ${e}`, 'error');
@@ -1062,6 +1068,7 @@ class WorkbenchStore {
 		try {
 			const sites = await api.removeLocalSite(domain);
 			this.config = { ...this.config, sites };
+			await this.refreshNetworkStatus();
 			this.showToast(`Unlinked ${domain}`, 'info');
 			return true;
 		} catch (e) {
