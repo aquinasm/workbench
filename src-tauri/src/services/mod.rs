@@ -1622,6 +1622,41 @@ if ($docRoot !== false && $uri !== '/') {
     }
 }
 $_SERVER['SCRIPT_NAME'] = '/index.php';
+$wbViteOrigin = $_SERVER['HTTP_X_WORKBENCH_VITE_ORIGIN'] ?? '';
+if ($wbViteOrigin !== '') {
+    $wbViteOrigin = rtrim($wbViteOrigin, '/');
+    $wbViteOriginEsc = str_replace('/', '\\/', $wbViteOrigin);
+    ob_start(function (string $buffer) use ($wbViteOrigin, $wbViteOriginEsc): string {
+        $ct = '';
+        foreach (headers_list() as $h) {
+            if (stripos($h, 'content-type:') === 0) {
+                $ct = strtolower($h);
+                break;
+            }
+        }
+        if (
+            $ct !== ''
+            && !str_contains($ct, 'text/html')
+            && !str_contains($ct, 'application/json')
+            && !str_contains($ct, 'text/javascript')
+        ) {
+            return $buffer;
+        }
+        if (!str_contains($buffer, $wbViteOrigin) && !str_contains($buffer, $wbViteOriginEsc)) {
+            return $buffer;
+        }
+        $out = str_replace($wbViteOrigin . '/', '/', $buffer);
+        $out = str_replace($wbViteOrigin, '', $out);
+        if (str_contains($out, $wbViteOriginEsc)) {
+            $out = str_replace($wbViteOriginEsc . '\\/', '\\/', $out);
+            $out = str_replace($wbViteOriginEsc, '', $out);
+        }
+        if ($out !== $buffer) {
+            header_remove('Content-Length');
+        }
+        return $out;
+    });
+}
 require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())) . '/index.php';
 "#;
     let _ = fs::write(&router_path, router_src);
@@ -1743,6 +1778,342 @@ require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveViteTarget {
+    pub raw_origin: String,
+    pub upstream_addr: String,
+    pub port: u16,
+    pub is_https: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViteHotStatus {
+    pub domain: String,
+    /// "none" | "running" | "stale"
+    pub state: String,
+    pub raw_url: Option<String>,
+    pub upstream_addr: Option<String>,
+    pub port: Option<u16>,
+    pub has_build: bool,
+}
+
+static LIVE_VITE_TARGETS: OnceLock<std::sync::Mutex<HashMap<String, LiveViteTarget>>> =
+    OnceLock::new();
+
+fn live_vite_targets_lock() -> &'static std::sync::Mutex<HashMap<String, LiveViteTarget>> {
+    LIVE_VITE_TARGETS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn active_vite_targets() -> HashMap<String, LiveViteTarget> {
+    live_vite_targets_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+fn parse_vite_hot_url(raw: &str, site_domain: &str) -> Option<(String, u16, bool)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else {
+        return None;
+    };
+    if rest.is_empty()
+        || rest.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'"' | b'\'' | b'{' | b'}' | b';')
+        })
+    {
+        return None;
+    }
+    let (host, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+        let (ipv6, after_close) = after_open.split_once(']')?;
+        let port_str = after_close.strip_prefix(':')?;
+        (ipv6, port_str)
+    } else {
+        rest.rsplit_once(':')?
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port < 1024 {
+        return None;
+    }
+    let site_norm = normalize_site_domain(site_domain);
+    let site_host = site_norm.split(':').next().unwrap_or(&site_norm);
+    let host_allowed = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "0.0.0.0"
+        || (!site_host.is_empty() && host.eq_ignore_ascii_case(site_host));
+    if !host_allowed {
+        return None;
+    }
+    Some((trimmed.to_string(), port, is_https))
+}
+
+fn find_site_vite_hot_file(site: &LocalSite) -> Option<PathBuf> {
+    let docroot = resolve_site_docroot(site);
+    let docroot_hot = docroot.join("hot");
+    if docroot_hot.is_file() {
+        return Some(docroot_hot);
+    }
+    let root = Path::new(&site.project_path);
+    let public_hot = root.join("public").join("hot");
+    if public_hot.is_file() {
+        return Some(public_hot);
+    }
+    let root_hot = root.join("hot");
+    if root_hot.is_file() {
+        return Some(root_hot);
+    }
+    None
+}
+
+fn site_has_vite_build(site: &LocalSite) -> bool {
+    let docroot = resolve_site_docroot(site);
+    if docroot.join("build").join("manifest.json").is_file() {
+        return true;
+    }
+    Path::new(&site.project_path)
+        .join("public")
+        .join("build")
+        .join("manifest.json")
+        .is_file()
+}
+
+fn probe_vite_upstream(port: u16, blocked_ports: &[u16]) -> Option<String> {
+    if blocked_ports.contains(&port) {
+        return None;
+    }
+    let timeout = Duration::from_millis(60);
+    let v4 = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    if std::net::TcpStream::connect_timeout(&v4, timeout).is_ok() {
+        return Some(format!("127.0.0.1:{}", port));
+    }
+    let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    if std::net::TcpStream::connect_timeout(&v6, timeout).is_ok() {
+        return Some(format!("[::1]:{}", port));
+    }
+    None
+}
+
+fn blocked_vite_ports_for_config(cfg: &WorkbenchConfig) -> Vec<u16> {
+    let caddy_port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
+    let caddy_https = if caddy_port == 80 {
+        443
+    } else {
+        caddy_port.saturating_add(363)
+    };
+    let mut blocked = vec![
+        caddy_port,
+        caddy_https,
+        cfg.service_ports.get("apache").copied().unwrap_or(8081),
+        cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088),
+        2019,
+    ];
+    blocked.extend(php_site_worker_ports(&cfg.sites).into_values());
+    blocked.extend(crate::share::active_share_ports().into_iter().map(|(_, p)| p));
+    blocked
+}
+
+fn inspect_site_vite_hot_for_site(
+    site: &LocalSite,
+    blocked_ports: &[u16],
+) -> (ViteHotStatus, Option<LiveViteTarget>) {
+    let domain = normalize_site_domain(&site.domain);
+    let has_build = site_has_vite_build(site);
+    if site.mode != "php" {
+        return (
+            ViteHotStatus {
+                domain,
+                state: "none".to_string(),
+                raw_url: None,
+                upstream_addr: None,
+                port: None,
+                has_build,
+            },
+            None,
+        );
+    }
+    let Some(hot_path) = find_site_vite_hot_file(site) else {
+        return (
+            ViteHotStatus {
+                domain,
+                state: "none".to_string(),
+                raw_url: None,
+                upstream_addr: None,
+                port: None,
+                has_build,
+            },
+            None,
+        );
+    };
+    let raw = fs::read_to_string(&hot_path).unwrap_or_default();
+    let Some((raw_origin, port, is_https)) = parse_vite_hot_url(&raw, &site.domain) else {
+        let trimmed = raw.trim();
+        return (
+            ViteHotStatus {
+                domain,
+                state: "stale".to_string(),
+                raw_url: if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                },
+                upstream_addr: None,
+                port: None,
+                has_build,
+            },
+            None,
+        );
+    };
+    if let Some(upstream_addr) = probe_vite_upstream(port, blocked_ports) {
+        let target = LiveViteTarget {
+            raw_origin: raw_origin.clone(),
+            upstream_addr: upstream_addr.clone(),
+            port,
+            is_https,
+        };
+        (
+            ViteHotStatus {
+                domain,
+                state: "running".to_string(),
+                raw_url: Some(raw_origin),
+                upstream_addr: Some(upstream_addr),
+                port: Some(port),
+                has_build,
+            },
+            Some(target),
+        )
+    } else {
+        (
+            ViteHotStatus {
+                domain,
+                state: "stale".to_string(),
+                raw_url: Some(raw_origin),
+                upstream_addr: None,
+                port: Some(port),
+                has_build,
+            },
+            None,
+        )
+    }
+}
+
+pub fn refresh_live_vite_targets_for_config(cfg: &WorkbenchConfig) -> bool {
+    let blocked = blocked_vite_ports_for_config(cfg);
+    let mut next_map: HashMap<String, LiveViteTarget> = HashMap::new();
+    for site in &cfg.sites {
+        if site.mode != "php" || validate_local_site(site).is_err() {
+            continue;
+        }
+        let (status, live) = inspect_site_vite_hot_for_site(site, &blocked);
+        if let Some(target) = live {
+            next_map.insert(status.domain, target);
+        }
+    }
+    let mut guard = live_vite_targets_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if *guard != next_map {
+        *guard = next_map;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn inspect_all_vite_hot_statuses() -> Vec<ViteHotStatus> {
+    let Ok(cfg) = load_config() else {
+        return Vec::new();
+    };
+    let blocked = blocked_vite_ports_for_config(&cfg);
+    let mut statuses = Vec::new();
+    let mut next_map: HashMap<String, LiveViteTarget> = HashMap::new();
+    for site in &cfg.sites {
+        if site.mode != "php" || validate_local_site(site).is_err() {
+            continue;
+        }
+        let (status, live) = inspect_site_vite_hot_for_site(site, &blocked);
+        if let Some(target) = live {
+            next_map.insert(status.domain.clone(), target);
+        }
+        statuses.push(status);
+    }
+    let mut guard = live_vite_targets_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = next_map;
+    statuses
+}
+
+pub fn inspect_site_vite_hot(domain: &str) -> ViteHotStatus {
+    let target = normalize_site_domain(domain);
+    let Ok(cfg) = load_config() else {
+        return ViteHotStatus {
+            domain: target,
+            state: "none".to_string(),
+            raw_url: None,
+            upstream_addr: None,
+            port: None,
+            has_build: false,
+        };
+    };
+    let Some(site) = cfg
+        .sites
+        .iter()
+        .find(|s| normalize_site_domain(&s.domain) == target)
+    else {
+        return ViteHotStatus {
+            domain: target,
+            state: "none".to_string(),
+            raw_url: None,
+            upstream_addr: None,
+            port: None,
+            has_build: false,
+        };
+    };
+    let blocked = blocked_vite_ports_for_config(&cfg);
+    let (status, live) = inspect_site_vite_hot_for_site(site, &blocked);
+    let mut guard = live_vite_targets_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(t) = live {
+        guard.insert(status.domain.clone(), t);
+    } else {
+        guard.remove(&status.domain);
+    }
+    status
+}
+
+pub fn clear_stale_vite_hot(domain: &str) -> Result<ViteHotStatus, String> {
+    let target = normalize_site_domain(domain);
+    let cfg = load_config()?;
+    let site = cfg
+        .sites
+        .iter()
+        .find(|s| normalize_site_domain(&s.domain) == target)
+        .ok_or_else(|| format!("Site '{}' not found.", domain))?;
+    let blocked = blocked_vite_ports_for_config(&cfg);
+    let (status, _) = inspect_site_vite_hot_for_site(site, &blocked);
+    if status.state == "running" {
+        return Err(format!(
+            "Vite dev server is actively running on port {} for {}. Stop `npm run dev` before removing public/hot.",
+            status.port.unwrap_or(5173),
+            status.domain
+        ));
+    }
+    if let Some(hot_path) = find_site_vite_hot_file(site) {
+        fs::remove_file(&hot_path)
+            .map_err(|e| format!("Failed removing {}: {}", hot_path.display(), e))?;
+    }
+    refresh_live_vite_targets_for_config(&cfg);
+    let (after, _) = inspect_site_vite_hot_for_site(site, &blocked);
+    Ok(after)
+}
+
 pub fn generate_caddyfile(
     port: u16,
     sites: &[LocalSite],
@@ -1750,7 +2121,15 @@ pub fn generate_caddyfile(
     apache_port: u16,
 ) -> String {
     let lan_ip = get_local_lan_ip();
-    generate_caddyfile_with_lan_ip(port, sites, pma_port, apache_port, lan_ip.as_deref())
+    let vite_targets = active_vite_targets();
+    generate_caddyfile_with_options(
+        port,
+        sites,
+        pma_port,
+        apache_port,
+        lan_ip.as_deref(),
+        &vite_targets,
+    )
 }
 
 pub fn generate_caddyfile_with_lan_ip(
@@ -1759,6 +2138,18 @@ pub fn generate_caddyfile_with_lan_ip(
     pma_port: u16,
     apache_port: u16,
     lan_ip: Option<&str>,
+) -> String {
+    let empty_vite = HashMap::new();
+    generate_caddyfile_with_options(port, sites, pma_port, apache_port, lan_ip, &empty_vite)
+}
+
+pub fn generate_caddyfile_with_options(
+    port: u16,
+    sites: &[LocalSite],
+    pma_port: u16,
+    apache_port: u16,
+    lan_ip: Option<&str>,
+    vite_targets: &HashMap<String, LiveViteTarget>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# Auto-generated by Workbench — do not edit manually\n");
@@ -1790,9 +2181,10 @@ pub fn generate_caddyfile_with_lan_ip(
     if let Some(lan_site) = lan_exposed_site {
         if let Some(ip) = lan_ip {
             let dom = normalize_site_domain(&lan_site.domain);
+            let vite = vite_targets.get(&dom);
             out.push_str(&format!("# LAN-exposed site: {}\n", dom));
             out.push_str(&format!("http://{}:{} {{\n", ip, port));
-            write_caddy_site_body(&mut out, lan_site, &php_ports, false);
+            write_caddy_site_body(&mut out, lan_site, &php_ports, false, vite, false);
             out.push_str("}\n\n");
         }
     }
@@ -1814,35 +2206,46 @@ pub fn generate_caddyfile_with_lan_ip(
             .find(|s| normalize_site_domain(&s.domain) == share_dom)
         {
             let dom = normalize_site_domain(&site.domain);
+            let vite = vite_targets.get(&dom);
             out.push_str(&format!(
                 "# Public share: {}\nhttp://:{} {{\n\tbind 127.0.0.1\n",
                 dom, share_port
             ));
-            write_share_guards(&mut out);
+            write_share_guards_for_site(&mut out, site.mode == "proxy" || vite.is_some());
             // Shares are always https for visitors (Cloudflare terminates TLS), and Caddy would
             // otherwise overwrite the forwarded scheme with its own http.
-            write_caddy_site_body(&mut out, site, &php_ports, true);
+            write_caddy_site_body(&mut out, site, &php_ports, true, vite, true);
             out.push_str("}\n\n");
         } else if let Some(site) = valid_apache_sites
             .iter()
             .find(|s| normalize_site_domain(&s.domain) == share_dom)
         {
             let dom = normalize_site_domain(&site.domain);
+            let vite = vite_targets.get(&dom);
             let domain_only = dom.split(':').next().unwrap_or(&dom);
             out.push_str(&format!(
                 "# Public share: {}\nhttp://:{} {{\n\tbind 127.0.0.1\n",
                 domain_only, share_port
             ));
-            write_share_guards(&mut out);
-            out.push_str(&format!(
-                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {}\n\t\theader_up X-Forwarded-Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
-                apache_port, domain_only
-            ));
+            write_share_guards_for_site(&mut out, vite.is_some());
+            if let Some(v) = vite {
+                write_vite_proxy_handlers(&mut out, v, true);
+                out.push_str(&format!(
+                    "\thandle {{\n\t\treverse_proxy 127.0.0.1:{} {{\n\t\t\theader_up Host {}\n\t\t\theader_up X-Forwarded-Host {{http.request.host}}\n\t\t\theader_up X-Forwarded-Proto https\n\t\t\theader_up X-Forwarded-Port 443\n\t\t}}\n\t}}\n}}\n\n",
+                    apache_port, domain_only
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {}\n\t\theader_up X-Forwarded-Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+                    apache_port, domain_only
+                ));
+            }
         }
     }
 
     for site in valid_caddy_sites {
         let dom = normalize_site_domain(&site.domain);
+        let vite = vite_targets.get(&dom);
         let host = if dom.contains(':') {
             dom.clone()
         } else {
@@ -1852,7 +2255,7 @@ pub fn generate_caddyfile_with_lan_ip(
         if !site.expose_lan {
             out.push_str(CADDY_LOOPBACK_GUARD);
         }
-        write_caddy_site_body(&mut out, site, &php_ports, false);
+        write_caddy_site_body(&mut out, site, &php_ports, false, vite, false);
         out.push_str("}\n\n");
 
         if site.https {
@@ -1862,7 +2265,7 @@ pub fn generate_caddyfile_with_lan_ip(
             if !site.expose_lan {
                 out.push_str(CADDY_LOOPBACK_GUARD);
             }
-            write_caddy_site_body(&mut out, site, &php_ports, true);
+            write_caddy_site_body(&mut out, site, &php_ports, true, vite, false);
             out.push_str("}\n\n");
         }
     }
@@ -1871,6 +2274,7 @@ pub fn generate_caddyfile_with_lan_ip(
     // work simultaneously with optional automatic HTTPS.
     for site in valid_apache_sites {
         let dom = normalize_site_domain(&site.domain);
+        let vite = vite_targets.get(&dom);
         let domain_only = dom.split(':').next().unwrap_or(&dom);
         out.push_str(&format!(
             "# Apache-backed site: {}\nhttp://{}:{} {{\n",
@@ -1879,19 +2283,35 @@ pub fn generate_caddyfile_with_lan_ip(
         if !site.expose_lan {
             out.push_str(CADDY_LOOPBACK_GUARD);
         }
-        out.push_str(&format!(
-            "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t}}\n}}\n\n",
-            apache_port
-        ));
+        if let Some(v) = vite {
+            write_vite_proxy_handlers(&mut out, v, false);
+            out.push_str(&format!(
+                "\thandle {{\n\t\treverse_proxy 127.0.0.1:{} {{\n\t\t\theader_up Host {{http.request.host}}\n\t\t}}\n\t}}\n}}\n\n",
+                apache_port
+            ));
+        } else {
+            out.push_str(&format!(
+                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t}}\n}}\n\n",
+                apache_port
+            ));
+        }
         if site.https {
             out.push_str(&format!("https://{}:{} {{\n\ttls internal\n", domain_only, https_port));
             if !site.expose_lan {
                 out.push_str(CADDY_LOOPBACK_GUARD);
             }
-            out.push_str(&format!(
-                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
-                apache_port
-            ));
+            if let Some(v) = vite {
+                write_vite_proxy_handlers(&mut out, v, false);
+                out.push_str(&format!(
+                    "\thandle {{\n\t\treverse_proxy 127.0.0.1:{} {{\n\t\t\theader_up Host {{http.request.host}}\n\t\t\theader_up X-Forwarded-Proto https\n\t\t\theader_up X-Forwarded-Port 443\n\t\t}}\n\t}}\n}}\n\n",
+                    apache_port
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+                    apache_port
+                ));
+            }
         }
     }
 
@@ -1901,11 +2321,18 @@ pub fn generate_caddyfile_with_lan_ip(
 /// What a public share never serves, whatever the app does: dotfiles (`.env`, `.git`, …, but not
 /// `/.well-known/`) and the development tools Laravel apps mount in local environments. Shared
 /// requests are also kept out of search engines.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_share_guards(out: &mut String) {
+    write_share_guards_for_site(out, false);
+}
+
+fn write_share_guards_for_site(out: &mut String, allow_vite_deps: bool) {
     out.push_str("\t@wb_backslash path_regexp wbbs \\x5c\n\trespond @wb_backslash 404\n");
-    out.push_str(
-        "\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n\t\tpath_regexp wbdot (^|[/\\x5c])\\.[^/\\x5c]\n\t}\n\trespond @wb_dotfiles 404\n",
-    );
+    out.push_str("\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n");
+    if allow_vite_deps {
+        out.push_str("\t\tnot path /node_modules/.vite/*\n");
+    }
+    out.push_str("\t\tpath_regexp wbdot (^|[/\\x5c])\\.[^/\\x5c]\n\t}\n\trespond @wb_dotfiles 404\n");
     out.push_str(
         "\t@wb_sensitive {\n\t\tpath /storage/logs/* *.sqlite* *.db *.sql *.bak\n\t}\n\trespond @wb_sensitive 404\n",
     );
@@ -1915,34 +2342,86 @@ fn write_share_guards(out: &mut String) {
     out.push_str("\theader X-Robots-Tag \"noindex, nofollow\"\n");
 }
 
+fn write_vite_proxy_handlers(out: &mut String, vite: &LiveViteTarget, is_share: bool) {
+    if is_share {
+        // Deliberately omit /@fs/* on public shares so Vite's filesystem endpoint cannot be probed remotely.
+        out.push_str(
+            "\t@wb_vite path /@vite/* /@id/* /@react-refresh /__vite_ping /resources/* /node_modules/*\n",
+        );
+    } else {
+        out.push_str(
+            "\t@wb_vite path /@vite/* /@fs/* /@id/* /@react-refresh /__vite_ping /resources/* /node_modules/*\n",
+        );
+    }
+    out.push_str(
+        "\t@wb_vite_ws {\n\t\theader Connection *Upgrade*\n\t\theader Upgrade websocket\n\t\theader Sec-WebSocket-Protocol *vite-hmr*\n\t}\n",
+    );
+    let upstream = if vite.is_https {
+        format!("https://{}", vite.upstream_addr)
+    } else {
+        vite.upstream_addr.clone()
+    };
+    let tls_block = if vite.is_https {
+        "\t\t\ttransport http {\n\t\t\t\ttls_insecure_skip_verify\n\t\t\t}\n"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "\thandle @wb_vite {{\n\t\treverse_proxy {} {{\n{}\t\t\theader_up Host localhost:{}\n\t\t}}\n\t}}\n",
+        upstream, tls_block, vite.port
+    ));
+    out.push_str(&format!(
+        "\thandle @wb_vite_ws {{\n\t\treverse_proxy {} {{\n{}\t\t\theader_up Host localhost:{}\n\t\t}}\n\t}}\n",
+        upstream, tls_block, vite.port
+    ));
+}
+
 fn write_caddy_site_body(
     out: &mut String,
     site: &LocalSite,
     php_ports: &HashMap<String, u16>,
     is_https: bool,
+    vite: Option<&LiveViteTarget>,
+    is_share: bool,
 ) {
     if site.mode == "proxy" {
         let target_port = site.proxy_port.unwrap_or(5173);
+        out.push_str(&format!(
+            "\treverse_proxy 127.0.0.1:{} [::1]:{} {{\n\t\tlb_policy first\n\t\tfail_duration 5s\n",
+            target_port, target_port
+        ));
         if is_https {
-            out.push_str(&format!(
-                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n",
-                target_port
-            ));
-        } else {
-            out.push_str(&format!("\treverse_proxy 127.0.0.1:{}\n", target_port));
+            out.push_str("\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n");
         }
+        out.push_str("\t}\n");
     } else if site.mode == "php" {
         let worker_port = php_ports
             .get(&normalize_site_domain(&site.domain))
             .copied()
             .unwrap_or(19100);
-        if is_https {
+        if let Some(v) = vite {
+            write_vite_proxy_handlers(out, v, is_share);
             out.push_str(&format!(
-                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n",
+                "\thandle {{\n\t\treverse_proxy 127.0.0.1:{} {{\n\t\t\theader_up X-Workbench-Vite-Origin \"{}\"\n",
+                worker_port, v.raw_origin
+            ));
+            if is_https {
+                out.push_str(
+                    "\t\t\theader_up X-Forwarded-Proto https\n\t\t\theader_up X-Forwarded-Port 443\n",
+                );
+            }
+            out.push_str("\t\t}\n\t}\n");
+        } else {
+            out.push_str(&format!(
+                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up -X-Workbench-Vite-Origin\n",
                 worker_port
             ));
-        } else {
-            out.push_str(&format!("\treverse_proxy 127.0.0.1:{}\n", worker_port));
+            if is_https {
+                out.push_str(
+                    "\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n",
+                );
+            }
+            out.push_str("\t}\n");
         }
     } else {
         let root = resolve_site_docroot(site);
@@ -2205,6 +2684,11 @@ async fn start_service_unlocked(
                 .or_else(|| host_binary_for_service("caddy").map(PathBuf::from))
                 .ok_or_else(|| "Caddy is not installed. Click Install first.".to_string())?;
             sync_php_site_workers(sup, &cfg.sites).await;
+            let cfg_for_vite = cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                refresh_live_vite_targets_for_config(&cfg_for_vite);
+            })
+            .await;
             let pma_port = cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088);
             let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
             let caddyfile = data_dir.join("Caddyfile");
@@ -2875,6 +3359,11 @@ pub async fn reload_caddy_or_restart(app: &AppHandle, sup: &SharedSupervisor) ->
     let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
 
     sync_php_site_workers(sup, &cfg.sites).await;
+    let cfg_for_vite = cfg.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        refresh_live_vite_targets_for_config(&cfg_for_vite);
+    })
+    .await;
 
     let data_dir = service_data_dir("caddy", "");
     let caddyfile = data_dir.join("Caddyfile");
@@ -2911,6 +3400,84 @@ pub async fn reload_caddy_or_restart(app: &AppHandle, sup: &SharedSupervisor) ->
     stop_service_unlocked(sup, "caddy").await?;
     let _ = start_service_unlocked(app, sup, "caddy", None).await?;
     Ok(())
+}
+
+/// Gracefully reloads Caddy's Caddyfile without restarting PHP workers (used when external
+/// `npm run dev` / `public/hot` state changes so live requests are never interrupted).
+pub async fn reload_caddyfile_only(sup: &SharedSupervisor) -> Result<(), String> {
+    let op_lock = service_op_lock("caddy");
+    let _op_guard = op_lock.lock().await;
+
+    let caddy_running = sup.lock().await.running.contains_key("caddy");
+    if !caddy_running {
+        return Ok(());
+    }
+
+    let cfg = load_config()?;
+    let port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
+    let pma_port = cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088);
+    let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
+
+    let data_dir = service_data_dir("caddy", "");
+    let caddyfile = data_dir.join("Caddyfile");
+    write_caddyfile_atomic(
+        &caddyfile,
+        &generate_caddyfile(port, &cfg.sites, pma_port, apache_port),
+    )?;
+
+    if let Some(bin) = find_caddy_binary() {
+        let cf = caddyfile.clone();
+        let reload_ok = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(bin);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd.args(["reload", "--config"])
+                .arg(&cf)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+
+        if reload_ok {
+            let mut guard = sup.lock().await;
+            guard.push_log(
+                "caddy",
+                "Reloaded Caddyfile for Vite dev server change.".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Watches PHP sites' `public/hot` files while Caddy is running and hot-reloads Caddy whenever
+/// an external `npm run dev` server starts, changes port, or stops.
+pub fn spawn_vite_hot_watcher(app: AppHandle, sup: SharedSupervisor) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let caddy_running = sup.lock().await.running.contains_key("caddy");
+            if !caddy_running {
+                continue;
+            }
+            let changed = tokio::task::spawn_blocking(|| {
+                load_config()
+                    .ok()
+                    .map(|cfg| refresh_live_vite_targets_for_config(&cfg))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if changed {
+                let _ = reload_caddyfile_only(&sup).await;
+                let _ = app.emit("vite-hot-changed", ());
+            }
+        }
+    });
 }
 
 pub async fn restart_service(
@@ -5117,5 +5684,142 @@ load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"
         };
         assert!(apply_local_site_mutation(&mut sites, re_add, None).is_ok());
         assert_eq!(sites[0].project_path, "c:/work/new_a/");
+    }
+
+    #[test]
+    fn parses_and_validates_vite_hot_urls() {
+        assert_eq!(
+            parse_vite_hot_url("http://[::1]:5173/\r\n", "ezy-loan.test"),
+            Some(("http://[::1]:5173".to_string(), 5173, false))
+        );
+        assert_eq!(
+            parse_vite_hot_url("http://127.0.0.1:5174", "ezy-loan.test"),
+            Some(("http://127.0.0.1:5174".to_string(), 5174, false))
+        );
+        assert_eq!(
+            parse_vite_hot_url("http://0.0.0.0:5173", "ezy-loan.test"),
+            Some(("http://0.0.0.0:5173".to_string(), 5173, false))
+        );
+        assert_eq!(
+            parse_vite_hot_url("https://ezy-loan.test:5173", "ezy-loan.test"),
+            Some(("https://ezy-loan.test:5173".to_string(), 5173, true))
+        );
+
+        assert!(parse_vite_hot_url("http://evil.com:5173", "ezy-loan.test").is_none());
+        assert!(parse_vite_hot_url("http://127.0.0.1:80", "ezy-loan.test").is_none());
+        assert!(parse_vite_hot_url("http://127.0.0.1:5173/evil", "ezy-loan.test").is_none());
+        assert!(parse_vite_hot_url("http://127.0.0.1:5173\nrespond 200", "ezy-loan.test").is_none());
+        assert!(parse_vite_hot_url("ftp://127.0.0.1:5173", "ezy-loan.test").is_none());
+    }
+
+    #[test]
+    fn generates_caddyfile_with_same_origin_vite_proxy_for_local_and_share() {
+        let sites = vec![
+            LocalSite {
+                domain: "ezy-loan.test".to_string(),
+                project_path: "/work/ezy-loan".to_string(),
+                server: "caddy".to_string(),
+                mode: "php".to_string(),
+                proxy_port: None,
+                docroot_subpath: Some("public".to_string()),
+                https: true,
+                expose_lan: false,
+            },
+            LocalSite {
+                domain: "plain.test".to_string(),
+                project_path: "/work/plain".to_string(),
+                server: "caddy".to_string(),
+                mode: "php".to_string(),
+                proxy_port: None,
+                docroot_subpath: Some("public".to_string()),
+                https: false,
+                expose_lan: false,
+            },
+            LocalSite {
+                domain: "spa.test".to_string(),
+                project_path: "/work/spa".to_string(),
+                server: "caddy".to_string(),
+                mode: "proxy".to_string(),
+                proxy_port: Some(5174),
+                docroot_subpath: None,
+                https: false,
+                expose_lan: false,
+            },
+        ];
+        let vite = LiveViteTarget {
+            raw_origin: "http://[::1]:5173".to_string(),
+            upstream_addr: "127.0.0.1:5173".to_string(),
+            port: 5173,
+            is_https: false,
+        };
+        let mut vite_map = HashMap::new();
+        vite_map.insert("ezy-loan.test".to_string(), vite.clone());
+
+        let caddy = generate_caddyfile_with_options(8080, &sites, 8088, 8081, None, &vite_map);
+        assert!(caddy.contains("@wb_vite path /@vite/* /@fs/* /@id/* /@react-refresh /__vite_ping /resources/* /node_modules/*"));
+        assert!(caddy.contains("header Sec-WebSocket-Protocol *vite-hmr*"));
+        assert!(caddy.contains("header_up Host localhost:5173"));
+        assert!(caddy.contains("header_up X-Workbench-Vite-Origin \"http://[::1]:5173\""));
+        assert!(caddy.contains("header_up -X-Workbench-Vite-Origin"));
+        assert!(caddy.contains("reverse_proxy 127.0.0.1:5174 [::1]:5174"));
+        assert!(caddy.contains("lb_policy first"));
+
+        let mut share_guards = String::new();
+        write_share_guards_for_site(&mut share_guards, true);
+        assert!(share_guards.contains("not path /.well-known/*"));
+        assert!(share_guards.contains("not path /node_modules/.vite/*"));
+        assert!(share_guards.contains("respond @wb_dotfiles 404"));
+
+        let mut share_vite = String::new();
+        write_vite_proxy_handlers(&mut share_vite, &vite, true);
+        assert!(share_vite.contains("/@vite/*"));
+        assert!(share_vite.contains("/resources/*"));
+        assert!(share_vite.contains("/node_modules/*"));
+        assert!(!share_vite.contains("/@fs/*"));
+    }
+
+    #[test]
+    fn inspects_live_vs_stale_vite_hot_using_ephemeral_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let public_dir = dir.path().join("public");
+        fs::create_dir_all(public_dir.join("build")).unwrap();
+        fs::write(public_dir.join("build").join("manifest.json"), "{}").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(
+            public_dir.join("hot"),
+            format!("http://[::1]:{}\n", port),
+        )
+        .unwrap();
+
+        let site = LocalSite {
+            domain: "ezy-loan.test".to_string(),
+            project_path: dir.path().to_string_lossy().to_string(),
+            server: "caddy".to_string(),
+            mode: "php".to_string(),
+            proxy_port: None,
+            docroot_subpath: Some("public".to_string()),
+            https: true,
+            expose_lan: false,
+        };
+        let blocked = [8080, 8443, 8081, 8088, 2019];
+
+        let (running, live) = inspect_site_vite_hot_for_site(&site, &blocked);
+        assert_eq!(running.state, "running");
+        assert_eq!(running.port, Some(port));
+        assert_eq!(
+            running.upstream_addr.as_deref(),
+            Some(format!("127.0.0.1:{}", port).as_str())
+        );
+        assert!(running.has_build);
+        assert!(live.is_some());
+
+        drop(listener);
+        let (stale, live_after) = inspect_site_vite_hot_for_site(&site, &blocked);
+        assert_eq!(stale.state, "stale");
+        assert_eq!(stale.port, Some(port));
+        assert!(stale.upstream_addr.is_none());
+        assert!(live_after.is_none());
     }
 }

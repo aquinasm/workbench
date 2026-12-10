@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { wb } from '$lib/stores/workbench.svelte';
 	import { api } from '$lib/api';
@@ -10,7 +11,7 @@
 		validateDomainForm
 	} from '$lib/domainHelpers';
 	import TechIcon from '$lib/components/TechIcon.svelte';
-	import type { LocalSite, ProjectInfo } from '$lib/types';
+	import type { LocalSite, ProjectInfo, ViteHotStatus } from '$lib/types';
 	import {
 		ArrowLeft,
 		Terminal,
@@ -46,6 +47,61 @@
 	let exposeLanInput = $state(false);
 	let busy = $state(false);
 	let savingSite = $state(false);
+	let viteStatus = $state<ViteHotStatus | null>(null);
+	let clearingHot = $state(false);
+
+	async function refreshProjectViteStatus(domain: string) {
+		try {
+			const st = await api.inspectSiteViteHot(domain);
+			if (linkedSite?.domain.toLowerCase() === domain.toLowerCase()) {
+				viteStatus = st;
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	async function clearProjectStaleHot() {
+		if (!linkedSite) return;
+		clearingHot = true;
+		try {
+			viteStatus = await api.clearStaleViteHot(linkedSite.domain);
+			wb.showToast(`Removed stale public/hot for ${linkedSite.domain}`, 'success');
+		} catch (e) {
+			wb.showToast(`Couldn't clear public/hot: ${e}`, 'error');
+		} finally {
+			clearingHot = false;
+		}
+	}
+
+	onMount(() => {
+		let disposed = false;
+		let unlisten: (() => void) | null = null;
+		void api.onViteHotChanged(() => {
+			if (linkedSite?.mode === 'php') {
+				void refreshProjectViteStatus(linkedSite.domain);
+			}
+		}).then((fn) => {
+			if (disposed) {
+				fn();
+			} else {
+				unlisten = fn;
+			}
+		});
+		return () => {
+			disposed = true;
+			unlisten?.();
+		};
+	});
+
+	$effect(() => {
+		const site = linkedSite;
+		if (!site || site.mode !== 'php') {
+			viteStatus = null;
+			return;
+		}
+		void refreshProjectViteStatus(site.domain);
+	});
 
 	const resolvedDomain = $derived(resolveTestDomain(domainInput));
 	const siteValidationError = $derived(
@@ -517,6 +573,38 @@
 									class="wb-btn !px-2.5 !py-1 !text-[11px]"
 								>
 									{wb.syncingDns ? 'Enabling...' : 'Enable Auto-Sync'}
+								</button>
+							</div>
+						{/if}
+
+						{#if viteStatus?.state === 'running' && linkedSite}
+							<div
+								class="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-xs"
+								style="background-color: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success);"
+							>
+								<span>
+									Vite dev server (<span class="font-mono">:{viteStatus.port ?? 5173}</span>) is live
+									— auto-proxied on <span class="font-mono">{linkedSite.domain}</span> and
+									Cloudflare tunnels.
+								</span>
+							</div>
+						{:else if viteStatus?.state === 'stale' && linkedSite}
+							<div
+								class="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-xs"
+								style="background-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning);"
+							>
+								<span>
+									Stale <span class="font-mono">public/hot</span> detected (nothing listening on
+									<span class="font-mono">:{viteStatus.port ?? 5173}</span>) — CSS/JS assets will
+									fail to load.
+								</span>
+								<button
+									type="button"
+									disabled={clearingHot}
+									onclick={clearProjectStaleHot}
+									class="wb-btn !px-2.5 !py-1 !text-[11px]"
+								>
+									{clearingHot ? 'Removing...' : 'Remove stale public/hot'}
 								</button>
 							</div>
 						{/if}

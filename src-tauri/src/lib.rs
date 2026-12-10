@@ -189,6 +189,7 @@ pub fn run() {
     let supervisor: SharedSupervisor = Arc::new(Mutex::new(ServiceSupervisor::default()));
     let telemetry: SharedTelemetry = Arc::new(Mutex::new(TelemetryState::default()));
     let sup_for_exit = Arc::clone(&supervisor);
+    let sup_for_vite = Arc::clone(&supervisor);
 
     let app = tauri::Builder::default()
         .manage(supervisor)
@@ -203,6 +204,7 @@ pub fn run() {
             share::kill_orphans();
             databases::cleanup_stale_temp_defaults();
             dns::spawn_local_test_dns();
+            services::spawn_vite_hot_watcher(app.handle().clone(), sup_for_vite);
             tray::init_tray(app)?;
             tauri::async_runtime::spawn(async {
                 #[cfg(target_os = "windows")]
@@ -276,6 +278,9 @@ pub fn run() {
             commands::stop_share_cmd,
             commands::stop_all_shares_cmd,
             commands::check_site_vite_hot_cmd,
+            commands::list_vite_hot_statuses_cmd,
+            commands::inspect_site_vite_hot_cmd,
+            commands::clear_stale_vite_hot_cmd,
             commands::add_local_site_cmd,
             commands::remove_local_site_cmd,
             commands::preview_webserver_config_cmd,

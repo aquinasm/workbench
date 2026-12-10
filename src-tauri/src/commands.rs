@@ -19,12 +19,13 @@ use crate::runtimes::{
     RustupStatus, ShimSyncReport,
 };
 use crate::services::{
-    add_or_replace_local_site, generate_apache_conf, generate_caddyfile, get_network_status,
-    get_service_logs, install_service, list_services, normalize_site_domain,
-    reload_caddy_or_restart, remove_local_site, restart_service, start_all_services, start_service,
-    stop_all_services, stop_service, switch_service_version, sync_hosts_file, trust_local_ca,
-    try_silent_hosts_sync, uninstall_service, upgrade_service, NetworkStatus, ServiceLogsResponse,
-    ServiceStatusInfo, SharedSupervisor,
+    add_or_replace_local_site, clear_stale_vite_hot, generate_apache_conf, generate_caddyfile,
+    get_network_status, get_service_logs, inspect_all_vite_hot_statuses, inspect_site_vite_hot,
+    install_service, list_services, normalize_site_domain, refresh_live_vite_targets_for_config,
+    reload_caddy_or_restart, reload_caddyfile_only, remove_local_site, restart_service,
+    start_all_services, start_service, stop_all_services, stop_service, switch_service_version,
+    sync_hosts_file, trust_local_ca, try_silent_hosts_sync, uninstall_service, upgrade_service,
+    NetworkStatus, ServiceLogsResponse, ServiceStatusInfo, SharedSupervisor, ViteHotStatus,
 };
 use crate::shell::{
     clean_uninstall_workbench, detect_system_tools, get_shell_status, install_shell_integration,
@@ -951,6 +952,34 @@ pub fn check_site_vite_hot_cmd(domain: String) -> bool {
 }
 
 #[tauri::command]
+pub async fn list_vite_hot_statuses_cmd() -> Result<Vec<ViteHotStatus>, String> {
+    tokio::task::spawn_blocking(inspect_all_vite_hot_statuses)
+        .await
+        .map_err(|e| format!("Failed inspecting Vite status: {}", e))
+}
+
+#[tauri::command]
+pub async fn inspect_site_vite_hot_cmd(domain: String) -> Result<ViteHotStatus, String> {
+    tokio::task::spawn_blocking(move || inspect_site_vite_hot(&domain))
+        .await
+        .map_err(|e| format!("Failed inspecting Vite status: {}", e))
+}
+
+#[tauri::command]
+pub async fn clear_stale_vite_hot_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
+    domain: String,
+) -> Result<ViteHotStatus, String> {
+    let status = tokio::task::spawn_blocking(move || clear_stale_vite_hot(&domain))
+        .await
+        .map_err(|e| format!("Failed clearing stale public/hot: {}", e))??;
+    let _ = reload_caddyfile_only(&sup).await;
+    let _ = app.emit("vite-hot-changed", ());
+    Ok(status)
+}
+
+#[tauri::command]
 pub async fn remove_local_site_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
@@ -988,6 +1017,7 @@ pub fn preview_webserver_config_cmd(server: String) -> Result<String, String> {
         let port = cfg.service_ports.get("caddy").copied().unwrap_or(8080);
         let pma_port = cfg.service_ports.get("phpmyadmin").copied().unwrap_or(8088);
         let apache_port = cfg.service_ports.get("apache").copied().unwrap_or(8081);
+        refresh_live_vite_targets_for_config(&cfg);
         Ok(generate_caddyfile(port, &cfg.sites, pma_port, apache_port))
     }
 }

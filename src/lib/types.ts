@@ -24,6 +24,15 @@ export interface ShareStatus {
 	log: string[];
 }
 
+export interface ViteHotStatus {
+	domain: string;
+	state: 'none' | 'running' | 'stale' | string;
+	raw_url: string | null;
+	upstream_addr: string | null;
+	port: number | null;
+	has_build: boolean;
+}
+
 export interface NetworkStatus {
 	lan_ip: string | null;
 	hosts_path: string;

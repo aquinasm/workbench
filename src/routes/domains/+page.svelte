@@ -10,7 +10,7 @@
 		resolveTestDomain,
 		validateDomainForm
 	} from '$lib/domainHelpers';
-	import type { LocalSite, ShareStatus } from '$lib/types';
+	import type { LocalSite, ShareStatus, ViteHotStatus } from '$lib/types';
 	import {
 		Globe,
 		Plus,
@@ -54,7 +54,9 @@
 	let shareDialogSite = $state<LocalSite | null>(null);
 	let shareAllowInput = $state('');
 	let shareBusy = $state(false);
-	let shareViteHot = $state(false);
+	let shareViteStatus = $state<ViteHotStatus | null>(null);
+	let viteHotByDomain = $state<Record<string, ViteHotStatus>>({});
+	let clearingHotDomain = $state<string | null>(null);
 	let shareQr = $state<Record<string, string>>({});
 	let now = $state(Date.now());
 	let copiedShare = $state<string | null>(null);
@@ -62,7 +64,42 @@
 	function shareFor(domain: string): ShareStatus | undefined {
 		return shares.find((s) => s.site === domain.toLowerCase());
 	}
+	function viteFor(domain: string): ViteHotStatus | undefined {
+		return viteHotByDomain[domain.toLowerCase()];
+	}
 	const dialogShare = $derived(shareDialogSite ? shareFor(shareDialogSite.domain) : undefined);
+
+	async function refreshViteStatuses() {
+		try {
+			const list = await api.listViteHotStatuses();
+			const map: Record<string, ViteHotStatus> = {};
+			for (const item of list) {
+				map[item.domain.toLowerCase()] = item;
+			}
+			viteHotByDomain = map;
+			if (shareDialogSite) {
+				shareViteStatus = map[shareDialogSite.domain.toLowerCase()] ?? null;
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	async function clearStaleHot(domain: string) {
+		clearingHotDomain = domain;
+		try {
+			const updated = await api.clearStaleViteHot(domain);
+			viteHotByDomain = { ...viteHotByDomain, [updated.domain.toLowerCase()]: updated };
+			if (shareDialogSite?.domain.toLowerCase() === updated.domain.toLowerCase()) {
+				shareViteStatus = updated;
+			}
+			wb.showToast(`Removed stale public/hot for ${domain}`, 'success');
+		} catch (e) {
+			wb.showToast(`Couldn't clear public/hot: ${e}`, 'error');
+		} finally {
+			if (clearingHotDomain === domain) clearingHotDomain = null;
+		}
+	}
 
 	async function refreshShares() {
 		try {
@@ -83,12 +120,13 @@
 	function openShareDialog(site: LocalSite) {
 		shareDialogSite = site;
 		shareAllowInput = '';
-		shareViteHot = false;
+		shareViteStatus = viteFor(site.domain) ?? null;
 		void api
-			.checkSiteViteHot(site.domain)
-			.then((hot) => {
-				if (shareDialogSite?.domain === site.domain) {
-					shareViteHot = hot;
+			.inspectSiteViteHot(site.domain)
+			.then((st) => {
+				viteHotByDomain = { ...viteHotByDomain, [st.domain.toLowerCase()]: st };
+				if (shareDialogSite?.domain.toLowerCase() === site.domain.toLowerCase()) {
+					shareViteStatus = st;
 				}
 			})
 			.catch(() => {});
@@ -153,9 +191,11 @@
 	onMount(() => {
 		void wb.refreshNetworkStatus();
 		void refreshShares();
+		void refreshViteStatuses();
 		const tick = setInterval(() => (now = Date.now()), 30000);
 		let disposed = false;
 		let unlisten: (() => void) | null = null;
+		let unlistenVite: (() => void) | null = null;
 		void api.onSharesChanged(() => void refreshShares()).then((fn) => {
 			if (disposed) {
 				fn();
@@ -163,10 +203,18 @@
 				unlisten = fn;
 			}
 		});
+		void api.onViteHotChanged(() => void refreshViteStatuses()).then((fn) => {
+			if (disposed) {
+				fn();
+			} else {
+				unlistenVite = fn;
+			}
+		});
 		return () => {
 			disposed = true;
 			clearInterval(tick);
 			unlisten?.();
+			unlistenVite?.();
 		};
 	});
 
@@ -872,6 +920,29 @@
 											Shared
 										</span>
 									{/if}
+									{#if viteFor(site.domain)?.state === 'running'}
+										{@const vh = viteFor(site.domain)!}
+										<span
+											class="wb-pill font-mono text-[10px]"
+											style="background-color: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success);"
+											title="Vite dev server is live ({vh.upstream_addr ?? `:${vh.port}`}) and auto-proxied on local .test and Cloudflare tunnels"
+										>
+											Vite :{vh.port ?? 5173}
+										</span>
+									{:else if viteFor(site.domain)?.state === 'stale'}
+										<button
+											type="button"
+											disabled={clearingHotDomain === site.domain}
+											onclick={() => void clearStaleHot(site.domain)}
+											class="wb-pill font-mono text-[10px] transition hover:opacity-85 disabled:opacity-50"
+											style="background-color: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning);"
+											title="public/hot points to a stopped Vite server. Click to remove the stale file so built assets load."
+										>
+											{clearingHotDomain === site.domain
+												? 'Clearing hot…'
+												: 'Stale public/hot · Clear'}
+										</button>
+									{/if}
 								</div>
 								<div class="mt-0.5 truncate font-mono text-[11px]" style="color: var(--text-muted);">
 									{site.project_path}{site.docroot_subpath ? `/${site.docroot_subpath}` : ''}
@@ -1018,11 +1089,34 @@
 							This site proxies a dev server: visitors see its error overlay and source code.
 						</li>
 					{/if}
-					{#if shareViteHot}
+					{#if shareViteStatus?.state === 'running'}
+						{#if shareDialogSite.server === 'caddy'}
+							<li style="color: var(--success);">
+								Vite dev server on <span class="font-mono">:{shareViteStatus.port ?? 5173}</span> is
+								live — Workbench will automatically proxy its CSS, JS, and HMR through this tunnel.
+							</li>
+						{:else}
+							<li style="color: var(--warning);">
+								Vite dev server is active on an Apache site (<span class="font-mono">public/hot</span>):
+								switch this site to Caddy for automatic Vite proxying, or run
+								<span class="font-mono">npm run build</span> and stop Vite before sharing.
+							</li>
+						{/if}
+					{:else if shareViteStatus?.state === 'stale'}
 						<li style="color: var(--warning);">
-							Vite dev server is active (<span class="font-mono">public/hot</span> exists): CSS/JS
-							assets won't load for remote browsers or phones. Run
-							<span class="font-mono">npm run build</span> and stop Vite before sharing.
+							Stale <span class="font-mono">public/hot</span> detected (nothing is listening on
+							<span class="font-mono">:{shareViteStatus.port ?? 5173}</span>): CSS/JS assets will fail
+							to load. Start <span class="font-mono">npm run dev</span> or
+							<button
+								type="button"
+								disabled={clearingHotDomain === shareDialogSite.domain}
+								onclick={() => void clearStaleHot(shareDialogSite!.domain)}
+								class="underline font-medium hover:opacity-80 disabled:opacity-50"
+							>
+								{clearingHotDomain === shareDialogSite.domain
+									? 'removing stale public/hot…'
+									: 'remove stale public/hot'}
+							</button>.
 						</li>
 					{/if}
 					{#if !shareDialogSite.docroot_subpath}
@@ -1074,15 +1168,41 @@
 				{#if shareQr[sh.url]}
 					<img src={shareQr[sh.url]} alt="QR code for {sh.url}" class="mx-auto h-40 w-40 rounded-lg bg-white" />
 				{/if}
-				{#if shareViteHot}
+				{#if shareViteStatus?.state === 'running' && shareDialogSite.server === 'caddy'}
+					<p
+						class="rounded-[10px] px-3 py-2 text-[11px]"
+						style="background-color: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success);"
+					>
+						Vite dev server (<span class="font-mono">:{shareViteStatus.port ?? 5173}</span>) is
+						auto-proxied through this tunnel.
+					</p>
+				{:else if shareViteStatus?.state === 'running'}
 					<p
 						class="rounded-[10px] px-3 py-2 text-[11px]"
 						style="background-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning);"
 					>
-						<span class="font-mono">public/hot</span> exists — Vite dev assets won't load on remote
-						devices. Run <span class="font-mono">npm run build</span> and stop Vite if styles are
-						missing.
+						<span class="font-mono">public/hot</span> exists on an Apache site — switch to Caddy for
+						automatic Vite proxying or run <span class="font-mono">npm run build</span> and stop Vite
+						if styles are missing.
 					</p>
+				{:else if shareViteStatus?.state === 'stale'}
+					<div
+						class="flex flex-wrap items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-[11px]"
+						style="background-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning);"
+					>
+						<span>
+							Stale <span class="font-mono">public/hot</span> (Vite not listening on
+							<span class="font-mono">:{shareViteStatus.port ?? 5173}</span>) — styles won't load.
+						</span>
+						<button
+							type="button"
+							disabled={clearingHotDomain === shareDialogSite.domain}
+							onclick={() => void clearStaleHot(shareDialogSite!.domain)}
+							class="wb-btn !px-2 !py-0.5 !text-[10.5px]"
+						>
+							{clearingHotDomain === shareDialogSite.domain ? 'Removing…' : 'Remove stale hot'}
+						</button>
+					</div>
 				{/if}
 				<p class="text-center text-[11px]" style="color: var(--text-muted);">
 					{timeLeft(sh.expires_at)}

@@ -30,6 +30,7 @@ import type {
 	ScanResult,
 	ServiceLogEvent,
 	ShareStatus,
+	ViteHotStatus,
 	ServiceLogsResponse,
 	ServiceProgressEvent,
 	ServiceStatusInfo,
@@ -147,7 +148,13 @@ export const api = {
 	stopShare: (domain: string) => invoke<ShareStatus[]>('stop_share_cmd', { domain }),
 	stopAllShares: () => invoke<ShareStatus[]>('stop_all_shares_cmd'),
 	checkSiteViteHot: (domain: string) => invoke<boolean>('check_site_vite_hot_cmd', { domain }),
+	listViteHotStatuses: () => invoke<ViteHotStatus[]>('list_vite_hot_statuses_cmd'),
+	inspectSiteViteHot: (domain: string) =>
+		invoke<ViteHotStatus>('inspect_site_vite_hot_cmd', { domain }),
+	clearStaleViteHot: (domain: string) =>
+		invoke<ViteHotStatus>('clear_stale_vite_hot_cmd', { domain }),
 	onSharesChanged: (cb: () => void): Promise<UnlistenFn> => listen('shares-changed', () => cb()),
+	onViteHotChanged: (cb: () => void): Promise<UnlistenFn> => listen('vite-hot-changed', () => cb()),
 	previewWebserverConfig: (server: string) =>
 		invoke<string>('preview_webserver_config_cmd', { server }),
 	getNetworkStatus: () => invoke<NetworkStatus>('get_network_status_cmd'),
