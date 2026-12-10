@@ -519,20 +519,54 @@ pub fn open_in_terminal(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let tried = std::process::Command::new("x-terminal-emulator")
-            .current_dir(&path)
-            .spawn()
-            .or_else(|_| {
-                std::process::Command::new("gnome-terminal")
-                    .args(["--working-directory", &path])
-                    .spawn()
-            })
-            .or_else(|_| {
-                std::process::Command::new("konsole")
-                    .args(["--workdir", &path])
-                    .spawn()
-            });
-        tried.map_err(|e| format!("Failed to open terminal: {}", e))?;
+        let mut tried_names: Vec<&str> = Vec::new();
+        if let Some(term) = std::env::var_os("TERMINAL").filter(|t| !t.is_empty()) {
+            if std::process::Command::new(&term)
+                .current_dir(&path)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+            tried_names.push("$TERMINAL");
+        }
+        let ghostty_dir = format!("--working-directory={}", path);
+        let candidates: Vec<(&str, Vec<&str>)> = vec![
+            ("x-terminal-emulator", vec![]),
+            ("ptyxis", vec!["--working-directory", &path]),
+            ("kgx", vec!["--working-directory", &path]),
+            ("gnome-terminal", vec!["--working-directory", &path]),
+            ("konsole", vec!["--workdir", &path]),
+            ("xfce4-terminal", vec!["--working-directory", &path]),
+            ("mate-terminal", vec!["--working-directory", &path]),
+            ("cosmic-term", vec![]),
+            ("kitty", vec!["--directory", &path]),
+            ("alacritty", vec!["--working-directory", &path]),
+            ("wezterm", vec!["start", "--cwd", &path]),
+            ("ghostty", vec![ghostty_dir.as_str()]),
+            ("foot", vec!["--working-directory", &path]),
+            ("tilix", vec!["-w", &path]),
+            ("xterm", vec![]),
+        ];
+        let mut launched = false;
+        for (prog, args) in candidates {
+            tried_names.push(prog);
+            if std::process::Command::new(prog)
+                .args(args)
+                .current_dir(&path)
+                .spawn()
+                .is_ok()
+            {
+                launched = true;
+                break;
+            }
+        }
+        if !launched {
+            return Err(format!(
+                "Failed to open terminal (tried: {}). Install a supported terminal emulator or set $TERMINAL.",
+                tried_names.join(", ")
+            ));
+        }
     }
     Ok(())
 }
@@ -1617,6 +1651,20 @@ pub async fn install_app_update_cmd(
         ));
     }
 
+    let asset_name = asset.name.trim();
+    let is_safe_asset_name = !asset_name.is_empty()
+        && !asset_name.contains(['/', '\\', '\0'])
+        && {
+            let mut comps = Path::new(asset_name).components();
+            matches!(
+                (comps.next(), comps.next()),
+                (Some(std::path::Component::Normal(_)), None)
+            )
+        };
+    if !is_safe_asset_name {
+        return Err(format!("Refusing unsafe release asset name: {}", asset.name));
+    }
+
     let staging = crate::config::workbench_home()
         .join("data")
         .join(".update-staging");
@@ -1626,7 +1674,7 @@ pub async fn install_app_update_cmd(
     std::fs::create_dir_all(&staging)
         .map_err(|e| format!("Failed creating update staging dir: {}", e))?;
 
-    let download_path = staging.join(&asset.name);
+    let download_path = staging.join(asset_name);
     emit(
         "downloading",
         5,
@@ -1698,13 +1746,21 @@ pub async fn install_app_update_cmd(
                 return Err("Workbench.app not found inside update archive.".to_string());
             }
             let _ = std::process::Command::new("xattr")
-                .args(["-cr"])
+                .args(["-dr", "com.apple.quarantine"])
                 .arg(&new_app)
                 .output();
-            let _ = std::process::Command::new("codesign")
-                .args(["--force", "--deep", "--sign", "-"])
+            let sig_ok = std::process::Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
                 .arg(&new_app)
-                .output();
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !sig_ok {
+                let _ = std::process::Command::new("codesign")
+                    .args(["--force", "--deep", "--sign", "-"])
+                    .arg(&new_app)
+                    .output();
+            }
             Ok(new_app)
         })
         .await

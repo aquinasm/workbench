@@ -289,6 +289,35 @@ fn find_host_fallback(bin_name: &str, shims_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+mod win_ctrl {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    type HandlerRoutine = unsafe extern "system" fn(ctrl_type: u32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
+    }
+
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Installs a non-inherited Ctrl+C handler so the shim waits for the child process
+    /// rather than terminating prematurely while still letting the child handle Ctrl+C.
+    pub fn install_handler() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(handler), 1);
+        }
+    }
+}
+
 fn exec_command(mut cmd: Command) -> ! {
     #[cfg(unix)]
     {
@@ -298,6 +327,8 @@ fn exec_command(mut cmd: Command) -> ! {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        win_ctrl::install_handler();
         match cmd.status() {
             Ok(status) => process::exit(status.code().unwrap_or(1)),
             Err(err) => {

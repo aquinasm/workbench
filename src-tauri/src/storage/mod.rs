@@ -757,6 +757,31 @@ pub fn hibernate_project(
 
 type CacheCandidate = (&'static str, &'static str, &'static str, PathBuf, &'static str);
 
+fn resolve_pub_cache_path(home: &Path) -> PathBuf {
+    if let Some(custom) = std::env::var_os("PUB_CACHE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(custom);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let local = dirs::data_local_dir()
+            .unwrap_or_else(|| home.to_path_buf())
+            .join("Pub")
+            .join("Cache");
+        if !local.exists() {
+            if let Some(roaming) = dirs::data_dir().map(|d| d.join("Pub").join("Cache")) {
+                if roaming.exists() {
+                    return roaming;
+                }
+            }
+        }
+        local
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        home.join(".pub-cache")
+    }
+}
+
 fn global_cache_candidates() -> Vec<CacheCandidate> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     #[cfg_attr(target_os = "macos", allow(unused_variables))]
@@ -818,7 +843,7 @@ fn global_cache_candidates() -> Vec<CacheCandidate> {
             "pub",
             "Flutter Pub Cache",
             "Flutter / Dart",
-            home.join(".pub-cache"),
+            resolve_pub_cache_path(&home),
             "Downloaded Dart & Flutter packages",
         ),
         (

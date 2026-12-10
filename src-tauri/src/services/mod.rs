@@ -859,21 +859,46 @@ pub async fn install_service(
                 let f = File::open(&ap).map_err(|e| format!("Open zip error: {}", e))?;
                 let mut zip =
                     zip::ZipArchive::new(f).map_err(|e| format!("Zip read error: {}", e))?;
+                #[cfg(unix)]
+                let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
                 for i in 0..zip.len() {
                     let mut item = zip
                         .by_index(i)
                         .map_err(|e| format!("Zip item error: {}", e))?;
-                    if let Some(mode) = item.unix_mode() {
-                        if (mode & 0o170000) == 0o120000 {
-                            continue;
-                        }
-                    }
+                    let is_symlink = item
+                        .unix_mode()
+                        .is_some_and(|mode| (mode & 0o170000) == 0o120000);
                     let Some(enclosed) = item.enclosed_name().map(|p| p.to_path_buf()) else {
                         continue;
                     };
                     let Some(rel) = sanitize_rel_path(&enclosed, strip) else {
                         continue;
                     };
+                    if is_symlink {
+                        #[cfg(unix)]
+                        {
+                            use std::io::Read;
+                            let mut target_str = String::new();
+                            item.take(4096).read_to_string(&mut target_str).map_err(|e| {
+                                format!(
+                                    "Failed reading zip symlink target for {}: {}",
+                                    rel.display(),
+                                    e
+                                )
+                            })?;
+                            if target_str.is_empty()
+                                || target_str.contains('\0')
+                                || target_str.len() >= 4096
+                            {
+                                return Err(format!(
+                                    "Invalid zip symlink target for {}",
+                                    rel.display()
+                                ));
+                            }
+                            deferred_symlinks.push((rel, PathBuf::from(target_str)));
+                        }
+                        continue;
+                    }
                     if let Some(parent_rel) = rel.parent() {
                         if has_symlink_ancestor(&ed, parent_rel) {
                             return Err(format!(
@@ -905,6 +930,37 @@ pub async fn install_service(
                             }
                         }
                     }
+                }
+                #[cfg(unix)]
+                for (rel, link_target) in deferred_symlinks {
+                    if !link_target_stays_within_dest(&link_target, &rel, false) {
+                        return Err(format!(
+                            "Blocked unsafe zip symlink escaping archive root: {} -> {}",
+                            rel.display(),
+                            link_target.display()
+                        ));
+                    }
+                    if let Some(parent_rel) = rel.parent() {
+                        if has_symlink_ancestor(&ed, parent_rel) {
+                            return Err(format!(
+                                "Blocked zip symlink through symlinked parent directory: {}",
+                                rel.display()
+                            ));
+                        }
+                    }
+                    let out = ed.join(&rel);
+                    if let Some(p) = out.parent() {
+                        fs::create_dir_all(p).map_err(|e| format!("Mkdir error: {}", e))?;
+                    }
+                    let _ = fs::remove_file(&out);
+                    std::os::unix::fs::symlink(&link_target, &out).map_err(|e| {
+                        format!(
+                            "Failed creating zip symlink {} -> {}: {}",
+                            out.display(),
+                            link_target.display(),
+                            e
+                        )
+                    })?;
                 }
                 Ok(())
             } else {
@@ -1214,16 +1270,29 @@ fn config_path_str(p: &Path) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_managed_linux_ld_path(cmd: &mut Command, install_dir: &Path) {
-    let lib_dir = install_dir.join("lib");
-    if lib_dir.is_dir() {
-        let mut parts = vec![lib_dir.to_string_lossy().to_string()];
-        if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
-            if !existing.trim().is_empty() {
-                parts.push(existing);
-            }
+fn build_managed_linux_ld_path(install_dir: &Path) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for sub in ["lib", "lib64"] {
+        let dir = install_dir.join(sub);
+        if dir.is_dir() {
+            parts.push(dir.to_string_lossy().to_string());
         }
-        cmd.env("LD_LIBRARY_PATH", parts.join(":"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+        if !existing.trim().is_empty() {
+            parts.push(existing);
+        }
+    }
+    Some(parts.join(":"))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_managed_linux_ld_path(cmd: &mut Command, install_dir: &Path) {
+    if let Some(ld) = build_managed_linux_ld_path(install_dir) {
+        cmd.env("LD_LIBRARY_PATH", ld);
     }
 }
 
@@ -2139,6 +2208,10 @@ pub async fn start_service(
                         {
                             if let Some(ref base) = base_clone {
                                 init_cmd.arg(format!("--basedir={}", base.display()));
+                                #[cfg(target_os = "linux")]
+                                if let Some(ld) = build_managed_linux_ld_path(base) {
+                                    init_cmd.env("LD_LIBRARY_PATH", ld);
+                                }
                             }
                             init_cmd
                                 .arg(format!("--datadir={}", data_clone.display()))
@@ -2372,7 +2445,141 @@ pub async fn start_service(
         .ok_or_else(|| "Service vanished after start".to_string())
 }
 
-/// Gracefully terminates a supervised service (SIGTERM on Unix / polite taskkill on Windows),
+#[cfg(target_os = "windows")]
+struct TempShutdownDefaults(PathBuf);
+
+#[cfg(target_os = "windows")]
+impl Drop for TempShutdownDefaults {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attempt_windows_graceful_stop(service_id: &str, port: u16, pid: Option<u32>) -> bool {
+    use std::os::windows::process::CommandExt;
+    match service_id {
+        "mariadb" => {
+            let cfg = load_config().ok();
+            let admin_bin = cfg
+                .as_ref()
+                .and_then(|c| {
+                    let installed = list_installed_service_versions("mariadb");
+                    resolve_active_service_version("mariadb", c, &installed)
+                })
+                .and_then(|ver| {
+                    let base = service_install_dir("mariadb", &ver);
+                    [
+                        base.join("bin/mariadb-admin.exe"),
+                        base.join("bin/mysqladmin.exe"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                })
+                .or_else(|| {
+                    crate::shell::find_binary_anywhere(&["mariadb-admin", "mysqladmin"])
+                });
+            if let Some(bin) = admin_bin {
+                let matched = cfg.as_ref().and_then(|c| {
+                    c.db_servers
+                        .iter()
+                        .find(|s| s.id == "local-mariadb")
+                        .or_else(|| {
+                            c.db_servers.iter().find(|s| {
+                                (s.host == "127.0.0.1" || s.host == "localhost")
+                                    && s.port == port
+                            })
+                        })
+                });
+                let username = matched
+                    .map(|s| s.username.as_str())
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or("root");
+                let password = matched.map(|s| s.password.as_str()).unwrap_or("");
+                let mut cmd = std::process::Command::new(bin);
+                cmd.creation_flags(0x08000000);
+                let mut _tmp_cnf: Option<TempShutdownDefaults> = None;
+                if !password.is_empty() {
+                    let data_dir = workbench_home().join("data");
+                    if fs::create_dir_all(&data_dir).is_ok() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let cnf_path =
+                            data_dir.join(format!(".my-stop-{}-{}.cnf", std::process::id(), ts));
+                        let escaped = password
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace(['\r', '\n', '\0'], "");
+                        let body = format!("[client]\npassword=\"{}\"\n", escaped);
+                        if fs::write(&cnf_path, body).is_ok() {
+                            cmd.arg(format!("--defaults-file={}", cnf_path.display()));
+                            _tmp_cnf = Some(TempShutdownDefaults(cnf_path));
+                        }
+                    }
+                }
+                if _tmp_cnf.is_none() {
+                    cmd.arg("--no-defaults");
+                }
+                if cmd
+                    .args([
+                        "--protocol=TCP",
+                        "-h",
+                        "127.0.0.1",
+                        "-P",
+                        &port.to_string(),
+                        "-u",
+                        username,
+                        "shutdown",
+                    ])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        "redis" => {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            if let Ok(mut stream) =
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+            {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                if stream.write_all(b"*1\r\n$8\r\nSHUTDOWN\r\n").is_ok() {
+                    return true;
+                }
+            }
+        }
+        "caddy" => {
+            if let Some(bin) = find_caddy_binary() {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.creation_flags(0x08000000);
+                if cmd
+                    .arg("stop")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(p) = pid {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.creation_flags(0x08000000);
+        let _ = cmd.args(["/PID", &p.to_string(), "/T"]).status();
+        return true;
+    }
+    false
+}
+
+/// Gracefully terminates a supervised service (SIGTERM on Unix / service-specific shutdown on Windows),
 /// waiting up to 5 seconds for clean database/cache flush before falling back to force-kill.
 pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<(), String> {
     let (mut proc_opt, should_stop_php_workers) = {
@@ -2387,6 +2594,8 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
         stop_php_site_workers(sup).await;
     }
     if let Some(ref mut proc_info) = proc_opt {
+        #[cfg(target_os = "windows")]
+        let win_port = proc_info.port;
         if let Some(pid) = proc_info.pid {
             {
                 let mut guard = sup.lock().await;
@@ -2397,16 +2606,20 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
             }
             #[cfg(unix)]
             {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                })
+                .await;
             }
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new("taskkill");
-                cmd.creation_flags(0x08000000);
-                let _ = cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+                let sid = service_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    attempt_windows_graceful_stop(&sid, win_port, Some(pid))
+                })
+                .await;
             }
         }
 
@@ -2414,6 +2627,16 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
         let mode_msg = match graceful {
             Ok(_) => format!("Stopped {} gracefully.", service_id),
             Err(_) => {
+                #[cfg(target_os = "windows")]
+                if let Some(pid) = proc_info.pid {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        use std::os::windows::process::CommandExt;
+                        let mut cmd = std::process::Command::new("taskkill");
+                        cmd.creation_flags(0x08000000);
+                        let _ = cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).status();
+                    })
+                    .await;
+                }
                 let _ = proc_info.child.kill().await;
                 let _ = proc_info.child.wait().await;
                 format!("Force-stopped {} after 5s graceful timeout.", service_id)
@@ -2439,22 +2662,38 @@ pub async fn stop_service(sup: &SharedSupervisor, service_id: &str) -> Result<()
         if let Some(ext_pid) = ext_pid {
             #[cfg(unix)]
             {
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &ext_pid.to_string()])
-                    .status();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &ext_pid.to_string()])
+                        .status();
+                })
+                .await;
             }
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                let mut cmd = std::process::Command::new("taskkill");
-                cmd.creation_flags(0x08000000);
-                let _ = cmd.args(["/PID", &ext_pid.to_string(), "/T", "/F"]).status();
+                let sid = service_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    attempt_windows_graceful_stop(&sid, port, Some(ext_pid))
+                })
+                .await;
+                if !check_port_available(port) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                if !check_port_available(port) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        use std::os::windows::process::CommandExt;
+                        let mut cmd = std::process::Command::new("taskkill");
+                        cmd.creation_flags(0x08000000);
+                        let _ = cmd.args(["/PID", &ext_pid.to_string(), "/T", "/F"]).status();
+                    })
+                    .await;
+                }
             }
             let mut guard = sup.lock().await;
             guard.push_log(
                 service_id,
                 format!(
-                    "Sent graceful SIGTERM to external {} process (PID {}).",
+                    "Sent graceful shutdown signal to external {} process (PID {}).",
                     meta.name, ext_pid
                 ),
             );
@@ -2893,9 +3132,7 @@ fn find_caddy_binary() -> Option<PathBuf> {
     host_binary_for_service("caddy").map(PathBuf::from)
 }
 
-#[cfg(target_os = "macos")]
 const PF_ANCHOR_NAME: &str = "dev.aquinas.workbench";
-#[cfg(target_os = "macos")]
 const PF_ANCHOR_PATH: &str = "/etc/pf.anchors/dev.aquinas.workbench";
 #[cfg(target_os = "macos")]
 const PF_LAUNCHDAEMON_LABEL: &str = "dev.aquinas.workbench.pf";
@@ -2964,18 +3201,27 @@ fn is_portless_routing_active(caddy_port: u16) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new("/run/workbench-portless").is_file()
+        let caddy_https_port = caddy_port.saturating_add(363);
+        fs::read_to_string("/run/workbench-portless")
+            .map(|s| s.trim() == format!("{}:{}", caddy_port, caddy_https_port))
+            .unwrap_or(false)
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        let port_str = caddy_port.to_string();
         let mut cmd = std::process::Command::new("netsh");
         cmd.creation_flags(0x08000000);
         cmd.args(["interface", "portproxy", "show", "v4tov4"])
             .output()
             .map(|o| {
                 let txt = String::from_utf8_lossy(&o.stdout);
-                txt.contains("127.0.0.1") && txt.contains(&caddy_port.to_string())
+                txt.lines().any(|line| {
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    tokens.contains(&"127.0.0.1")
+                        && tokens.contains(&"80")
+                        && tokens.contains(&port_str.as_str())
+                })
             })
             .unwrap_or(false)
     }
@@ -2996,8 +3242,10 @@ fn build_macos_pf_anchor(caddy_port: u16, caddy_https_port: u16) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn patch_macos_pf_conf(existing: &str) -> String {
+fn patch_macos_pf_conf(existing: &str) -> Result<String, String> {
+    if existing.trim().is_empty() {
+        return Err("Refusing to patch an empty /etc/pf.conf.".to_string());
+    }
     let rdr_line = format!("rdr-anchor \"{}\"", PF_ANCHOR_NAME);
     let load_line = format!("load anchor \"{}\" from \"{}\"", PF_ANCHOR_NAME, PF_ANCHOR_PATH);
 
@@ -3008,12 +3256,28 @@ fn patch_macos_pf_conf(existing: &str) -> String {
         .map(|l| l.to_string())
         .collect();
 
-    // Insert rdr-anchor right after `rdr-anchor "com.apple/*"` to obey pf.conf rule ordering
+    // Insert rdr-anchor in the translation section to obey pf.conf rule ordering
     if let Some(pos) = lines
         .iter()
-        .position(|l| l.trim().starts_with("rdr-anchor"))
+        .rposition(|l| l.trim().starts_with("rdr-anchor"))
     {
         lines.insert(pos + 1, rdr_line);
+    } else if let Some(pos) = lines.iter().rposition(|l| {
+        let t = l.trim();
+        t.starts_with("nat-anchor")
+            || t.starts_with("binat-anchor")
+            || t.starts_with("scrub-anchor")
+    }) {
+        lines.insert(pos + 1, rdr_line);
+    } else if let Some(pos) = lines.iter().position(|l| {
+        let t = l.trim();
+        t.starts_with("anchor ")
+            || t.starts_with("anchor\"")
+            || t.starts_with("pass ")
+            || t.starts_with("block ")
+            || t.starts_with("load anchor")
+    }) {
+        lines.insert(pos, rdr_line);
     } else {
         lines.push(rdr_line);
     }
@@ -3021,7 +3285,7 @@ fn patch_macos_pf_conf(existing: &str) -> String {
     lines.push(load_line);
     let mut out = lines.join("\n");
     out.push('\n');
-    out
+    Ok(out)
 }
 
 fn is_wildcard_dns_active() -> bool {
@@ -3131,12 +3395,18 @@ fn is_local_ca_trusted() -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("certutil");
-        cmd.creation_flags(0x08000000);
-        cmd.args(["-verifystore", "Root", "Caddy Local Authority"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        let check_store = |user_store: bool| -> bool {
+            let mut cmd = std::process::Command::new("certutil");
+            cmd.creation_flags(0x08000000);
+            if user_store {
+                cmd.arg("-user");
+            }
+            cmd.args(["-verifystore", "Root", "Caddy Local Authority"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        check_store(true) || check_store(false)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -3150,11 +3420,12 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
     let hosts_path = hosts_file_path();
     let existing = fs::read_to_string(&hosts_path)
         .map_err(|e| format!("Failed reading {}: {}", hosts_path.display(), e))?;
+    let existing_clean = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
 
     let desired = desired_hosts_domains(&cfg.sites);
     // On macOS, wildcard /etc/resolver/test replaces per-domain /etc/hosts entries so we strip
     // any stale Workbench block from /etc/hosts instead of growing it forever.
-    let mut updated = strip_workbench_hosts_block(&existing);
+    let mut updated = strip_workbench_hosts_block(existing_clean);
     if !cfg!(target_os = "macos") {
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
@@ -3230,18 +3501,30 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
             tmp_dir.join(format!(".pf-plist-{}-{}.staged", std::process::id(), unique_ts));
 
         let anchor_content = build_macos_pf_anchor(caddy_port, caddy_https_port);
-        let existing_pf_conf = fs::read_to_string("/etc/pf.conf").unwrap_or_default();
-        let patched_pf_conf = patch_macos_pf_conf(&existing_pf_conf);
+        let existing_pf_conf = fs::read_to_string("/etc/pf.conf")
+            .map_err(|e| format!("Failed reading /etc/pf.conf: {}", e))?;
+        let patched_pf_conf = patch_macos_pf_conf(&existing_pf_conf)?;
         let resolver_content = format!(
             "# Managed by Workbench — wildcard *.test local DNS\nnameserver 127.0.0.1\nport {}\n",
             crate::dns::LOCAL_DNS_PORT
         );
         let plist_content = build_macos_pf_launchdaemon();
 
-        let _ = fs::write(&staged_pf_anchor, anchor_content);
-        let _ = fs::write(&staged_pf_conf, patched_pf_conf);
-        let _ = fs::write(&staged_resolver, resolver_content);
-        let _ = fs::write(&staged_plist, plist_content);
+        let cleanup_mac_staged = || {
+            let _ = fs::remove_file(&staged);
+            let _ = fs::remove_file(&staged_pf_anchor);
+            let _ = fs::remove_file(&staged_pf_conf);
+            let _ = fs::remove_file(&staged_resolver);
+            let _ = fs::remove_file(&staged_plist);
+        };
+        if let Err(e) = fs::write(&staged_pf_anchor, anchor_content)
+            .and_then(|_| fs::write(&staged_pf_conf, patched_pf_conf))
+            .and_then(|_| fs::write(&staged_resolver, resolver_content))
+            .and_then(|_| fs::write(&staged_plist, plist_content))
+        {
+            cleanup_mac_staged();
+            return Err(format!("Failed writing macOS staged network files: {}", e));
+        }
 
         let anchor_str = staged_pf_anchor.to_string_lossy().to_string();
         let pf_conf_str = staged_pf_conf.to_string_lossy().to_string();
@@ -3255,7 +3538,7 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
             set pfConfSrc to item 3 of argv\n\
             set resolverSrc to item 4 of argv\n\
             set plistSrc to item 5 of argv\n\
-            do shell script \"cp \" & quoted form of hostsSrc & \" /etc/hosts && chmod 644 /etc/hosts && mkdir -p /etc/resolver && cp \" & quoted form of resolverSrc & \" /etc/resolver/test && chmod 644 /etc/resolver/test && cp \" & quoted form of anchorSrc & \" /etc/pf.anchors/dev.aquinas.workbench && chmod 644 /etc/pf.anchors/dev.aquinas.workbench && cp \" & quoted form of pfConfSrc & \" /etc/pf.conf && chmod 644 /etc/pf.conf && cp \" & quoted form of plistSrc & \" /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && chown root:wheel /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && chmod 644 /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && /sbin/pfctl -f /etc/pf.conf && (/sbin/pfctl -E >/dev/null 2>&1 || true) && (launchctl bootout system/dev.aquinas.workbench.pf >/dev/null 2>&1 || true) && (launchctl bootstrap system /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist >/dev/null 2>&1 || launchctl load -w /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist >/dev/null 2>&1 || true) && dscacheutil -flushcache && killall -HUP mDNSResponder\" with administrator privileges\n\
+            do shell script \"cp \" & quoted form of hostsSrc & \" /etc/hosts && chmod 644 /etc/hosts && mkdir -p /etc/resolver && cp \" & quoted form of resolverSrc & \" /etc/resolver/test && chmod 644 /etc/resolver/test && cp \" & quoted form of anchorSrc & \" /etc/pf.anchors/dev.aquinas.workbench && chmod 644 /etc/pf.anchors/dev.aquinas.workbench && /sbin/pfctl -n -f \" & quoted form of pfConfSrc & \" && ([ -f /etc/pf.conf.workbench.bak ] || cp /etc/pf.conf /etc/pf.conf.workbench.bak) && cp \" & quoted form of pfConfSrc & \" /etc/pf.conf && chmod 644 /etc/pf.conf && cp \" & quoted form of plistSrc & \" /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && chown root:wheel /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && chmod 644 /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist && /sbin/pfctl -f /etc/pf.conf && (/sbin/pfctl -E >/dev/null 2>&1 || true) && (launchctl bootout system/dev.aquinas.workbench.pf >/dev/null 2>&1 || true) && (launchctl bootstrap system /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist >/dev/null 2>&1 || launchctl load -w /Library/LaunchDaemons/dev.aquinas.workbench.pf.plist >/dev/null 2>&1 || true) && dscacheutil -flushcache && killall -HUP mDNSResponder\" with administrator privileges\n\
             end run";
         let out = std::process::Command::new("osascript")
             .args([
@@ -3291,7 +3574,55 @@ pub fn sync_hosts_file() -> Result<NetworkStatus, String> {
         let script_path =
             tmp_dir.join(format!(".dns-sync-{}-{}.sh", std::process::id(), unique_ts));
         let sh_body = format!(
-            "#!/bin/sh\nset -e\nHOSTS_SRC=\"$1\"\ncp \"$HOSTS_SRC\" /etc/hosts\nchmod 644 /etc/hosts\nif command -v iptables >/dev/null 2>&1; then\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp}\n  iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp}\n  if command -v ip6tables >/dev/null 2>&1; then\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || true\n    ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || true\n  fi\n  touch /run/workbench-portless\nfi\n",
+            "#!/bin/sh\n\
+             set -e\n\
+             HOSTS_SRC=\"$1\"\n\
+             cp \"$HOSTS_SRC\" /etc/hosts\n\
+             chmod 644 /etc/hosts\n\
+             if command -v iptables >/dev/null 2>&1; then\n\
+               if [ -f /run/workbench-portless ]; then\n\
+                 OLD_CP=\"\"\n\
+                 OLD_CHP=\"\"\n\
+                 IFS=: read -r OLD_CP OLD_CHP < /run/workbench-portless || true\n\
+                 case \"$OLD_CP\" in\n\
+                   ''|*[!0-9]*) ;;\n\
+                   *)\n\
+                     while iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port \"$OLD_CP\" 2>/dev/null; do\n\
+                       iptables -t nat -D OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port \"$OLD_CP\"\n\
+                     done\n\
+                     if command -v ip6tables >/dev/null 2>&1; then\n\
+                       while ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port \"$OLD_CP\" 2>/dev/null; do\n\
+                         ip6tables -t nat -D OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port \"$OLD_CP\" || break\n\
+                       done\n\
+                     fi\n\
+                     ;;\n\
+                 esac\n\
+                 case \"$OLD_CHP\" in\n\
+                   ''|*[!0-9]*) ;;\n\
+                   *)\n\
+                     while iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port \"$OLD_CHP\" 2>/dev/null; do\n\
+                       iptables -t nat -D OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port \"$OLD_CHP\"\n\
+                     done\n\
+                     if command -v ip6tables >/dev/null 2>&1; then\n\
+                       while ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port \"$OLD_CHP\" 2>/dev/null; do\n\
+                         ip6tables -t nat -D OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port \"$OLD_CHP\" || break\n\
+                       done\n\
+                     fi\n\
+                     ;;\n\
+                 esac\n\
+               fi\n\
+               if [ \"{cp}\" -eq 80 ]; then\n\
+                 rm -f /run/workbench-portless\n\
+               else\n\
+                 iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 80 -j REDIRECT --to-port {cp}\n\
+                 iptables -t nat -C OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || iptables -t nat -A OUTPUT -o lo -d 127.0.0.1 -p tcp --dport 443 -j REDIRECT --to-port {chp}\n\
+                 if command -v ip6tables >/dev/null 2>&1; then\n\
+                   ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 80 -j REDIRECT --to-port {cp} 2>/dev/null || true\n\
+                   ip6tables -t nat -C OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || ip6tables -t nat -A OUTPUT -o lo -d ::1 -p tcp --dport 443 -j REDIRECT --to-port {chp} 2>/dev/null || true\n\
+                 fi\n\
+                 printf '%s:%s\\n' '{cp}' '{chp}' > /run/workbench-portless\n\
+               fi\n\
+             fi\n",
             cp = caddy_port,
             chp = caddy_https_port,
         );
@@ -3344,7 +3675,8 @@ try {{
 
 if (-not $copied) {{
     try {{
-        [System.IO.File]::WriteAllText($hostsPath, [System.IO.File]::ReadAllText($stagedPath))
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($hostsPath, [System.IO.File]::ReadAllText($stagedPath, $utf8NoBom), $utf8NoBom)
         $copied = $true
     }} catch {{}}
 }}
@@ -3372,20 +3704,23 @@ if (-not $copied) {{
             chp = caddy_https_port,
         );
 
-        fs::write(&script_path, &ps_script)
+        let ps_script_bom = format!("\u{feff}{}", ps_script);
+        fs::write(&script_path, &ps_script_bom)
             .map_err(|e| format!("Failed writing DNS setup script: {}", e))?;
         let script_str = script_path.to_string_lossy().to_string();
 
-        let runner = format!(
-            "try {{ $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', '{}') -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 1 }}",
-            script_str.replace('\'', "''")
-        );
+        let runner = "try { \
+            $argLine = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $env:WB_SYNC_SCRIPT + '\"'; \
+            $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \
+            exit $p.ExitCode \
+        } catch { exit 1 }";
 
         let mut cmd = std::process::Command::new("powershell");
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
+        cmd.env("WB_SYNC_SCRIPT", &script_str);
         let out = cmd
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &runner])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", runner])
             .output()
             .map_err(|e| format!("Failed launching UAC prompt: {}", e))?;
 
@@ -3571,28 +3906,36 @@ fi
 
 installed=0
 
+# Arch / Manjaro / EndeavourOS (must precede Fedora's `update-ca-trust` binary check)
+if [ -d /etc/ca-certificates/trust-source/anchors ]; then
+    cp "$CERT" /etc/ca-certificates/trust-source/anchors/workbench-caddy-local-ca.crt
+    chmod 644 /etc/ca-certificates/trust-source/anchors/workbench-caddy-local-ca.crt
+    (trust extract-compat 2>/dev/null || update-ca-trust extract 2>/dev/null || update-ca-trust)
+    installed=1
+# openSUSE / SLES (must precede Debian's `update-ca-certificates` binary check)
+elif [ -d /etc/pki/trust/anchors ]; then
+    cp "$CERT" /etc/pki/trust/anchors/workbench-caddy-local-ca.crt
+    chmod 644 /etc/pki/trust/anchors/workbench-caddy-local-ca.crt
+    update-ca-certificates
+    installed=1
 # Fedora / RHEL / CentOS / Rocky / AlmaLinux / Amazon Linux
-if [ -d /etc/pki/ca-trust/source/anchors ] || command -v update-ca-trust >/dev/null 2>&1; then
-    mkdir -p /etc/pki/ca-trust/source/anchors
+elif [ -d /etc/pki/ca-trust/source/anchors ]; then
     cp "$CERT" /etc/pki/ca-trust/source/anchors/workbench-caddy-local-ca.crt
     chmod 644 /etc/pki/ca-trust/source/anchors/workbench-caddy-local-ca.crt
-    (update-ca-trust extract 2>/dev/null || update-ca-trust 2>/dev/null || true)
+    (update-ca-trust extract 2>/dev/null || update-ca-trust)
     installed=1
+# Debian / Ubuntu / Pop!_OS / Mint
 elif [ -d /usr/local/share/ca-certificates ] || command -v update-ca-certificates >/dev/null 2>&1; then
     mkdir -p /usr/local/share/ca-certificates
     cp "$CERT" /usr/local/share/ca-certificates/workbench-caddy-local-ca.crt
     chmod 644 /usr/local/share/ca-certificates/workbench-caddy-local-ca.crt
-    (update-ca-certificates 2>/dev/null || true)
+    update-ca-certificates
     installed=1
-elif [ -d /etc/ca-certificates/trust-source/anchors ]; then
-    cp "$CERT" /etc/ca-certificates/trust-source/anchors/workbench-caddy-local-ca.crt
-    chmod 644 /etc/ca-certificates/trust-source/anchors/workbench-caddy-local-ca.crt
-    (update-ca-trust extract 2>/dev/null || true)
-    installed=1
-elif [ -d /etc/pki/trust/anchors ]; then
-    cp "$CERT" /etc/pki/trust/anchors/workbench-caddy-local-ca.crt
-    chmod 644 /etc/pki/trust/anchors/workbench-caddy-local-ca.crt
-    (update-ca-certificates 2>/dev/null || true)
+elif command -v update-ca-trust >/dev/null 2>&1; then
+    mkdir -p /etc/pki/ca-trust/source/anchors
+    cp "$CERT" /etc/pki/ca-trust/source/anchors/workbench-caddy-local-ca.crt
+    chmod 644 /etc/pki/ca-trust/source/anchors/workbench-caddy-local-ca.crt
+    (update-ca-trust extract 2>/dev/null || update-ca-trust)
     installed=1
 fi
 
@@ -3704,19 +4047,73 @@ fi
         if let Some(ref cert) = cert_path {
             if cert.is_file() {
                 let cert_str = cert.to_string_lossy().to_string();
-                let out = tokio::task::spawn_blocking(move || {
+                let cert_user = cert_str.clone();
+                let user_out = tokio::task::spawn_blocking(move || {
                     use std::os::windows::process::CommandExt;
                     let mut cmd = std::process::Command::new("certutil");
                     cmd.creation_flags(0x08000000);
-                    cmd.args(["-addstore", "-f", "ROOT", &cert_str]).output()
+                    cmd.args(["-user", "-addstore", "-f", "ROOT", &cert_user])
+                        .output()
                 })
                 .await
                 .map_err(|e| format!("Trust CA task failed: {}", e))?
                 .map_err(|e| format!("Failed running certutil: {}", e))?;
 
-                if out.status.success() {
-                    return Ok("Caddy local root CA added to Windows Trusted Root Certification Authorities.".to_string());
+                if user_out.status.success() {
+                    return Ok(
+                        "Caddy local root CA added to your Windows Trusted Root Certification Authorities (Current User)."
+                            .to_string(),
+                    );
                 }
+
+                let user_combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&user_out.stdout),
+                    String::from_utf8_lossy(&user_out.stderr)
+                )
+                .to_ascii_lowercase();
+                if user_combined.contains("1223")
+                    || user_combined.contains("0x800704c7")
+                    || user_combined.contains("cancel")
+                {
+                    return Err("Certificate trust prompt was cancelled.".to_string());
+                }
+
+                let cert_admin = cert_str;
+                let admin_out = tokio::task::spawn_blocking(move || {
+                    use std::os::windows::process::CommandExt;
+                    let script = "try { \
+                        $argLine = '-addstore -f ROOT \"' + $env:WB_CERT + '\"'; \
+                        $p = Start-Process -FilePath 'certutil.exe' -ArgumentList $argLine -Verb RunAs -Wait -PassThru -WindowStyle Hidden; \
+                        exit $p.ExitCode \
+                    } catch { exit 1223 }";
+                    let mut cmd = std::process::Command::new("powershell");
+                    cmd.creation_flags(0x08000000);
+                    cmd.env("WB_CERT", &cert_admin);
+                    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+                        .output()
+                })
+                .await
+                .map_err(|e| format!("Trust CA task failed: {}", e))?
+                .map_err(|e| format!("Failed launching UAC prompt for certutil: {}", e))?;
+
+                if admin_out.status.success() {
+                    return Ok(
+                        "Caddy local root CA added to Windows Trusted Root Certification Authorities."
+                            .to_string(),
+                    );
+                }
+                let stderr = String::from_utf8_lossy(&admin_out.stderr).trim().to_string();
+                return Err(if admin_out.status.code() == Some(1223) {
+                    "Administrator permission was cancelled.".to_string()
+                } else if !stderr.is_empty() {
+                    stderr
+                } else {
+                    format!(
+                        "Failed trusting Caddy root CA (exit status {}).",
+                        admin_out.status
+                    )
+                });
             }
         }
 
@@ -3916,5 +4313,39 @@ mod tests {
         assert!(combined.contains("127.0.0.1 shop.test"));
         assert!(combined.contains("::1 shop.test"));
         assert_eq!(strip_workbench_hosts_block(&combined), existing);
+    }
+
+    #[test]
+    fn patches_macos_pf_conf_safely_and_idempotently() {
+        assert!(patch_macos_pf_conf("").is_err());
+        assert!(patch_macos_pf_conf("   \n  ").is_err());
+
+        let apple_pf = "\
+scrub-anchor \"com.apple/*\"
+nat-anchor \"com.apple/*\"
+rdr-anchor \"com.apple/*\"
+dummynet-anchor \"com.apple/*\"
+anchor \"com.apple/*\"
+load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"
+";
+        let once = patch_macos_pf_conf(apple_pf).unwrap();
+        let expected_rdr = format!("rdr-anchor \"{}\"", PF_ANCHOR_NAME);
+        let expected_load = format!(
+            "load anchor \"{}\" from \"{}\"",
+            PF_ANCHOR_NAME, PF_ANCHOR_PATH
+        );
+        assert!(once.contains(&format!("rdr-anchor \"com.apple/*\"\n{}\n", expected_rdr)));
+        assert!(once.ends_with(&format!("{}\n", expected_load)));
+
+        // Re-patching must remain idempotent
+        let twice = patch_macos_pf_conf(&once).unwrap();
+        assert_eq!(twice, once);
+
+        // No existing rdr-anchor: must insert BEFORE filter rules (`block all`)
+        let filter_only = "set block-policy return\nblock all\n";
+        let patched_filter = patch_macos_pf_conf(filter_only).unwrap();
+        let rdr_idx = patched_filter.find(&expected_rdr).unwrap();
+        let block_idx = patched_filter.find("block all").unwrap();
+        assert!(rdr_idx < block_idx);
     }
 }

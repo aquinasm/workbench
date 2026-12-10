@@ -8,11 +8,19 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use tar::Archive;
 
+#[derive(Debug, Default, Deserialize)]
+struct BrewFormulaVariation {
+    #[serde(default)]
+    dependencies: Option<Vec<String>>,
+}
+
 #[derive(Debug, Deserialize)]
 struct BrewFormulaApi {
     name: String,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(default)]
+    variations: HashMap<String, BrewFormulaVariation>,
     bottle: Option<BrewBottleWrapper>,
 }
 
@@ -95,63 +103,174 @@ pub async fn resolve_static_php_url(
     ))
 }
 
-/// Pure-Rust fallback for Windows PHP archives (checks both `/releases/` and `/releases/archives/`).
-pub async fn resolve_windows_php_url(client: &reqwest::Client, primary_url: &str) -> String {
-    if let Ok(resp) = client.head(primary_url).send().await {
-        if resp.status().is_success() {
-            return primary_url.to_string();
+fn windows_php_url_candidates(primary_url: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |u: String| {
+        if !u.is_empty() && !candidates.contains(&u) {
+            candidates.push(u);
         }
-    }
-    let alt = if primary_url.contains("/releases/archives/") {
-        primary_url.replace("/releases/archives/", "/releases/")
-    } else {
-        primary_url.replace("/releases/", "/releases/archives/")
     };
-    if let Ok(resp) = client.head(&alt).send().await {
-        if resp.status().is_success() {
-            return alt;
+    let swap_archive = |u: &str| -> String {
+        if u.contains("/releases/archives/") {
+            u.replace("/releases/archives/", "/releases/")
+        } else if u.contains("/releases/") {
+            u.replace("/releases/", "/releases/archives/")
+        } else {
+            u.to_string()
+        }
+    };
+
+    push_unique(primary_url.to_string());
+    push_unique(swap_archive(primary_url));
+
+    let alt_toolset = if primary_url.contains("-vs17-") {
+        Some(primary_url.replace("-vs17-", "-vs16-"))
+    } else if primary_url.contains("-vs16-") {
+        Some(primary_url.replace("-vs16-", "-vs17-"))
+    } else {
+        None
+    };
+    if let Some(alt) = alt_toolset {
+        push_unique(alt.clone());
+        push_unique(swap_archive(&alt));
+    }
+
+    candidates
+}
+
+/// Pure-Rust fallback for Windows PHP archives (checks `/releases/`, `/releases/archives/`, and vs16/vs17 toolsets).
+pub async fn resolve_windows_php_url(client: &reqwest::Client, primary_url: &str) -> String {
+    for candidate in windows_php_url_candidates(primary_url) {
+        if let Ok(resp) = client.head(&candidate).send().await {
+            if resp.status().is_success() {
+                return candidate;
+            }
         }
     }
     primary_url.to_string()
 }
 
-fn select_bottle_file(
+const MACOS_ARM64_TAGS: &[(u32, &str)] = &[
+    (27, "arm64_golden_gate"),
+    (26, "arm64_tahoe"),
+    (15, "arm64_sequoia"),
+    (14, "arm64_sonoma"),
+    (13, "arm64_ventura"),
+    (12, "arm64_monterey"),
+];
+
+#[cfg(target_os = "macos")]
+fn detect_macos_major_version() -> Option<u32> {
+    static MACOS_MAJOR: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MACOS_MAJOR.get_or_init(|| {
+        let out = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+    })
+}
+
+fn select_bottle_file_for_macos_major(
     files: &HashMap<String, BrewBottleFile>,
     platform_key: &str,
-) -> Option<BrewBottleFile> {
+    macos_major: Option<u32>,
+) -> Option<(String, BrewBottleFile)> {
     match platform_key {
         "macos-aarch64" => {
-            for tag in [
-                "arm64_golden_gate",
-                "arm64_tahoe",
-                "arm64_sequoia",
-                "arm64_sonoma",
-                "arm64_ventura",
-                "arm64_monterey",
-                "all",
-            ] {
-                if let Some(f) = files.get(tag) {
-                    return Some(f.clone());
+            if let Some(host) = macos_major {
+                for &(ver, tag) in MACOS_ARM64_TAGS {
+                    if ver <= host {
+                        if let Some(f) = files.get(tag) {
+                            return Some((tag.to_string(), f.clone()));
+                        }
+                    }
+                }
+                if let Some(f) = files.get("all") {
+                    return Some(("all".to_string(), f.clone()));
+                }
+                for &(ver, tag) in MACOS_ARM64_TAGS.iter().rev() {
+                    if ver > host {
+                        if let Some(f) = files.get(tag) {
+                            return Some((tag.to_string(), f.clone()));
+                        }
+                    }
+                }
+            } else {
+                for tag in [
+                    "arm64_sequoia",
+                    "arm64_sonoma",
+                    "arm64_ventura",
+                    "arm64_monterey",
+                    "arm64_tahoe",
+                    "arm64_golden_gate",
+                    "all",
+                ] {
+                    if let Some(f) = files.get(tag) {
+                        return Some((tag.to_string(), f.clone()));
+                    }
                 }
             }
             files
                 .iter()
                 .find(|(k, _)| k.starts_with("arm64_"))
-                .map(|(_, v)| v.clone())
+                .map(|(k, v)| (k.clone(), v.clone()))
         }
         "linux-x86_64" => {
             for tag in ["x86_64_linux", "all"] {
                 if let Some(f) = files.get(tag) {
-                    return Some(f.clone());
+                    return Some((tag.to_string(), f.clone()));
                 }
             }
             files
                 .iter()
                 .find(|(k, _)| k.ends_with("_linux"))
-                .map(|(_, v)| v.clone())
+                .map(|(k, v)| (k.clone(), v.clone()))
         }
         _ => None,
     }
+}
+
+fn select_bottle_file(
+    files: &HashMap<String, BrewBottleFile>,
+    platform_key: &str,
+) -> Option<(String, BrewBottleFile)> {
+    #[cfg(target_os = "macos")]
+    let macos_major = detect_macos_major_version();
+    #[cfg(not(target_os = "macos"))]
+    let macos_major = None;
+    select_bottle_file_for_macos_major(files, platform_key, macos_major)
+}
+
+fn effective_formula_dependencies<'a>(
+    meta: &'a BrewFormulaApi,
+    selected_tag: &str,
+    platform_key: &str,
+) -> &'a [String] {
+    if let Some(deps) = meta
+        .variations
+        .get(selected_tag)
+        .and_then(|v| v.dependencies.as_deref())
+    {
+        return deps;
+    }
+    if selected_tag == "all" && platform_key == "linux-x86_64" {
+        if let Some(deps) = meta
+            .variations
+            .get("x86_64_linux")
+            .and_then(|v| v.dependencies.as_deref())
+        {
+            return deps;
+        }
+    }
+    &meta.dependencies
 }
 
 fn formula_name_from_api_url(url: &str) -> String {
@@ -210,7 +329,7 @@ async fn resolve_bottle_tree(
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(root_name);
 
-    let mut meta_map: HashMap<String, (Vec<String>, BrewBottleFile)> = HashMap::new();
+    let mut meta_map: HashMap<String, BrewBottleFile> = HashMap::new();
 
     while let Some(curr) = queue.pop_front() {
         if !visited.insert(curr.clone()) {
@@ -222,26 +341,26 @@ async fn resolve_bottle_tree(
             .and_then(|b| b.stable)
             .map(|s| s.files)
             .ok_or_else(|| format!("No prebuilt bottle table found for {}", meta.name))?;
-        let bottle = select_bottle_file(&files, platform_key).ok_or_else(|| {
+        let (selected_tag, bottle) = select_bottle_file(&files, platform_key).ok_or_else(|| {
             format!(
                 "No prebuilt {} binary bottle available for {}",
                 meta.name, platform_key
             )
         })?;
-        for dep in &meta.dependencies {
+        for dep in effective_formula_dependencies(&meta, &selected_tag, platform_key) {
             if !visited.contains(dep) {
                 queue.push_back(dep.clone());
             }
         }
         order.push(curr.clone());
-        meta_map.insert(curr, (meta.dependencies, bottle));
+        meta_map.insert(curr, bottle);
     }
 
     // Reverse BFS queue so leaf dependencies unpack first and the root formula unpacks last
     order.reverse();
     let mut result = Vec::with_capacity(order.len());
     for name in order {
-        if let Some((_, bottle)) = meta_map.remove(&name) {
+        if let Some(bottle) = meta_map.remove(&name) {
             result.push((name, bottle));
         }
     }
@@ -392,7 +511,15 @@ fn unpack_bottle_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> 
         if out_path.exists() && !entry_type.is_dir() {
             let _ = fs::remove_file(&out_path);
         }
-        let _ = entry.unpack(&out_path);
+        if entry_type.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Failed creating dir {}: {}", out_path.display(), e))?;
+            let _ = entry.unpack(&out_path);
+        } else {
+            entry
+                .unpack(&out_path)
+                .map_err(|e| format!("Failed unpacking {}: {}", out_path.display(), e))?;
+        }
     }
     Ok(())
 }
@@ -465,11 +592,26 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(),
         }
     }
 
-    // 2. On macOS, patch Mach-O load commands referencing @@HOMEBREW_ or /opt/homebrew/ to point to final_dir/lib/...
+    // 2. On macOS, patch Mach-O load commands and LC_RPATH entries referencing Homebrew or @rpath to point to final_dir/lib/...
     #[cfg(target_os = "macos")]
     {
+        use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
+
+        fn is_macho_file(path: &Path) -> bool {
+            let mut magic = [0u8; 4];
+            let Ok(mut f) = File::open(path) else {
+                return false;
+            };
+            if f.read_exact(&mut magic).is_err() {
+                return false;
+            }
+            matches!(
+                u32::from_be_bytes(magic),
+                0xfeed_face | 0xcefa_edfe | 0xfeed_facf | 0xcffa_edfe | 0xcafe_babe | 0xbeba_feca
+            )
+        }
 
         let has_clt = Command::new("xcode-select")
             .arg("-p")
@@ -485,6 +627,7 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(),
 
         let extract_lib_dir = extract_dir.join("lib");
         let final_lib_dir = final_dir.join("lib");
+        let final_lib_str = final_lib_dir.to_string_lossy().to_string();
 
         // Index all dylib/so filenames under extract_dir/lib so nested libraries resolve to their exact final path
         let mut lib_index: HashMap<String, PathBuf> = HashMap::new();
@@ -515,7 +658,7 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(),
             }
             for entry in jwalk::WalkDir::new(&dir).max_depth(4).into_iter().flatten() {
                 let path = entry.path();
-                if !path.is_file() || entry.path_is_symlink() {
+                if !path.is_file() || entry.path_is_symlink() || !is_macho_file(&path) {
                     continue;
                 }
                 let Ok(out) = Command::new("otool").arg("-L").arg(&path).output() else {
@@ -533,27 +676,84 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(),
                         .next()
                         .unwrap_or("")
                         .trim();
-                    if dep.starts_with("@@HOMEBREW_") || dep.starts_with("/opt/homebrew/") {
+                    let rewrite_brew = dep.starts_with("@@HOMEBREW_")
+                        || dep.starts_with("/opt/homebrew/")
+                        || dep.starts_with("/usr/local/opt/")
+                        || dep.starts_with("/usr/local/Cellar/");
+                    let rewrite_rpath = dep.starts_with("@rpath/");
+                    if rewrite_brew || rewrite_rpath {
                         if let Some(leaf) = dep.rsplit('/').next() {
-                            let resolved = if extract_lib_dir.join(leaf).exists() {
-                                final_lib_dir.join(leaf).to_string_lossy().to_string()
+                            let resolved_opt = if extract_lib_dir.join(leaf).exists() {
+                                Some(final_lib_dir.join(leaf).to_string_lossy().to_string())
                             } else if let Some(indexed) = lib_index.get(leaf) {
-                                indexed.to_string_lossy().to_string()
+                                Some(indexed.to_string_lossy().to_string())
+                            } else if rewrite_brew {
+                                Some(final_lib_dir.join(leaf).to_string_lossy().to_string())
                             } else {
-                                final_lib_dir.join(leaf).to_string_lossy().to_string()
+                                None
                             };
-                            changes.push((dep.to_string(), resolved));
+                            if let Some(resolved) = resolved_opt {
+                                if resolved != dep && !changes.iter().any(|(old, _)| old == dep) {
+                                    changes.push((dep.to_string(), resolved));
+                                }
+                            }
                         }
                     }
                 }
+
+                let mut rpath_ops: Vec<(&'static str, Vec<String>)> = Vec::new();
+                if let Ok(rpath_out) = Command::new("otool").arg("-l").arg(&path).output() {
+                    if rpath_out.status.success() {
+                        let rpath_text = String::from_utf8_lossy(&rpath_out.stdout);
+                        let mut existing_rpaths: Vec<String> = Vec::new();
+                        let mut in_rpath_cmd = false;
+                        for line in rpath_text.lines() {
+                            let trimmed = line.trim();
+                            if trimmed.starts_with("cmd ") {
+                                in_rpath_cmd = trimmed == "cmd LC_RPATH";
+                            } else if in_rpath_cmd && trimmed.starts_with("path ") {
+                                let val = trimmed
+                                    .trim_start_matches("path ")
+                                    .split(" (offset ")
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if !val.is_empty() {
+                                    existing_rpaths.push(val);
+                                }
+                                in_rpath_cmd = false;
+                            }
+                        }
+                        let mut has_final_rpath =
+                            existing_rpaths.iter().any(|r| r == &final_lib_str);
+                        let mut seen_old: HashSet<String> = HashSet::new();
+                        for old in existing_rpaths {
+                            let needs_rewrite = old.starts_with("@@HOMEBREW_")
+                                || old.starts_with("/opt/homebrew/")
+                                || old.starts_with("/usr/local/opt/")
+                                || old.starts_with("/usr/local/Cellar/");
+                            if needs_rewrite && old != final_lib_str && seen_old.insert(old.clone())
+                            {
+                                if has_final_rpath {
+                                    rpath_ops.push(("-delete_rpath", vec![old]));
+                                } else {
+                                    rpath_ops.push(("-rpath", vec![old, final_lib_str.clone()]));
+                                    has_final_rpath = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let is_dylib = matches!(
                     path.extension().and_then(|e| e.to_str()),
                     Some("dylib") | Some("so")
                 );
-                if !changes.is_empty() || is_dylib {
-                    if let Ok(meta) = path.metadata() {
-                        let orig_mode = meta.permissions().mode();
-                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig_mode | 0o200));
+                if !changes.is_empty() || !rpath_ops.is_empty() || is_dylib {
+                    let orig_mode = path.metadata().ok().map(|m| m.permissions().mode());
+                    if let Some(mode) = orig_mode {
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o200));
                     }
                     let mut cmd = Command::new("install_name_tool");
                     if is_dylib {
@@ -564,75 +764,226 @@ fn relocate_extracted_prefix(extract_dir: &Path, final_dir: &Path) -> Result<(),
                     for (old, new) in &changes {
                         cmd.arg("-change").arg(old).arg(new);
                     }
+                    for (flag, args) in &rpath_ops {
+                        cmd.arg(flag);
+                        for a in args {
+                            cmd.arg(a);
+                        }
+                    }
                     cmd.arg(&path);
-                    let _ = cmd.output();
-                    let _ = Command::new("codesign")
+                    let int_out = cmd.output().map_err(|e| {
+                        format!(
+                            "Failed running install_name_tool on {}: {}",
+                            path.display(),
+                            e
+                        )
+                    })?;
+                    if !int_out.status.success() {
+                        if let Some(mode) = orig_mode {
+                            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                        }
+                        return Err(format!(
+                            "install_name_tool failed for {}: {}",
+                            path.display(),
+                            String::from_utf8_lossy(&int_out.stderr).trim()
+                        ));
+                    }
+                    let sign_out = Command::new("codesign")
                         .args(["--force", "--sign", "-"])
                         .arg(&path)
-                        .output();
+                        .output()
+                        .map_err(|e| {
+                            format!("Failed running codesign on {}: {}", path.display(), e)
+                        })?;
+                    if let Some(mode) = orig_mode {
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                    }
+                    if !sign_out.status.success() {
+                        return Err(format!(
+                            "codesign failed for {}: {}",
+                            path.display(),
+                            String::from_utf8_lossy(&sign_out.stderr).trim()
+                        ));
+                    }
                 }
             }
         }
     }
 
-    // 3. On Linux, patch ELF RPATH & dynamic linker for Homebrew Linux bottles when patchelf is installed
+    // 3. On Linux, patch ELF RPATH & dynamic linker for Homebrew Linux bottles using patchelf
     #[cfg(target_os = "linux")]
     {
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
+        fn detect_linux_dynamic_linker() -> Option<String> {
+            if let Ok(out) = Command::new("patchelf")
+                .args(["--print-interpreter", "/proc/self/exe"])
+                .output()
+            {
+                if out.status.success() {
+                    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !p.is_empty() && Path::new(&p).exists() {
+                        return Some(p);
+                    }
+                }
+            }
+            for candidate in [
+                "/lib64/ld-linux-x86-64.so.2",
+                "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                "/usr/lib64/ld-linux-x86-64.so.2",
+                "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            ] {
+                if Path::new(candidate).exists() {
+                    return Some(candidate.to_string());
+                }
+            }
+            None
+        }
+
         let has_patchelf = Command::new("patchelf")
             .arg("--version")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        if has_patchelf {
-            let final_lib_dir = final_dir.join("lib");
-            let rpath = final_lib_dir.to_string_lossy().to_string();
-            for sub in ["bin", "sbin", "lib", "libexec"] {
-                let dir = extract_dir.join(sub);
-                if !dir.is_dir() {
-                    continue;
-                }
-                for entry in jwalk::WalkDir::new(&dir).max_depth(4).into_iter().flatten() {
-                    let path = entry.path();
-                    if !path.is_file() || entry.path_is_symlink() {
+        if !has_patchelf {
+            return Err(
+                "`patchelf` is required on Linux to relocate prebuilt binaries. Install it via your package manager (e.g. `sudo apt install patchelf`, `sudo dnf install patchelf`, or `sudo pacman -S patchelf`) and retry."
+                    .to_string(),
+            );
+        }
+
+        let detected_linker = detect_linux_dynamic_linker();
+        let mut rpath_parts: Vec<String> = vec![final_dir.join("lib").to_string_lossy().to_string()];
+        if extract_dir.join("lib64").is_dir() {
+            rpath_parts.push(final_dir.join("lib64").to_string_lossy().to_string());
+        }
+        let extract_lib = extract_dir.join("lib");
+        if extract_lib.is_dir() {
+            if let Ok(entries) = fs::read_dir(&extract_lib) {
+                for entry in entries.flatten() {
+                    let sub_path = entry.path();
+                    if !sub_path.is_dir() {
                         continue;
                     }
-                    let mut magic = [0u8; 4];
-                    let is_elf = fs::File::open(&path)
-                        .and_then(|mut f| f.read_exact(&mut magic))
-                        .is_ok()
-                        && magic == [0x7f, b'E', b'L', b'F'];
-                    if !is_elf {
-                        continue;
-                    }
-                    if let Ok(meta) = path.metadata() {
-                        let orig_mode = meta.permissions().mode();
-                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(orig_mode | 0o200));
-                    }
-                    let _ = Command::new("patchelf")
-                        .args(["--force-rpath", "--set-rpath", &rpath])
-                        .arg(&path)
-                        .output();
-                    if let Ok(interp_out) = Command::new("patchelf")
-                        .arg("--print-interpreter")
-                        .arg(&path)
-                        .output()
-                    {
-                        if interp_out.status.success() {
-                            let interp = String::from_utf8_lossy(&interp_out.stdout);
-                            if interp.contains("@@HOMEBREW_") || interp.contains("linuxbrew") {
-                                if Path::new("/lib64/ld-linux-x86-64.so.2").exists() {
-                                    let _ = Command::new("patchelf")
-                                        .args(["--set-interpreter", "/lib64/ld-linux-x86-64.so.2"])
-                                        .arg(&path)
-                                        .output();
-                                }
+                    let has_so = fs::read_dir(&sub_path).ok().is_some_and(|mut it| {
+                        it.any(|f| {
+                            f.ok().is_some_and(|fe| {
+                                let n = fe.file_name().to_string_lossy().to_string();
+                                n.ends_with(".so") || n.contains(".so.")
+                            })
+                        })
+                    });
+                    if has_so {
+                        if let Ok(rel) = sub_path.strip_prefix(extract_dir) {
+                            let p = final_dir.join(rel).to_string_lossy().to_string();
+                            if !rpath_parts.contains(&p) {
+                                rpath_parts.push(p);
                             }
                         }
                     }
+                }
+            }
+        }
+        let rpath = rpath_parts.join(":");
+
+        for sub in ["bin", "sbin", "lib", "libexec"] {
+            let dir = extract_dir.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in jwalk::WalkDir::new(&dir).max_depth(4).into_iter().flatten() {
+                let path = entry.path();
+                if !path.is_file() || entry.path_is_symlink() {
+                    continue;
+                }
+                let mut hdr = [0u8; 18];
+                let is_elf_exec_or_dyn = fs::File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut hdr))
+                    .is_ok()
+                    && hdr[..4] == [0x7f, b'E', b'L', b'F']
+                    && matches!(u16::from_le_bytes([hdr[16], hdr[17]]), 2 | 3);
+                if !is_elf_exec_or_dyn {
+                    continue;
+                }
+                let orig_mode = path.metadata().ok().map(|m| m.permissions().mode());
+                if let Some(mode) = orig_mode {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o200));
+                }
+                let rpath_res = Command::new("patchelf")
+                    .args(["--force-rpath", "--set-rpath", &rpath])
+                    .arg(&path)
+                    .output()
+                    .map_err(|e| format!("Failed running patchelf on {}: {}", path.display(), e))?;
+                if !rpath_res.status.success() {
+                    let err_txt = String::from_utf8_lossy(&rpath_res.stderr);
+                    let lower = err_txt.to_ascii_lowercase();
+                    if !lower.contains("cannot find section '.dynamic'")
+                        && !lower.contains("not a dynamic executable")
+                    {
+                        if let Some(mode) = orig_mode {
+                            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                        }
+                        return Err(format!(
+                            "patchelf --set-rpath failed for {}: {}",
+                            path.display(),
+                            err_txt.trim()
+                        ));
+                    }
+                }
+                if let Ok(interp_out) = Command::new("patchelf")
+                    .arg("--print-interpreter")
+                    .arg(&path)
+                    .output()
+                {
+                    if interp_out.status.success() {
+                        let interp = String::from_utf8_lossy(&interp_out.stdout);
+                        if interp.contains("@@HOMEBREW_")
+                            || interp.contains("linuxbrew")
+                            || interp.contains("/home/linuxbrew")
+                        {
+                            let Some(ref linker) = detected_linker else {
+                                if let Some(mode) = orig_mode {
+                                    let _ = fs::set_permissions(
+                                        &path,
+                                        fs::Permissions::from_mode(mode),
+                                    );
+                                }
+                                return Err(format!(
+                                    "Could not detect host Linux dynamic linker (ld-linux-x86-64.so.2) to relocate {}.",
+                                    path.display()
+                                ));
+                            };
+                            let interp_set = Command::new("patchelf")
+                                .args(["--set-interpreter", linker])
+                                .arg(&path)
+                                .output()
+                                .map_err(|e| {
+                                    format!(
+                                        "Failed running patchelf --set-interpreter on {}: {}",
+                                        path.display(),
+                                        e
+                                    )
+                                })?;
+                            if !interp_set.status.success() {
+                                if let Some(mode) = orig_mode {
+                                    let _ = fs::set_permissions(
+                                        &path,
+                                        fs::Permissions::from_mode(mode),
+                                    );
+                                }
+                                return Err(format!(
+                                    "patchelf --set-interpreter failed for {}: {}",
+                                    path.display(),
+                                    String::from_utf8_lossy(&interp_set.stderr).trim()
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(mode) = orig_mode {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
                 }
             }
         }
@@ -892,5 +1243,91 @@ mod tests {
             fs::read_to_string(dest.join("libexec/git-core/git-upload-pack")).unwrap(),
             "#!/bin/sh\necho git\n"
         );
+    }
+
+    #[test]
+    fn selects_compatible_macos_bottle_for_host_version() {
+        let mk = |tag: &str| BrewBottleFile {
+            url: format!("https://ghcr.io/v2/homebrew/core/php/blobs/sha256:{}", tag),
+            sha256: "0".repeat(64),
+        };
+        let files = HashMap::from([
+            ("arm64_tahoe".to_string(), mk("tahoe")),
+            ("arm64_sequoia".to_string(), mk("sequoia")),
+            ("arm64_sonoma".to_string(), mk("sonoma")),
+            ("arm64_monterey".to_string(), mk("monterey")),
+            ("x86_64_linux".to_string(), mk("linux")),
+        ]);
+
+        assert_eq!(
+            select_bottle_file_for_macos_major(&files, "macos-aarch64", Some(14))
+                .map(|(t, _)| t),
+            Some("arm64_sonoma".to_string())
+        );
+        assert_eq!(
+            select_bottle_file_for_macos_major(&files, "macos-aarch64", Some(13))
+                .map(|(t, _)| t),
+            Some("arm64_monterey".to_string())
+        );
+        assert_eq!(
+            select_bottle_file_for_macos_major(&files, "macos-aarch64", Some(15))
+                .map(|(t, _)| t),
+            Some("arm64_sequoia".to_string())
+        );
+        // Only newer bottles available: falls back to closest newer tag (arm64_monterey=12 before 13/14)
+        let newer_only = HashMap::from([
+            ("arm64_tahoe".to_string(), mk("tahoe")),
+            ("arm64_sonoma".to_string(), mk("sonoma")),
+        ]);
+        assert_eq!(
+            select_bottle_file_for_macos_major(&newer_only, "macos-aarch64", Some(13))
+                .map(|(t, _)| t),
+            Some("arm64_sonoma".to_string())
+        );
+    }
+
+    #[test]
+    fn uses_variation_dependencies_for_linux_bottles() {
+        let json = r#"{
+            "name": "php",
+            "dependencies": ["openssl@3"],
+            "variations": {
+                "x86_64_linux": {
+                    "dependencies": ["openssl@3", "zlib", "libxml2"]
+                }
+            }
+        }"#;
+        let meta: BrewFormulaApi = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            effective_formula_dependencies(&meta, "x86_64_linux", "linux-x86_64"),
+            &["openssl@3".to_string(), "zlib".to_string(), "libxml2".to_string()]
+        );
+        assert_eq!(
+            effective_formula_dependencies(&meta, "all", "linux-x86_64"),
+            &["openssl@3".to_string(), "zlib".to_string(), "libxml2".to_string()]
+        );
+        assert_eq!(
+            effective_formula_dependencies(&meta, "arm64_sonoma", "macos-aarch64"),
+            &["openssl@3".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_php_url_candidates_include_vs16_and_archives() {
+        let candidates = windows_php_url_candidates(
+            "https://windows.php.net/downloads/releases/php-8.3.32-nts-Win32-vs17-x64.zip",
+        );
+        assert!(candidates.contains(
+            &"https://windows.php.net/downloads/releases/archives/php-8.3.32-nts-Win32-vs17-x64.zip"
+                .to_string()
+        ));
+        assert!(candidates.contains(
+            &"https://windows.php.net/downloads/releases/php-8.3.32-nts-Win32-vs16-x64.zip"
+                .to_string()
+        ));
+        assert!(candidates.contains(
+            &"https://windows.php.net/downloads/releases/archives/php-8.3.32-nts-Win32-vs16-x64.zip"
+                .to_string()
+        ));
     }
 }

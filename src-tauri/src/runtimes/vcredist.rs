@@ -30,7 +30,21 @@ pub struct VcRedistStatus {
 /// - `"14.29.30133.0 built by: vcwrkspc"` -> `Some("14.29.30133")`
 /// - `"14, 44, 35211, 0"` -> `Some("14.44.35211")`
 pub fn parse_vc_version(raw: &str) -> Option<String> {
-    let normalized = raw.replace(',', ".");
+    let mut normalized = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ',' {
+            while normalized.ends_with([' ', '\t']) {
+                normalized.pop();
+            }
+            normalized.push('.');
+            while chars.peek().is_some_and(|n| *n == ' ' || *n == '\t') {
+                chars.next();
+            }
+        } else {
+            normalized.push(c);
+        }
+    }
     for token in normalized.split_whitespace() {
         let cleaned = token
             .trim()
@@ -84,12 +98,15 @@ fn probe_windows_vcruntime_version() -> Option<String> {
     if dll_path.is_file() {
         let mut ps = Command::new("powershell");
         ps.creation_flags(0x08000000);
-        let script = format!(
-            "(Get-Item -LiteralPath '{}').VersionInfo.FileVersion",
-            dll_path.to_string_lossy().replace('\'', "''")
-        );
+        ps.env("WB_VC_DLL", &dll_path);
         if let Ok(out) = ps
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "(Get-Item -LiteralPath $env:WB_VC_DLL).VersionInfo.FileVersion",
+            ])
             .output()
         {
             if out.status.success() {
@@ -204,24 +221,21 @@ pub async fn install_vc_redist() -> Result<VcRedistStatus, String> {
         }
         drop(file);
 
-        let exe_escaped = installer_path.to_string_lossy().replace('\'', "''");
-        let ps_runner = format!(
-            "$exe = '{exe}'; \
+        let ps_runner = "$exe = $env:WB_VC_EXE; \
              $sig = Get-AuthenticodeSignature -FilePath $exe; \
-             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {{ exit 91 }}; \
-             try {{ \
+             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { exit 91 }; \
+             try { \
                $p = Start-Process -FilePath $exe -ArgumentList @('/install', '/passive', '/norestart') -Verb RunAs -Wait -PassThru; \
                exit $p.ExitCode \
-             }} catch {{ exit 1223 }}",
-            exe = exe_escaped
-        );
+             } catch { exit 1223 }";
 
         let installer_for_cleanup = installer_path.clone();
         let exit_code = tokio::task::spawn_blocking(move || -> Result<i32, String> {
             let mut cmd = Command::new("powershell");
             cmd.creation_flags(0x08000000);
+            cmd.env("WB_VC_EXE", &installer_for_cleanup);
             let out = cmd
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_runner])
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_runner])
                 .output()
                 .map_err(|e| format!("Failed launching VC++ Redistributable installer: {}", e))?;
             let _ = fs::remove_file(&installer_for_cleanup);
@@ -269,6 +283,18 @@ mod tests {
         );
         assert_eq!(
             parse_vc_version("    Version    REG_SZ    v14.44.35211.00"),
+            Some("14.44.35211".to_string())
+        );
+        assert_eq!(
+            parse_vc_version("14, 44, 35211, 0"),
+            Some("14.44.35211".to_string())
+        );
+        assert_eq!(
+            parse_vc_version("14,44,35211,0"),
+            Some("14.44.35211".to_string())
+        );
+        assert_eq!(
+            parse_vc_version("14 , 44 , 35211 , 0"),
             Some("14.44.35211".to_string())
         );
         assert_eq!(parse_vc_version("not a version"), None);

@@ -16,14 +16,176 @@ pub mod telemetry;
 pub mod tray;
 
 use services::{stop_all_services, ServiceSupervisor, SharedSupervisor};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
 use telemetry::{SharedTelemetry, TelemetryState};
 use tokio::sync::Mutex;
 
+struct InstanceGuard {
+    listener: std::net::TcpListener,
+    lock_path: PathBuf,
+    nonce: String,
+}
+
+enum InstanceAcquire {
+    Primary(InstanceGuard),
+    SecondarySignaled,
+    FallbackRun,
+}
+
+fn try_signal_existing_instance(lock_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let mut lines = raw.lines();
+    let Some(port) = lines.next().and_then(|s| s.trim().parse::<u16>().ok()) else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let Some(nonce) = lines.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    use std::io::{BufRead, BufReader, Write};
+    if stream
+        .write_all(format!("SHOW {}\n", nonce).as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let _ = stream.flush();
+    let mut resp = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut resp).is_ok() && resp.trim() == "OK"
+}
+
+fn try_acquire_instance_at(lock_path: &Path) -> InstanceAcquire {
+    if try_signal_existing_instance(lock_path) {
+        return InstanceAcquire::SecondarySignaled;
+    }
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+        return InstanceAcquire::FallbackRun;
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return InstanceAcquire::FallbackRun;
+    };
+    let port = local_addr.port();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(pid.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(port.to_le_bytes());
+    let nonce: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let name = lock_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(".instance.lock");
+    let tmp_path = lock_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{}.{}.{}.tmp", name, pid, nanos));
+    let _ = std::fs::remove_file(&tmp_path);
+    let content = format!("{}\n{}\n{}\n", port, nonce, pid);
+    let write_ok = {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .and_then(|mut f| f.write_all(content.as_bytes()))
+                .is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp_path, content.as_bytes()).is_ok()
+        }
+    };
+    if !write_ok || std::fs::rename(&tmp_path, lock_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return InstanceAcquire::FallbackRun;
+    }
+
+    InstanceAcquire::Primary(InstanceGuard {
+        listener,
+        lock_path: lock_path.to_path_buf(),
+        nonce,
+    })
+}
+
+fn cleanup_instance_lock(lock_path: &Path, nonce: &str) {
+    if let Ok(raw) = std::fs::read_to_string(lock_path) {
+        if raw.lines().nth(1).map(str::trim) == Some(nonce) {
+            let _ = std::fs::remove_file(lock_path);
+        }
+    }
+}
+
+fn spawn_instance_listener(
+    listener: std::net::TcpListener,
+    nonce: String,
+    app_handle: tauri::AppHandle,
+) {
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let expected = format!("SHOW {}", nonce);
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+            let Ok(mut write_stream) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(stream.take(256));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() && line.trim() == expected {
+                let ah = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || tray::show_main_window(&ah));
+                let _ = write_stream.write_all(b"OK\n");
+                let _ = write_stream.flush();
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = config::ensure_layout();
+    let lock_path = config::workbench_home().join("data").join(".instance.lock");
+    let (instance_listener, instance_cleanup) = match try_acquire_instance_at(&lock_path) {
+        InstanceAcquire::SecondarySignaled => return,
+        InstanceAcquire::Primary(guard) => (
+            Some((guard.listener, guard.nonce.clone())),
+            Some((guard.lock_path, guard.nonce)),
+        ),
+        InstanceAcquire::FallbackRun => (None, None),
+    };
     let supervisor: SharedSupervisor = Arc::new(Mutex::new(ServiceSupervisor::default()));
     let telemetry: SharedTelemetry = Arc::new(Mutex::new(TelemetryState::default()));
     let sup_for_exit = Arc::clone(&supervisor);
@@ -34,7 +196,10 @@ pub fn run() {
         .manage(share::ShareManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some((listener, nonce)) = instance_listener {
+                spawn_instance_listener(listener, nonce, app.handle().clone());
+            }
             share::kill_orphans();
             databases::cleanup_stale_temp_defaults();
             dns::spawn_local_test_dns();
@@ -160,9 +325,65 @@ pub fn run() {
         RunEvent::Exit => {
             shares_for_exit.stop_all(app_handle);
             tauri::async_runtime::block_on(stop_all_services(&sup_for_exit));
+            if let Some((ref lock_path, ref nonce)) = instance_cleanup {
+                cleanup_instance_lock(lock_path, nonce);
+            }
         }
         _ => {
             let _ = app_handle;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn single_instance_lock_signals_live_owner_and_recovers_stale_lock() {
+        let tmp = tempdir().unwrap();
+        let lock_path = tmp.path().join(".instance.lock");
+
+        let guard = match try_acquire_instance_at(&lock_path) {
+            InstanceAcquire::Primary(g) => g,
+            _ => panic!("expected primary instance acquisition"),
+        };
+        assert!(lock_path.is_file());
+
+        let expected = format!("SHOW {}", guard.nonce);
+        let listener = guard.listener;
+        let handle = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), expected);
+            writer.write_all(b"OK\n").unwrap();
+            writer.flush().unwrap();
+        });
+
+        assert!(matches!(
+            try_acquire_instance_at(&lock_path),
+            InstanceAcquire::SecondarySignaled
+        ));
+        handle.join().unwrap();
+
+        // Wrong nonce must not remove another instance's lock
+        cleanup_instance_lock(&lock_path, "different-nonce");
+        assert!(lock_path.is_file());
+
+        // Matching nonce removes the lock cleanly
+        cleanup_instance_lock(&lock_path, &guard.nonce);
+        assert!(!lock_path.exists());
+
+        // Stale lock file pointing to an unreachable port must be replaced cleanly
+        std::fs::write(&lock_path, "1\nstale-nonce\n999999\n").unwrap();
+        assert!(matches!(
+            try_acquire_instance_at(&lock_path),
+            InstanceAcquire::Primary(_)
+        ));
+    }
 }

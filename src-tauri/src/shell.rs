@@ -41,9 +41,10 @@ fn detect_shell_profile() -> (String, PathBuf) {
 
     #[cfg(target_os = "windows")]
     {
+        let docs = dirs::document_dir().unwrap_or_else(|| home.join("Documents"));
         return (
             "Windows User PATH + PowerShell".to_string(),
-            home.join("Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"),
+            docs.join("WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"),
         );
     }
 
@@ -129,6 +130,26 @@ pub fn remove_from_windows_path(path_value: &str, target_dir: &str) -> (String, 
     (parts.join(";"), removed)
 }
 
+pub fn decode_utf8_hex(hex: &str) -> Result<String, String> {
+    let trimmed = hex.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !trimmed.is_ascii() || trimmed.len() % 2 != 0 {
+        return Err("Invalid hex string when decoding UTF-8 output.".to_string());
+    }
+    let mut bytes = Vec::with_capacity(trimmed.len() / 2);
+    for chunk in trimmed.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| "Invalid ASCII hex chunk.".to_string())?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("Invalid hex byte '{}'.", s))?;
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("Decoded hex bytes are not valid UTF-8: {}", e))
+}
+
 #[cfg(target_os = "windows")]
 fn read_windows_user_path() -> Result<String, String> {
     use std::os::windows::process::CommandExt;
@@ -143,9 +164,11 @@ fn read_windows_user_path() -> Result<String, String> {
             "-Command",
             "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false); \
              if ($k) { \
-               $v = $k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+               $v = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
                $k.Close(); \
-               [Console]::Out.Write($v) \
+               if ($v.Length -gt 0) { \
+                 [Console]::Out.Write([BitConverter]::ToString([System.Text.Encoding]::UTF8.GetBytes($v)).Replace('-', '')) \
+               } \
              }",
         ])
         .output()
@@ -153,28 +176,26 @@ fn read_windows_user_path() -> Result<String, String> {
     if !out.status.success() {
         return Err("Failed querying HKCU\\Environment\\Path".to_string());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    decode_utf8_hex(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(target_os = "windows")]
 fn write_windows_user_path(new_path: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    let escaped = new_path.replace('\'', "''");
-    let script = format!(
-        "$val = '{val}'; \
+    let script = "$val = $env:WB_NEW_PATH; \
+         if ($null -eq $val) { $val = '' }; \
          $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
-         if (-not $k) {{ $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }}; \
+         if (-not $k) { $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }; \
          $k.SetValue('Path', $val, [Microsoft.Win32.RegistryValueKind]::ExpandString); \
          $k.Close(); \
-         try {{ \
+         try { \
            Add-Type -Namespace WbWin32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue; \
            $res = [UIntPtr]::Zero; \
            [WbWin32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res) | Out-Null \
-         }} catch {{}}",
-        val = escaped
-    );
+         } catch {}";
     let mut cmd = Command::new("powershell");
     cmd.creation_flags(0x08000000);
+    cmd.env("WB_NEW_PATH", new_path);
     let out = cmd
         .args([
             "-NoProfile",
@@ -182,7 +203,7 @@ fn write_windows_user_path(new_path: &str) -> Result<(), String> {
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &script,
+            script,
         ])
         .output()
         .map_err(|e| format!("Failed updating Windows User PATH: {}", e))?;
@@ -208,10 +229,23 @@ fn is_in_windows_user_path(shims: &Path) -> bool {
 #[cfg(target_os = "windows")]
 fn windows_powershell_profiles() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    vec![
-        home.join("Documents\\WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"),
-        home.join("Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1"),
-    ]
+    let mut doc_roots = Vec::new();
+    if let Some(docs) = dirs::document_dir() {
+        doc_roots.push(docs);
+    }
+    let fallback_docs = home.join("Documents");
+    if !doc_roots
+        .iter()
+        .any(|d| d.to_string_lossy().eq_ignore_ascii_case(&fallback_docs.to_string_lossy()))
+    {
+        doc_roots.push(fallback_docs);
+    }
+    let mut profiles = Vec::new();
+    for root in doc_roots {
+        profiles.push(root.join("WindowsPowerShell\\Microsoft.PowerShell_profile.ps1"));
+        profiles.push(root.join("PowerShell\\Microsoft.PowerShell_profile.ps1"));
+    }
+    profiles
 }
 
 fn build_shell_block(shell_name: &str, shims: &Path) -> Result<String, String> {
@@ -249,12 +283,18 @@ pub fn strip_workbench_block(content: &str) -> (String, bool) {
         return (content.to_string(), false);
     };
     let mut end_idx = start_idx + end_rel + MARKER_END.len();
-    if content[end_idx..].starts_with('\n') {
+    if content[end_idx..].starts_with("\r\n") {
+        end_idx += 2;
+    } else if content[end_idx..].starts_with('\n') {
         end_idx += 1;
     }
     let mut prefix = &content[..start_idx];
-    if prefix.ends_with("\n\n") && content[end_idx..].is_empty() {
-        prefix = &prefix[..prefix.len() - 1];
+    if content[end_idx..].is_empty() {
+        if prefix.ends_with("\r\n\r\n") {
+            prefix = &prefix[..prefix.len() - 2];
+        } else if prefix.ends_with("\n\n") {
+            prefix = &prefix[..prefix.len() - 1];
+        }
     }
     let mut result = String::with_capacity(content.len());
     result.push_str(prefix);
@@ -295,12 +335,26 @@ fn write_profile_block(profile_path: &Path, block: &str) -> Result<(), String> {
     }
     let existing = fs::read_to_string(profile_path).unwrap_or_default();
     let (cleaned, _) = strip_workbench_block(&existing);
+    let had_bom = cleaned.starts_with('\u{feff}');
+    let body = cleaned.strip_prefix('\u{feff}').unwrap_or(&cleaned);
 
-    let mut updated = cleaned;
-    if !updated.is_empty() && !updated.ends_with('\n') {
+    let mut updated = String::new();
+    if had_bom {
+        updated.push('\u{feff}');
+    }
+    #[cfg(target_os = "windows")]
+    if !had_bom
+        && profile_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+    {
+        updated.push('\u{feff}');
+    }
+    updated.push_str(body);
+    if !body.is_empty() && !body.ends_with('\n') {
         updated.push('\n');
     }
-    if !updated.is_empty() && !updated.ends_with("\n\n") {
+    if !body.is_empty() && !body.ends_with("\n\n") && !body.ends_with("\r\n\r\n") {
         updated.push('\n');
     }
     updated.push_str(block);
@@ -320,7 +374,7 @@ pub fn install_shell_integration() -> Result<ShellIntegrationStatus, String> {
     #[cfg(target_os = "windows")]
     {
         let shims_str = shims.to_string_lossy().to_string();
-        let current = read_windows_user_path().unwrap_or_default();
+        let current = read_windows_user_path()?;
         let updated = prepend_windows_path(&current, &shims_str);
         write_windows_user_path(&updated)?;
 
@@ -370,7 +424,7 @@ pub fn upgrade_legacy_windows_shell_integration_if_needed() {
 
 pub fn remove_shell_integration() -> Result<Vec<String>, String> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let candidates = vec![
+    let mut candidates = vec![
         home.join(".zshrc"),
         home.join(".bashrc"),
         home.join(".bash_profile"),
@@ -378,6 +432,15 @@ pub fn remove_shell_integration() -> Result<Vec<String>, String> {
         home.join("Documents/PowerShell/Microsoft.PowerShell_profile.ps1"),
         home.join("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1"),
     ];
+    #[cfg(target_os = "windows")]
+    for p in windows_powershell_profiles() {
+        if !candidates
+            .iter()
+            .any(|c| c.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
+        {
+            candidates.push(p);
+        }
+    }
 
     let mut cleaned_profiles = Vec::new();
 
@@ -772,5 +835,36 @@ mod tests {
             classify_source(Path::new("/Users/alice/.workbench/shims/node")),
             "Workbench"
         );
+    }
+
+    #[test]
+    fn decodes_utf8_hex_windows_paths() {
+        let non_ascii = r"C:\Users\José\AppData\Local\Workbench\shims";
+        let hex: String = non_ascii
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{:02X}", b))
+            .collect();
+        assert_eq!(decode_utf8_hex(&hex).unwrap(), non_ascii);
+        assert_eq!(decode_utf8_hex("  433a5c62696e \r\n").unwrap(), r"C:\bin");
+        assert_eq!(decode_utf8_hex("").unwrap(), "");
+        assert!(decode_utf8_hex("ABC").is_err());
+        assert!(decode_utf8_hex("ZZZZ").is_err());
+    }
+
+    #[test]
+    fn strip_workbench_block_handles_crlf_and_bom() {
+        let original = "\u{feff}Set-Alias ll Get-ChildItem\r\n";
+        let block = build_shell_block(
+            "Windows User PATH + PowerShell",
+            Path::new(r"C:\Users\Alice\AppData\Local\Workbench\shims"),
+        )
+        .unwrap()
+        .replace('\n', "\r\n");
+        let combined = format!("{}\r\n{}", original, block);
+
+        let (stripped, changed) = strip_workbench_block(&combined);
+        assert!(changed);
+        assert_eq!(stripped, original);
     }
 }

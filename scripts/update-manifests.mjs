@@ -185,6 +185,16 @@ async function refreshComposerRuntimes(existingRuntimes) {
 	return existingRuntimes;
 }
 
+function windowsPhpToolset(series) {
+	const [majorRaw, minorRaw] = String(series).split('.');
+	const major = Number.parseInt(majorRaw, 10);
+	const minor = Number.parseInt(minorRaw ?? '0', 10);
+	if (Number.isFinite(major) && (major < 8 || (major === 8 && minor <= 3))) {
+		return 'vs16';
+	}
+	return 'vs17';
+}
+
 async function refreshPhpRuntimes(existingRuntimes) {
 	try {
 		const [activePhp, brewPhp] = await Promise.all([
@@ -201,11 +211,12 @@ async function refreshPhpRuntimes(existingRuntimes) {
 				continue;
 			}
 			const series = rt.series || seriesOf('php', rt.version);
+			const toolset = windowsPhpToolset(series);
 			const isBrew = rt.targets?.['macos-aarch64']?.format === 'homebrew-bottle';
 
 			if (isBrew && brewStable && seriesOf('php', brewStable) === series) {
-				const winUrl = `https://windows.php.net/downloads/releases/php-${brewStable}-nts-Win32-vs17-x64.zip`;
-				const winArchiveUrl = `https://windows.php.net/downloads/releases/archives/php-${brewStable}-nts-Win32-vs17-x64.zip`;
+				const winUrl = `https://windows.php.net/downloads/releases/php-${brewStable}-nts-Win32-${toolset}-x64.zip`;
+				const winArchiveUrl = `https://windows.php.net/downloads/releases/archives/php-${brewStable}-nts-Win32-${toolset}-x64.zip`;
 				let nextWin = rt.targets?.['windows-x86_64'];
 				if (brewStable !== rt.version && nextWin) {
 					if (await urlExists(winUrl)) {
@@ -232,8 +243,8 @@ async function refreshPhpRuntimes(existingRuntimes) {
 				const linUrl = `https://dl.static-php.dev/static-php-cli/bulk/php-${upstreamVer}-cli-linux-x86_64.tar.gz`;
 				const [macOk, linOk] = await Promise.all([urlExists(macUrl), urlExists(linUrl)]);
 				if (macOk && linOk) {
-					const winUrl = `https://windows.php.net/downloads/releases/php-${upstreamVer}-nts-Win32-vs17-x64.zip`;
-					const winArchiveUrl = `https://windows.php.net/downloads/releases/archives/php-${upstreamVer}-nts-Win32-vs17-x64.zip`;
+					const winUrl = `https://windows.php.net/downloads/releases/php-${upstreamVer}-nts-Win32-${toolset}-x64.zip`;
+					const winArchiveUrl = `https://windows.php.net/downloads/releases/archives/php-${upstreamVer}-nts-Win32-${toolset}-x64.zip`;
 					let winTarget = rt.targets?.['windows-x86_64'];
 					if (winTarget) {
 						if (await urlExists(winUrl)) {

@@ -462,22 +462,46 @@ fn extract_zip(archive_path: &Path, dest: &Path, strip_components: usize) -> Res
     let mut zip = zip::ZipArchive::new(file)
         .map_err(|e| format!("Failed reading zip archive: {}", e))?;
 
+    #[cfg(unix)]
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+
     for i in 0..zip.len() {
         let mut item = zip
             .by_index(i)
             .map_err(|e| format!("Failed reading zip entry {}: {}", i, e))?;
-        // Skip symlink entries in zip archives
-        if let Some(mode) = item.unix_mode() {
-            if (mode & 0o170000) == 0o120000 {
-                continue;
-            }
-        }
+        let is_symlink = item
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170000) == 0o120000);
         let Some(enclosed) = item.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
         let Some(rel) = sanitize_archive_rel_path(&enclosed, strip_components) else {
             continue;
         };
+        if is_symlink {
+            #[cfg(unix)]
+            {
+                use std::io::Read;
+                let mut target_str = String::new();
+                item.take(4096)
+                    .read_to_string(&mut target_str)
+                    .map_err(|e| {
+                        format!(
+                            "Failed reading zip symlink target for {}: {}",
+                            rel.display(),
+                            e
+                        )
+                    })?;
+                if target_str.is_empty()
+                    || target_str.contains('\0')
+                    || target_str.len() >= 4096
+                {
+                    return Err(format!("Invalid zip symlink target for {}", rel.display()));
+                }
+                deferred_symlinks.push((rel, PathBuf::from(target_str)));
+            }
+            continue;
+        }
         if let Some(parent_rel) = rel.parent() {
             if has_symlink_ancestor(dest, parent_rel) {
                 return Err(format!(
@@ -511,6 +535,40 @@ fn extract_zip(archive_path: &Path, dest: &Path, strip_components: usize) -> Res
             }
         }
     }
+
+    #[cfg(unix)]
+    for (rel, link_target) in deferred_symlinks {
+        if !link_target_stays_within_dest(&link_target, &rel, false) {
+            return Err(format!(
+                "Blocked unsafe zip symlink escaping archive root: {} -> {}",
+                rel.display(),
+                link_target.display()
+            ));
+        }
+        if let Some(parent_rel) = rel.parent() {
+            if has_symlink_ancestor(dest, parent_rel) {
+                return Err(format!(
+                    "Blocked zip symlink through symlinked parent directory: {}",
+                    rel.display()
+                ));
+            }
+        }
+        let out_path = dest.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+        }
+        let _ = fs::remove_file(&out_path);
+        std::os::unix::fs::symlink(&link_target, &out_path).map_err(|e| {
+            format!(
+                "Failed creating zip symlink {} -> {}: {}",
+                out_path.display(),
+                link_target.display(),
+                e
+            )
+        })?;
+    }
+
     Ok(())
 }
 
@@ -958,15 +1016,122 @@ fn is_non_empty_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn next_shim_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SHIM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    SHIM_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn temp_sibling_path(dst: &Path, prefix: &str) -> PathBuf {
+    let name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shim");
+    let seq = next_shim_seq();
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".{}-{}-{}-{}", prefix, name, std::process::id(), seq))
+}
+
+fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Err(e) = fs::rename(tmp, dst) {
+            let _ = fs::remove_file(tmp);
+            return Err(format!("Failed replacing {}: {}", dst.display(), e));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let first_err = match fs::rename(tmp, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if fs::symlink_metadata(dst).is_ok() {
+            let old = temp_sibling_path(dst, "old");
+            if let Err(e) = fs::rename(dst, &old) {
+                let _ = fs::remove_file(tmp);
+                return Err(format!(
+                    "Failed staging replacement for {}: {}",
+                    dst.display(),
+                    e
+                ));
+            }
+            if let Err(e) = fs::rename(tmp, dst) {
+                let _ = fs::rename(&old, dst);
+                let _ = fs::remove_file(tmp);
+                return Err(format!("Failed replacing {}: {}", dst.display(), e));
+            }
+            let _ = fs::remove_file(&old);
+            return Ok(());
+        }
+        let _ = fs::remove_file(tmp);
+        Err(format!("Failed replacing {}: {}", dst.display(), first_err))
+    }
+}
+
 fn copy_if_changed(src: &Path, dst: &Path) -> Result<(), String> {
     if let (Ok(src_bytes), Ok(dst_bytes)) = (fs::read(src), fs::read(dst)) {
         if src_bytes == dst_bytes {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(dst) {
+                    if (meta.permissions().mode() & 0o111) == 0 {
+                        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o755));
+                    }
+                }
+            }
             return Ok(());
         }
     }
-    fs::copy(src, dst)
-        .map(|_| ())
-        .map_err(|e| format!("Failed copying {} to {}: {}", src.display(), dst.display(), e))
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+    }
+    let tmp = temp_sibling_path(dst, "tmp");
+    fs::copy(src, &tmp).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed copying {} to {}: {}", src.display(), dst.display(), e)
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    atomic_replace_file(&tmp, dst)
+}
+
+#[cfg_attr(target_os = "windows", allow(unused_variables))]
+fn atomic_write_script(dst: &Path, content: &str, executable: bool) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+    }
+    let tmp = temp_sibling_path(dst, "tmp");
+    fs::write(&tmp, content).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed writing {}: {}", dst.display(), e)
+    })?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    atomic_replace_file(&tmp, dst)
+}
+
+fn cleanup_stale_shim_temps(sdir: &Path) {
+    let Ok(entries) = fs::read_dir(sdir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tmp-") || name.starts_with(".old-") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn locate_shim_binary() -> Option<PathBuf> {
@@ -998,6 +1163,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
 
     let sdir = shims_dir();
     fs::create_dir_all(&sdir).map_err(|e| format!("Failed creating shims dir: {}", e))?;
+    cleanup_stale_shim_temps(&sdir);
 
     let shim_names = [
         "php", "composer", "node", "npm", "npx", "corepack", "flutter", "dart", "git",
@@ -1011,12 +1177,6 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
             "workbench-shim"
         });
         copy_if_changed(&shim_bin, &master)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&master, fs::Permissions::from_mode(0o755));
-        }
 
         for name in shim_names {
             #[cfg(target_os = "windows")]
@@ -1032,11 +1192,16 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
             #[cfg(not(target_os = "windows"))]
             {
                 let target = sdir.join(name);
-                if target.exists() || target.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&target);
+                if fs::read_link(&target).ok().as_deref() != Some(master.as_path()) {
+                    let tmp_link = temp_sibling_path(&target, "tmp-link");
+                    let _ = fs::remove_file(&tmp_link);
+                    std::os::unix::fs::symlink(&master, &tmp_link)
+                        .map_err(|e| format!("Failed creating shim symlink {}: {}", name, e))?;
+                    if let Err(e) = fs::rename(&tmp_link, &target) {
+                        let _ = fs::remove_file(&tmp_link);
+                        return Err(format!("Failed updating shim symlink {}: {}", name, e));
+                    }
                 }
-                std::os::unix::fs::symlink(&master, &target)
-                    .map_err(|e| format!("Failed creating shim symlink {}: {}", name, e))?;
             }
             created.push(name.to_string());
         }
@@ -1099,7 +1264,6 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         let base = wb_home.join("runtimes").join(tool).join(ver);
         #[cfg(not(target_os = "windows"))]
         {
-            use std::os::unix::fs::PermissionsExt;
             let sq = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
             let script = if let Some(ext_bin) = external_bin {
                 format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&ext_bin))
@@ -1144,9 +1308,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                 }
             };
             let target = sdir.join(name);
-            fs::write(&target, script)
-                .map_err(|e| format!("Failed writing shim {}: {}", name, e))?;
-            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+            atomic_write_script(&target, &script, true)?;
             created.push(name.to_string());
         }
         #[cfg(target_os = "windows")]
@@ -1210,8 +1372,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                 }
             };
             let target = sdir.join(format!("{}.cmd", name));
-            fs::write(&target, script)
-                .map_err(|e| format!("Failed writing shim {}: {}", name, e))?;
+            atomic_write_script(&target, &script, false)?;
             created.push(name.to_string());
         }
     }
@@ -1420,5 +1581,90 @@ mod tests {
         assert!(validate_manifest_filename(r"C:\evil.exe").is_err());
         assert!(validate_manifest_filename("sub/bin").is_err());
         assert!(validate_manifest_filename("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_zip_restores_in_bounds_symlinks_and_blocks_escapes() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = tempdir().unwrap();
+        let good_zip = tmp.path().join("flutter.zip");
+        let dest = tmp.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        {
+            let file = File::create(&good_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            // Symlink entry listed BEFORE its target regular file to exercise two-pass safety
+            let sym_opts = SimpleFileOptions::default().unix_permissions(0o120777);
+            writer
+                .start_file("flutter/bin/cache/artifacts/engine/Current", sym_opts)
+                .unwrap();
+            writer.write_all(b"Versions/A").unwrap();
+
+            let file_opts = SimpleFileOptions::default().unix_permissions(0o755);
+            writer
+                .start_file("flutter/bin/cache/artifacts/engine/Versions/A", file_opts)
+                .unwrap();
+            writer.write_all(b"binary-data").unwrap();
+            writer.finish().unwrap();
+        }
+
+        extract_zip(&good_zip, &dest, 1).unwrap();
+        let link_path = dest.join("bin/cache/artifacts/engine/Current");
+        assert!(fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link_path).unwrap(), Path::new("Versions/A"));
+        assert_eq!(fs::read(&link_path).unwrap(), b"binary-data");
+
+        // Escaping symlink must be rejected
+        let evil_zip = tmp.path().join("evil-sym.zip");
+        let evil_dest = tmp.path().join("evil-out");
+        fs::create_dir_all(&evil_dest).unwrap();
+        {
+            let file = File::create(&evil_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let sym_opts = SimpleFileOptions::default().unix_permissions(0o120777);
+            writer
+                .start_file("pkg/bin/escape", sym_opts)
+                .unwrap();
+            writer.write_all(b"../../../../etc/passwd").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = extract_zip(&evil_zip, &evil_dest, 1).unwrap_err();
+        assert!(err.contains("Blocked unsafe zip symlink"));
+    }
+
+    #[test]
+    fn copy_if_changed_atomically_updates_files() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src-shim");
+        let dst = tmp.path().join("shims/php");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+
+        fs::write(&src, b"v1").unwrap();
+        copy_if_changed(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"v1");
+
+        // Second identical copy is a clean no-op
+        copy_if_changed(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"v1");
+
+        // Changed content atomically updates destination with zero leftover temp files
+        fs::write(&src, b"v2-updated").unwrap();
+        copy_if_changed(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"v2-updated");
+
+        let leftovers: Vec<_> = fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".tmp-") || n.starts_with(".old-"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }
