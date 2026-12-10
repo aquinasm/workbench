@@ -1652,7 +1652,7 @@ fn write_share_guards(out: &mut String) {
         "\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n\t\tpath_regexp wbdot (^|/)\\.[^/]\n\t}\n\trespond @wb_dotfiles 404\n",
     );
     out.push_str(
-        "\t@wb_sensitive {\n\t\tpath /storage/logs/* *.sqlite *.sqlite3 *.db *.sql *.bak\n\t}\n\trespond @wb_sensitive 404\n",
+        "\t@wb_sensitive {\n\t\tpath /storage/logs/* *.sqlite* *.db *.sql *.bak\n\t}\n\trespond @wb_sensitive 404\n",
     );
     out.push_str(
         "\t@wb_devtools path /telescope /telescope/* /horizon /horizon/* /pulse /pulse/* /_debugbar /_debugbar/* /_ignition /_ignition/* /clockwork /clockwork/* /__clockwork /__clockwork/* /log-viewer /log-viewer/* /_boost /_boost/* /browser-logs /browser-logs/*\n\trespond @wb_devtools 404\n",
@@ -3757,6 +3757,8 @@ mod tests {
         write_share_guards(&mut g);
         assert!(g.contains("respond @wb_dotfiles 404"));
         assert!(g.contains("not path /.well-known/*"));
+        assert!(g.contains("respond @wb_sensitive 404"));
+        assert!(g.contains("/storage/logs/*") && g.contains("*.sqlite*"));
         assert!(g.contains("/telescope/*") && g.contains("/_debugbar/*") && g.contains("/horizon/*"));
         assert!(g.contains("X-Robots-Tag"));
     }

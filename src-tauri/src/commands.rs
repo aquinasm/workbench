@@ -741,7 +741,9 @@ pub async fn stop_service_cmd(
     service_id: String,
 ) -> Result<(), String> {
     if service_id == "caddy" {
-        shares.stop_all(&app);
+        shares.cancel_all(&app);
+    } else if service_id == "apache" {
+        shares.stop_for_server(&app, "apache");
     }
     let res = stop_service(&sup, &service_id).await;
     let _ = app.emit("services-changed", ());
@@ -779,7 +781,7 @@ pub async fn stop_all_services_cmd(
     sup: State<'_, SharedSupervisor>,
     shares: State<'_, crate::share::ShareManager>,
 ) -> Result<(), String> {
-    shares.stop_all(&app);
+    shares.cancel_all(&app);
     stop_all_services(&sup).await;
     let _ = app.emit("services-changed", ());
     crate::tray::refresh_tray_menu(&app, &sup).await;
@@ -848,6 +850,21 @@ pub fn stop_share_cmd(
 ) -> Vec<crate::share::ShareStatus> {
     shares.stop(&app, &domain);
     shares.list()
+}
+
+#[tauri::command]
+pub async fn stop_all_shares_cmd(
+    app: AppHandle,
+    sup: State<'_, SharedSupervisor>,
+    shares: State<'_, crate::share::ShareManager>,
+) -> Vec<crate::share::ShareStatus> {
+    shares.stop_all_and_reload(&app, &sup).await;
+    shares.list()
+}
+
+#[tauri::command]
+pub fn check_site_vite_hot_cmd(domain: String) -> bool {
+    crate::share::site_has_vite_hot(&domain)
 }
 
 #[tauri::command]

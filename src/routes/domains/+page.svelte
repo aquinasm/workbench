@@ -55,6 +55,7 @@
 	let shareDialogSite = $state<LocalSite | null>(null);
 	let shareAllowInput = $state('');
 	let shareBusy = $state(false);
+	let shareViteHot = $state(false);
 	let shareQr = $state<Record<string, string>>({});
 	let now = $state(Date.now());
 	let copiedShare = $state<string | null>(null);
@@ -83,6 +84,15 @@
 	function openShareDialog(site: LocalSite) {
 		shareDialogSite = site;
 		shareAllowInput = '';
+		shareViteHot = false;
+		void api
+			.checkSiteViteHot(site.domain)
+			.then((hot) => {
+				if (shareDialogSite?.domain === site.domain) {
+					shareViteHot = hot;
+				}
+			})
+			.catch(() => {});
 	}
 
 	async function startShare() {
@@ -130,12 +140,15 @@
 	}
 
 	const activeShares = $derived(
-		Object.values(shares).filter((s) => s.state === 'running' || s.state === 'starting')
+		shares.filter((s) => s.state === 'running' || s.state === 'starting')
 	);
 
 	async function stopAllShares() {
-		await Promise.all(activeShares.map((s) => api.stopShare(s.site)));
-		await refreshShares();
+		try {
+			shares = await api.stopAllShares();
+		} catch (e) {
+			wb.showToast(`Couldn't stop shares: ${e}`, 'error');
+		}
 	}
 
 	onMount(() => {
@@ -341,8 +354,8 @@
 
 <svelte:window
 	onkeydown={(e) => {
-		if (e.key === 'Escape' && shareSite) {
-			shareSite = null;
+		if (e.key === 'Escape' && shareDialogSite) {
+			shareDialogSite = null;
 		}
 	}}
 />
@@ -1010,7 +1023,14 @@
 							This site proxies a dev server: visitors see its error overlay and source code.
 						</li>
 					{/if}
-					{#if !shareSite.docroot_subpath}
+					{#if shareViteHot}
+						<li style="color: var(--warning);">
+							Vite dev server is active (<span class="font-mono">public/hot</span> exists): CSS/JS
+							assets won't load for remote browsers or phones. Run
+							<span class="font-mono">npm run build</span> and stop Vite before sharing.
+						</li>
+					{/if}
+					{#if !shareDialogSite.docroot_subpath}
 						<li>
 							Docroot is the project root: sensitive files like <span class="font-mono">.env</span>, <span class="font-mono">.git</span>, <span class="font-mono">/storage/logs/*</span>, and <span class="font-mono">*.sql</span> are blocked, but other files in the root are reachable.
 						</li>
@@ -1058,6 +1078,16 @@
 				</div>
 				{#if shareQr[sh.url]}
 					<img src={shareQr[sh.url]} alt="QR code for {sh.url}" class="mx-auto h-40 w-40 rounded-lg bg-white" />
+				{/if}
+				{#if shareViteHot}
+					<p
+						class="rounded-[10px] px-3 py-2 text-[11px]"
+						style="background-color: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning);"
+					>
+						<span class="font-mono">public/hot</span> exists — Vite dev assets won't load on remote
+						devices. Run <span class="font-mono">npm run build</span> and stop Vite if styles are
+						missing.
+					</p>
 				{/if}
 				<p class="text-center text-[11px]" style="color: var(--text-muted);">
 					{timeLeft(sh.expires_at)}
@@ -1111,8 +1141,7 @@
 					<button
 						type="button"
 						onclick={() => stopShare(sh.site)}
-						class="rounded-[10px] px-3.5 py-2 text-xs font-semibold"
-						style="background-color: var(--bg-elevated); color: var(--text-secondary);"
+						class="wb-btn"
 					>
 						Cancel
 					</button>

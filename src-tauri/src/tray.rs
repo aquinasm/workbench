@@ -282,12 +282,18 @@ pub fn init_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some((action, service_id)) = rest.split_once(':') {
                         let app_h = app.clone();
                         let sup = app.state::<SharedSupervisor>().inner().clone();
+                        let shares = app.state::<crate::share::ShareManager>().inner().clone();
                         let action = action.to_string();
                         let service_id = service_id.to_string();
                         tauri::async_runtime::spawn(async move {
                             if action == "start" {
                                 let _ = start_service(&app_h, &sup, &service_id, None).await;
                             } else {
+                                if service_id == "caddy" {
+                                    shares.cancel_all(&app_h);
+                                } else if service_id == "apache" {
+                                    shares.stop_for_server(&app_h, "apache");
+                                }
                                 let _ = stop_service(&sup, &service_id).await;
                             }
                             let _ = app_h.emit("services-changed", ());
@@ -305,7 +311,9 @@ pub fn init_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 } else if id == "stop_all" {
                     let app_h = app.clone();
                     let sup = app.state::<SharedSupervisor>().inner().clone();
+                    let shares = app.state::<crate::share::ShareManager>().inner().clone();
                     tauri::async_runtime::spawn(async move {
+                        shares.cancel_all(&app_h);
                         stop_all_services(&sup).await;
                         let _ = app_h.emit("services-changed", ());
                         refresh_tray_menu(&app_h, &sup).await;

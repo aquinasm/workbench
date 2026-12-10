@@ -143,6 +143,8 @@ export const api = {
 	startShare: (domain: string, allow: string[]) =>
 		invoke<ShareStatus[]>('start_share_cmd', { domain, allow }),
 	stopShare: (domain: string) => invoke<ShareStatus[]>('stop_share_cmd', { domain }),
+	stopAllShares: () => invoke<ShareStatus[]>('stop_all_shares_cmd'),
+	checkSiteViteHot: (domain: string) => invoke<boolean>('check_site_vite_hot_cmd', { domain }),
 	onSharesChanged: (cb: () => void): Promise<UnlistenFn> => listen('shares-changed', () => cb()),
 	previewWebserverConfig: (server: string) =>
 		invoke<string>('preview_webserver_config_cmd', { server }),

@@ -107,6 +107,8 @@ pub fn run() {
             commands::list_shares_cmd,
             commands::start_share_cmd,
             commands::stop_share_cmd,
+            commands::stop_all_shares_cmd,
+            commands::check_site_vite_hot_cmd,
             commands::add_local_site_cmd,
             commands::remove_local_site_cmd,
             commands::preview_webserver_config_cmd,

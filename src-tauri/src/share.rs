@@ -154,13 +154,52 @@ impl ShareManager {
         true
     }
 
+    /// Cancels every share without waiting for Caddy reloads (safe when Caddy is stopping or exiting).
+    pub fn cancel_all(&self, app: &AppHandle) {
+        let entries: Vec<Entry> = {
+            let mut g = self.0.lock().unwrap();
+            g.shares.drain().map(|(_, e)| e).collect()
+        };
+        if let Ok(mut ports) = SHARE_PORTS.lock() {
+            ports.clear();
+        }
+        let had_any = !entries.is_empty();
+        for e in entries {
+            e.cancel.notify_one();
+        }
+        if had_any {
+            let _ = app.emit("shares-changed", ());
+        }
+    }
+
     /// Ends every share (Workbench is quitting). The tunnels are killed right here, from their pid
     /// files, because the tasks that own them may not get to run before the process exits.
     pub fn stop_all(&self, app: &AppHandle) {
-        for s in self.list() {
-            self.stop(app, &s.site);
-        }
+        self.cancel_all(app);
         kill_orphans();
+    }
+
+    /// Stops every active share and reloads Caddy once if Caddy is running.
+    pub async fn stop_all_and_reload(&self, app: &AppHandle, sup: &SharedSupervisor) {
+        self.cancel_all(app);
+        let caddy_running = sup.lock().await.running.contains_key("caddy");
+        if caddy_running {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::services::reload_caddy_or_restart(app, sup),
+            )
+            .await;
+        }
+    }
+
+    /// Stops active shares for sites backed by `server` (e.g., `"apache"`).
+    pub fn stop_for_server(&self, app: &AppHandle, server: &str) {
+        let Ok(cfg) = load_config() else { return };
+        for s in cfg.sites {
+            if s.server == server {
+                self.stop(app, &s.domain);
+            }
+        }
     }
 
     /// Starts sharing a site; returns once the share is under way (follow it with `list`).
@@ -175,7 +214,7 @@ impl ShareManager {
         let allow = normalize_allow(&allow)?;
 
         let cfg = load_config()?;
-        cfg
+        let site_cfg = cfg
             .sites
             .iter()
             .find(|s| s.domain.eq_ignore_ascii_case(&domain))
@@ -187,8 +226,14 @@ impl ShareManager {
             ));
         }
         // Apache sites are reverse-proxied by Caddy, so every share goes through Caddy.
-        if !sup.lock().await.running.contains_key("caddy") {
-            return Err("Start Caddy first: shared sites are served through it.".to_string());
+        {
+            let guard = sup.lock().await;
+            if !guard.running.contains_key("caddy") {
+                return Err("Start Caddy first: shared sites are served through it.".to_string());
+            }
+            if site_cfg.server == "apache" && !guard.running.contains_key("apache") {
+                return Err("Start Apache first: this site is served by Apache.".to_string());
+            }
         }
 
         let cancel = Arc::new(Notify::new());
@@ -272,11 +317,14 @@ impl ShareManager {
             g.len() != before
         };
         if removed {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(20),
-                crate::services::reload_caddy_or_restart(app, sup),
-            )
-            .await;
+            let caddy_running = sup.lock().await.running.contains_key("caddy");
+            if caddy_running {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    crate::services::reload_caddy_or_restart(app, sup),
+                )
+                .await;
+            }
         }
     }
 
@@ -302,9 +350,13 @@ impl ShareManager {
 
         // Caddy serves the site on a loopback port of its own for the length of the share.
         {
-            let mut g = SHARE_PORTS.lock().unwrap();
-            g.retain(|(d, _)| d != site);
-            g.push((site.to_string(), share_port));
+            let g = self.0.lock().unwrap();
+            if !g.shares.get(site).is_some_and(|e| e.id == id) {
+                return;
+            }
+            let mut ports = SHARE_PORTS.lock().unwrap();
+            ports.retain(|(d, _)| d != site);
+            ports.push((site.to_string(), share_port));
         }
         let reloaded = tokio::select! {
             r = tokio::time::timeout(Duration::from_secs(30), crate::services::reload_caddy_or_restart(app, sup)) => r,
@@ -315,7 +367,11 @@ impl ShareManager {
             Ok(Err(e)) => return self.fail(site, id, format!("Couldn't reload Caddy: {}", e)),
             Err(_) => return self.fail(site, id, "Reloading Caddy timed out. Restart Caddy from Services and try again.".into()),
         }
-        if !port_accepts(share_port, Duration::from_secs(5)).await {
+        let ready = tokio::select! {
+            ok = port_accepts(share_port, Duration::from_secs(5)) => ok,
+            _ = cancel.notified() => return,
+        };
+        if !ready {
             return self.fail(site, id, "Caddy didn't start serving the share — see the Caddy log.".into());
         }
 
@@ -344,7 +400,7 @@ impl ShareManager {
             Ok(c) => c,
             Err(e) => return self.fail(site, id, format!("Couldn't start cloudflared: {}", e)),
         };
-        let pid_file = run_dir.join(format!("share-{}.pid", site));
+        let pid_file = run_dir.join(format!("share-{}-{}.pid", site, id));
         if let Some(pid) = child.id() {
             let _ = std::fs::write(&pid_file, pid.to_string());
         }
@@ -557,9 +613,43 @@ fn cloudflared_exe(version: &str) -> PathBuf {
         .join(name)
 }
 
+static DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reports whether the site has a Vite `hot` marker (typically `public/hot`), which points at
+/// a local dev server unreachable to remote share visitors.
+pub fn site_has_vite_hot(domain: &str) -> bool {
+    let Ok(cfg) = load_config() else {
+        return false;
+    };
+    let target = domain.trim();
+    let Some(site) = cfg
+        .sites
+        .iter()
+        .find(|s| s.domain.eq_ignore_ascii_case(target))
+    else {
+        return false;
+    };
+    let root = std::path::Path::new(&site.project_path);
+    if root.join("public").join("hot").is_file() || root.join("hot").is_file() {
+        return true;
+    }
+    if let Some(sub) = site.docroot_subpath.as_deref() {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() && root.join(trimmed).join("hot").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 /// cloudflared's executable, downloaded (and checked against its published SHA-256) on first use.
 async fn ensure_cloudflared() -> Result<PathBuf, String> {
     let exe = cloudflared_exe(CLOUDFLARED_VERSION);
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    let _guard = DOWNLOAD_LOCK.lock().await;
     if exe.is_file() {
         return Ok(exe);
     }
@@ -593,37 +683,48 @@ async fn ensure_cloudflared() -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let dir = target.parent().ok_or("bad install path")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!(".download-{}", std::process::id()));
-        if tgz {
-            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
-            let mut done = false;
-            for entry in archive.entries().map_err(|e| e.to_string())? {
-                let mut entry = entry.map_err(|e| e.to_string())?;
-                let is_bin = entry
-                    .path()
-                    .map_err(|e| e.to_string())?
-                    .file_name()
-                    .map(|n| n == "cloudflared")
-                    .unwrap_or(false);
-                if is_bin && entry.header().entry_type().is_file() {
-                    entry.unpack(&tmp).map_err(|e| e.to_string())?;
-                    done = true;
-                    break;
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!(".download-{}-{}", std::process::id(), seq));
+        let res = (|| -> Result<(), String> {
+            if tgz {
+                let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+                let mut done = false;
+                for entry in archive.entries().map_err(|e| e.to_string())? {
+                    let mut entry = entry.map_err(|e| e.to_string())?;
+                    let is_bin = entry
+                        .path()
+                        .map_err(|e| e.to_string())?
+                        .file_name()
+                        .map(|n| n == "cloudflared")
+                        .unwrap_or(false);
+                    if is_bin && entry.header().entry_type().is_file() {
+                        entry.unpack(&tmp).map_err(|e| e.to_string())?;
+                        done = true;
+                        break;
+                    }
                 }
+                if !done {
+                    return Err("The cloudflared package has no cloudflared executable.".into());
+                }
+            } else {
+                std::fs::write(&tmp, &bytes[..]).map_err(|e| e.to_string())?;
             }
-            if !done {
-                return Err("The cloudflared package has no cloudflared executable.".into());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| e.to_string())?;
             }
-        } else {
-            std::fs::write(&tmp, &bytes[..]).map_err(|e| e.to_string())?;
+            if target.is_file() {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(());
+            }
+            std::fs::rename(&tmp, &target).map_err(|e| e.to_string())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&tmp, &target).map_err(|e| e.to_string())
+        res
     })
     .await
     .map_err(|e| e.to_string())??;
