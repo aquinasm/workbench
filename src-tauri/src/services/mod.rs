@@ -1182,9 +1182,11 @@ pub fn validate_local_site(site: &LocalSite) -> Result<(), String> {
     }
     if let Some(ref sub) = site.docroot_subpath {
         let trimmed = sub.trim();
+        let norm = trimmed.replace('\\', "/");
         if trimmed.contains(['\n', '\r', '\0', '"', '{', '}'])
-            || trimmed.starts_with('/')
-            || trimmed.starts_with('\\')
+            || norm.starts_with('/')
+            || norm.contains(':')
+            || norm.split('/').any(|seg| seg == "..")
             || Path::new(trimmed)
                 .components()
                 .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
@@ -1193,6 +1195,16 @@ pub fn validate_local_site(site: &LocalSite) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn resolve_site_docroot(site: &LocalSite) -> PathBuf {
+    match &site.docroot_subpath {
+        Some(sub) if !sub.trim().is_empty() => {
+            let norm = sub.trim().replace('\\', "/");
+            Path::new(&site.project_path).join(norm)
+        }
+        _ => Path::new(&site.project_path).to_path_buf(),
+    }
 }
 
 /// Normalizes a filesystem path for quoted config directives (Caddyfile, Apache, Redis),
@@ -1292,7 +1304,7 @@ fn php_site_worker_ports(sites: &[LocalSite]) -> HashMap<String, u16> {
                 && s.mode == "php"
                 && validate_local_site(s).is_ok()
         })
-        .map(|s| s.domain.to_ascii_lowercase())
+        .map(|s| normalize_site_domain(&s.domain))
         .collect();
     domains.sort();
     domains.dedup();
@@ -1421,6 +1433,10 @@ if (strtolower($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') {
     $_SERVER['SERVER_PORT'] = '443';
 }
 $uri = urldecode(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?? '/');
+if (str_contains($uri, '\\') || str_contains($uri, "\0")) {
+    http_response_code(404);
+    return true;
+}
 $docRoot = realpath($_SERVER['DOCUMENT_ROOT'] ?? getcwd());
 if ($docRoot !== false && $uri !== '/') {
     $file = realpath($docRoot . $uri);
@@ -1440,7 +1456,7 @@ require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())
         {
             continue;
         }
-        let key = site.domain.to_ascii_lowercase();
+        let key = normalize_site_domain(&site.domain);
         let Some(&worker_port) = ports.get(&key) else {
             continue;
         };
@@ -1452,10 +1468,7 @@ require ($docRoot !== false ? $docRoot : ($_SERVER['DOCUMENT_ROOT'] ?? getcwd())
             );
             continue;
         };
-        let docroot = match &site.docroot_subpath {
-            Some(sub) if !sub.trim().is_empty() => Path::new(&site.project_path).join(sub),
-            _ => Path::new(&site.project_path).to_path_buf(),
-        };
+        let docroot = resolve_site_docroot(site);
         if !docroot.is_dir() {
             continue;
         }
@@ -1550,15 +1563,20 @@ pub fn generate_caddyfile(
     let lan_ip = get_local_lan_ip();
     let lan_exposed_site = valid_caddy_sites.iter().find(|s| s.expose_lan).copied();
 
+    const CADDY_LOOPBACK_GUARD: &str =
+        "\t@not_loopback not remote_ip 127.0.0.1 ::1\n\trespond @not_loopback \"Forbidden\" 403\n";
+
     out.push_str(&format!(
-        "http://127.0.0.1:{} {{\n\trespond \"Workbench Caddy is running ({} sites linked)\" 200\n}}\n\n",
+        "http://127.0.0.1:{} {{\n{}\trespond \"Workbench Caddy is running ({} sites linked)\" 200\n}}\n\n",
         port,
+        CADDY_LOOPBACK_GUARD,
         valid_caddy_sites.len() + valid_apache_sites.len()
     ));
 
     if let Some(lan_site) = lan_exposed_site {
         if let Some(ref ip) = lan_ip {
-            out.push_str(&format!("# LAN-exposed site: {}\n", lan_site.domain));
+            let dom = normalize_site_domain(&lan_site.domain);
+            out.push_str(&format!("# LAN-exposed site: {}\n", dom));
             out.push_str(&format!("http://{}:{} {{\n", ip, port));
             write_caddy_site_body(&mut out, lan_site, &php_ports, false);
             out.push_str("}\n\n");
@@ -1566,23 +1584,25 @@ pub fn generate_caddyfile(
     }
 
     out.push_str(&format!(
-        "http://phpmyadmin.test:{} {{\n\t@not_loopback not remote_ip 127.0.0.1 ::1\n\trespond @not_loopback \"Forbidden\" 403\n\treverse_proxy 127.0.0.1:{}\n}}\n\n",
-        port, pma_port
+        "http://phpmyadmin.test:{} {{\n{}\treverse_proxy 127.0.0.1:{}\n}}\n\n",
+        port, CADDY_LOOPBACK_GUARD, pma_port
     ));
     out.push_str(&format!(
-        "https://phpmyadmin.test:{} {{\n\ttls internal\n\t@not_loopback not remote_ip 127.0.0.1 ::1\n\trespond @not_loopback \"Forbidden\" 403\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
-        https_port, pma_port
+        "https://phpmyadmin.test:{} {{\n\ttls internal\n{}\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+        https_port, CADDY_LOOPBACK_GUARD, pma_port
     ));
 
     // Public shares (see share.rs): one loopback listener per shared site that matches any Host.
     for (domain, share_port) in crate::share::active_share_ports() {
+        let share_dom = normalize_site_domain(&domain);
         if let Some(site) = valid_caddy_sites
             .iter()
-            .find(|s| s.domain.eq_ignore_ascii_case(&domain))
+            .find(|s| normalize_site_domain(&s.domain) == share_dom)
         {
+            let dom = normalize_site_domain(&site.domain);
             out.push_str(&format!(
                 "# Public share: {}\nhttp://:{} {{\n\tbind 127.0.0.1\n",
-                site.domain, share_port
+                dom, share_port
             ));
             write_share_guards(&mut out);
             // Shares are always https for visitors (Cloudflare terminates TLS), and Caddy would
@@ -1591,9 +1611,10 @@ pub fn generate_caddyfile(
             out.push_str("}\n\n");
         } else if let Some(site) = valid_apache_sites
             .iter()
-            .find(|s| s.domain.eq_ignore_ascii_case(&domain))
+            .find(|s| normalize_site_domain(&s.domain) == share_dom)
         {
-            let domain_only = site.domain.split(':').next().unwrap_or(&site.domain);
+            let dom = normalize_site_domain(&site.domain);
+            let domain_only = dom.split(':').next().unwrap_or(&dom);
             out.push_str(&format!(
                 "# Public share: {}\nhttp://:{} {{\n\tbind 127.0.0.1\n",
                 domain_only, share_port
@@ -1607,19 +1628,26 @@ pub fn generate_caddyfile(
     }
 
     for site in valid_caddy_sites {
-        let host = if site.domain.contains(':') {
-            site.domain.clone()
+        let dom = normalize_site_domain(&site.domain);
+        let host = if dom.contains(':') {
+            dom.clone()
         } else {
-            format!("http://{}:{}", site.domain, port)
+            format!("http://{}:{}", dom, port)
         };
         out.push_str(&format!("{} {{\n", host));
+        if !site.expose_lan {
+            out.push_str(CADDY_LOOPBACK_GUARD);
+        }
         write_caddy_site_body(&mut out, site, &php_ports, false);
         out.push_str("}\n\n");
 
         if site.https {
-            let domain_only = site.domain.split(':').next().unwrap_or(&site.domain);
+            let domain_only = dom.split(':').next().unwrap_or(&dom);
             out.push_str(&format!("https://{}:{} {{\n", domain_only, https_port));
             out.push_str("\ttls internal\n");
+            if !site.expose_lan {
+                out.push_str(CADDY_LOOPBACK_GUARD);
+            }
             write_caddy_site_body(&mut out, site, &php_ports, true);
             out.push_str("}\n\n");
         }
@@ -1628,15 +1656,27 @@ pub fn generate_caddyfile(
     // Reverse-proxy Apache sites through Caddy so both Caddy and Apache .test domains
     // work simultaneously with optional automatic HTTPS.
     for site in valid_apache_sites {
-        let domain_only = site.domain.split(':').next().unwrap_or(&site.domain);
+        let dom = normalize_site_domain(&site.domain);
+        let domain_only = dom.split(':').next().unwrap_or(&dom);
         out.push_str(&format!(
-            "# Apache-backed site: {}\nhttp://{}:{} {{\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t}}\n}}\n\n",
-            domain_only, domain_only, port, apache_port
+            "# Apache-backed site: {}\nhttp://{}:{} {{\n",
+            domain_only, domain_only, port
+        ));
+        if !site.expose_lan {
+            out.push_str(CADDY_LOOPBACK_GUARD);
+        }
+        out.push_str(&format!(
+            "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t}}\n}}\n\n",
+            apache_port
         ));
         if site.https {
+            out.push_str(&format!("https://{}:{} {{\n\ttls internal\n", domain_only, https_port));
+            if !site.expose_lan {
+                out.push_str(CADDY_LOOPBACK_GUARD);
+            }
             out.push_str(&format!(
-                "https://{}:{} {{\n\ttls internal\n\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
-                domain_only, https_port, apache_port
+                "\treverse_proxy 127.0.0.1:{} {{\n\t\theader_up Host {{http.request.host}}\n\t\theader_up X-Forwarded-Proto https\n\t\theader_up X-Forwarded-Port 443\n\t}}\n}}\n\n",
+                apache_port
             ));
         }
     }
@@ -1648,8 +1688,9 @@ pub fn generate_caddyfile(
 /// `/.well-known/`) and the development tools Laravel apps mount in local environments. Shared
 /// requests are also kept out of search engines.
 fn write_share_guards(out: &mut String) {
+    out.push_str("\t@wb_backslash path_regexp wbbs \\x5c\n\trespond @wb_backslash 404\n");
     out.push_str(
-        "\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n\t\tpath_regexp wbdot (^|/)\\.[^/]\n\t}\n\trespond @wb_dotfiles 404\n",
+        "\t@wb_dotfiles {\n\t\tnot path /.well-known/*\n\t\tpath_regexp wbdot (^|[/\\x5c])\\.[^/\\x5c]\n\t}\n\trespond @wb_dotfiles 404\n",
     );
     out.push_str(
         "\t@wb_sensitive {\n\t\tpath /storage/logs/* *.sqlite* *.db *.sql *.bak\n\t}\n\trespond @wb_sensitive 404\n",
@@ -1678,7 +1719,7 @@ fn write_caddy_site_body(
         }
     } else if site.mode == "php" {
         let worker_port = php_ports
-            .get(&site.domain.to_ascii_lowercase())
+            .get(&normalize_site_domain(&site.domain))
             .copied()
             .unwrap_or(19100);
         if is_https {
@@ -1690,10 +1731,7 @@ fn write_caddy_site_body(
             out.push_str(&format!("\treverse_proxy 127.0.0.1:{}\n", worker_port));
         }
     } else {
-        let root = match &site.docroot_subpath {
-            Some(sub) if !sub.trim().is_empty() => Path::new(&site.project_path).join(sub),
-            _ => Path::new(&site.project_path).to_path_buf(),
-        };
+        let root = resolve_site_docroot(site);
         out.push_str(&format!("\troot * \"{}\"\n", config_path_str(&root)));
         out.push_str("\tfile_server\n");
     }
@@ -1811,19 +1849,17 @@ pub fn generate_apache_conf_for_runtime(
         .unwrap_or(false);
 
     for site in valid_apache_sites {
-        let root = match &site.docroot_subpath {
-            Some(sub) if !sub.trim().is_empty() => Path::new(&site.project_path).join(sub),
-            _ => Path::new(&site.project_path).to_path_buf(),
-        };
+        let dom = normalize_site_domain(&site.domain);
+        let root = resolve_site_docroot(site);
         out.push_str(&format!("<VirtualHost {}:{}>\n", vhost_addr, port));
-        out.push_str(&format!("    ServerName {}\n", site.domain));
+        out.push_str(&format!("    ServerName {}\n", dom));
         out.push_str(&format!("    DocumentRoot \"{}\"\n", config_path_str(&root)));
         out.push_str(&format!("    <Directory \"{}\">\n", config_path_str(&root)));
         out.push_str("        AllowOverride All\n");
         out.push_str("        Require all granted\n");
         out.push_str("    </Directory>\n");
         if has_proxy_mods && site.mode == "php" {
-            if let Some(&worker_port) = php_ports.get(&site.domain.to_ascii_lowercase()) {
+            if let Some(&worker_port) = php_ports.get(&dom) {
                 out.push_str("    ProxyPreserveHost On\n");
                 out.push_str(&format!("    ProxyPass / http://127.0.0.1:{}/\n", worker_port));
                 out.push_str(&format!(
@@ -3755,6 +3791,7 @@ mod tests {
     fn share_guards_block_dotfiles_and_dev_tools() {
         let mut g = String::new();
         write_share_guards(&mut g);
+        assert!(g.contains("respond @wb_backslash 404"));
         assert!(g.contains("respond @wb_dotfiles 404"));
         assert!(g.contains("not path /.well-known/*"));
         assert!(g.contains("respond @wb_sensitive 404"));
@@ -3801,7 +3838,9 @@ mod tests {
         let caddy = generate_caddyfile(8080, &sites, 8088, 8081);
         let php_ports = php_site_worker_ports(&sites);
         let shop_port = php_ports["shop.test"];
-        assert!(caddy.contains("http://shop.test:8080"));
+        assert!(caddy.contains("http://127.0.0.1:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
+        assert!(caddy.contains("http://shop.test:8080 {\n\treverse_proxy"));
+        assert!(caddy.contains("http://web.test:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("https://shop.test:8443"));
         assert!(caddy.contains("tls internal"));
         assert!(caddy.contains(&format!("reverse_proxy 127.0.0.1:{}", shop_port)));
@@ -3813,7 +3852,7 @@ mod tests {
         assert_eq!(php_site_worker_ports(&reversed)["shop.test"], shop_port);
         assert!(caddy.contains("http://phpmyadmin.test:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("https://phpmyadmin.test:8443 {\n\ttls internal\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
-        assert!(caddy.contains("http://legacy.test:8080"));
+        assert!(caddy.contains("http://legacy.test:8080 {\n\t@not_loopback not remote_ip 127.0.0.1 ::1"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:8081"));
 
         let apache = generate_apache_conf(8081, &sites);
@@ -3858,6 +3897,10 @@ mod tests {
         let mut bad_docroot = base.clone();
         bad_docroot.docroot_subpath = Some("../etc".to_string());
         assert!(validate_local_site(&bad_docroot).is_err());
+
+        let mut bs_docroot = base.clone();
+        bs_docroot.docroot_subpath = Some(r"a\..\..\etc".to_string());
+        assert!(validate_local_site(&bs_docroot).is_err());
 
         let mut bad_port = base;
         bad_port.mode = "proxy".to_string();

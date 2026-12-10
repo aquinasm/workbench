@@ -7,19 +7,24 @@
     "core:default",
     "core:window:allow-start-dragging",
     "dialog:default",
-    "dialog:allow-open",
-    "opener:default",
     "opener:allow-reveal-item-in-dir",
     {
       "identifier": "opener:allow-open-url",
       "allow": [
+        { "url": "http://127.0.0.1" },
+        { "url": "http://127.0.0.1/*" },
         { "url": "http://127.0.0.1:*" },
+        { "url": "http://localhost" },
+        { "url": "http://localhost/*" },
         { "url": "http://localhost:*" },
         { "url": "http://*.test" },
+        { "url": "http://*.test/*" },
         { "url": "http://*.test:*" },
         { "url": "http://192.168.*" },
         { "url": "http://10.*" },
-        { "url": "http://172.*" },
+        { "url": "http://172.1[6-9].*" },
+        { "url": "http://172.2[0-9].*" },
+        { "url": "http://172.3[0-1].*" },
         { "url": "https://*" }
       ]
     }

@@ -674,10 +674,16 @@ pub async fn install_runtime(
         }
 
         total_bytes = resp.content_length().unwrap_or(0);
-        let archive_name = target
-            .filename
-            .clone()
-            .unwrap_or_else(|| format!("download.{}", target.format));
+        let archive_name = match target.filename.as_deref() {
+            Some(f) => match validate_manifest_filename(f) {
+                Ok(valid) => valid.to_string(),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    return Err(e);
+                }
+            },
+            None => format!("download.{}", target.format),
+        };
         let archive_path = staging_dir.join(&archive_name);
 
         let mut file = File::create(&archive_path)
@@ -767,7 +773,10 @@ pub async fn install_runtime(
                 }
                 "zip" => extract_zip(&archive_clone, &extract_clone, strip),
                 "raw" => {
-                    let target_name = raw_filename.unwrap_or_else(|| "binary".to_string());
+                    let target_name = match raw_filename.as_deref() {
+                        Some(f) => validate_manifest_filename(f)?,
+                        None => "binary",
+                    };
                     fs::copy(&archive_clone, extract_clone.join(target_name))
                         .map_err(|e| format!("Failed copying binary: {}", e))?;
                     Ok(())
@@ -1337,6 +1346,18 @@ pub fn set_project_pin(
     Ok(parsed.runtimes)
 }
 
+fn validate_manifest_filename(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
+        return Err(format!("Invalid target filename '{}'", raw));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err(format!("Invalid target filename '{}'", raw)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1389,5 +1410,15 @@ mod tests {
         assert!(validate_runtime_version(".hidden").is_err());
         assert!(validate_runtime_version("8.4/bin").is_err());
         assert!(validate_runtime_version("").is_err());
+    }
+
+    #[test]
+    fn validates_manifest_target_filenames() {
+        assert_eq!(validate_manifest_filename("composer.phar").unwrap(), "composer.phar");
+        assert!(validate_manifest_filename("../evil").is_err());
+        assert!(validate_manifest_filename("/etc/passwd").is_err());
+        assert!(validate_manifest_filename(r"C:\evil.exe").is_err());
+        assert!(validate_manifest_filename("sub/bin").is_err());
+        assert!(validate_manifest_filename("").is_err());
     }
 }

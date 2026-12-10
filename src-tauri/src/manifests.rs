@@ -17,6 +17,7 @@ pub fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("Workbench/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
     Ok(SHARED_HTTP_CLIENT.get_or_init(|| client))
@@ -161,6 +162,7 @@ pub fn manifests_cache_dir() -> PathBuf {
 }
 
 pub fn manifest_base_url() -> String {
+    #[cfg(any(debug_assertions, test))]
     if let Ok(custom) = std::env::var("WORKBENCH_MANIFEST_BASE_URL") {
         let trimmed = custom.trim().trim_end_matches('/');
         if trimmed.starts_with("https://") {
@@ -239,6 +241,7 @@ pub fn verify_ed25519_hex(payload: &[u8], sig_hex: &str, pubkey_hex: &str) -> Re
 }
 
 fn active_pubkey_hex() -> Option<String> {
+    #[cfg(any(debug_assertions, test))]
     if let Ok(env_pk) = std::env::var("WORKBENCH_MANIFEST_PUBKEY") {
         let trimmed = env_pk.trim();
         if !trimmed.is_empty() {
@@ -251,9 +254,50 @@ fn active_pubkey_hex() -> Option<String> {
         .map(str::to_string)
 }
 
+fn validate_runtimes_manifest_bytes(bytes: &[u8]) -> Result<RuntimesManifestFile, String> {
+    let parsed: RuntimesManifestFile = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid remote manifest JSON: {}", e))?;
+    if parsed.schema_version > MAX_SUPPORTED_SCHEMA_VERSION {
+        return Err(
+            "Remote manifest requires a newer version of Workbench. Please update Workbench."
+                .to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
+fn validate_services_manifest_bytes(bytes: &[u8]) -> Result<ServicesManifestFile, String> {
+    let parsed: ServicesManifestFile = serde_json::from_slice(bytes)
+        .map_err(|e| format!("Invalid remote manifest JSON: {}", e))?;
+    if parsed.schema_version > MAX_SUPPORTED_SCHEMA_VERSION {
+        return Err(
+            "Remote manifest requires a newer version of Workbench. Please update Workbench."
+                .to_string(),
+        );
+    }
+    Ok(parsed)
+}
+
+fn write_atomic_file(dir: &std::path::Path, prefix: &str, dest: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{}.tmp", prefix, std::process::id(), seq));
+    if let Err(e) = fs::write(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing temp manifest cache: {}", e));
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed committing cached {}: {}", prefix, e));
+    }
+    Ok(())
+}
+
 async fn fetch_and_cache_manifest(
     client: &reqwest::Client,
     name: &str,
+    validate: fn(&[u8]) -> Result<(), String>,
 ) -> Result<(Vec<u8>, bool), String> {
     let base = manifest_base_url();
     let json_url = format!("{}/{}.json", base, name);
@@ -267,92 +311,107 @@ async fn fetch_and_cache_manifest(
     let sig_path = cache_dir.join(format!("{}.json.sig", name));
     let etag_path = cache_dir.join(format!("{}.etag", name));
 
-    let mut req = client.get(&json_url);
-    if json_path.is_file() {
-        if let Ok(etag) = fs::read_to_string(&etag_path) {
-            let trimmed = etag.trim();
-            if !trimmed.is_empty() {
-                req = req.header("If-None-Match", trimmed);
-            }
-        }
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Failed fetching {}: {}", json_url, e))?;
-
     let pubkey_opt = active_pubkey_hex();
 
-    if resp.status() == reqwest::StatusCode::NOT_MODIFIED && json_path.is_file() {
-        let cached = fs::read(&json_path)
-            .map_err(|e| format!("Failed reading cached {}.json: {}", name, e))?;
-        let mut verified = false;
-        if let Some(ref pk) = pubkey_opt {
-            let sig_hex = fs::read_to_string(&sig_path)
-                .map_err(|_| format!("Missing cached signature for {}.json", name))?;
-            verify_ed25519_hex(&cached, &sig_hex, pk)?;
-            verified = true;
+    for attempt in 0..2 {
+        let mut req = client.get(&json_url).timeout(Duration::from_secs(45));
+        let can_use_etag =
+            attempt == 0 && json_path.is_file() && (pubkey_opt.is_none() || sig_path.is_file());
+        if can_use_etag {
+            if let Ok(etag) = fs::read_to_string(&etag_path) {
+                let trimmed = etag.trim();
+                if !trimmed.is_empty() {
+                    req = req.header("If-None-Match", trimmed);
+                }
+            }
         }
-        return Ok((cached, verified));
-    }
 
-    if !resp.status().is_success() {
-        return Err(format!("Manifest {} returned HTTP {}", json_url, resp.status()));
-    }
-
-    let new_etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
-    let payload = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading {} body: {}", json_url, e))?
-        .to_vec();
-
-    let mut sig_hex_opt: Option<String> = None;
-    let mut verified = false;
-
-    if let Some(ref pk) = pubkey_opt {
-        let sig_resp = client
-            .get(&sig_url)
+        let resp = req
             .send()
             .await
-            .map_err(|e| format!("Failed fetching signature {}: {}", sig_url, e))?;
-        if !sig_resp.status().is_success() {
-            return Err(format!(
-                "Manifest signature {} returned HTTP {}",
-                sig_url,
-                sig_resp.status()
-            ));
+            .map_err(|e| format!("Failed fetching {}: {}", json_url, e))?;
+
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED && json_path.is_file() {
+            let cached_res: Result<(Vec<u8>, bool), String> = (|| {
+                let cached = fs::read(&json_path)
+                    .map_err(|e| format!("Failed reading cached {}.json: {}", name, e))?;
+                let mut verified = false;
+                if let Some(ref pk) = pubkey_opt {
+                    let sig_hex = fs::read_to_string(&sig_path)
+                        .map_err(|_| format!("Missing cached signature for {}.json", name))?;
+                    verify_ed25519_hex(&cached, &sig_hex, pk)?;
+                    verified = true;
+                }
+                validate(&cached)?;
+                Ok((cached, verified))
+            })();
+            match cached_res {
+                Ok(pair) => return Ok(pair),
+                Err(_) if attempt == 0 => {
+                    let _ = fs::remove_file(&etag_path);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let sig_hex = sig_resp
-            .text()
+
+        if !resp.status().is_success() {
+            return Err(format!("Manifest {} returned HTTP {}", json_url, resp.status()));
+        }
+
+        let new_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let payload = resp
+            .bytes()
             .await
-            .map_err(|e| format!("Failed reading signature {}: {}", sig_url, e))?;
-        verify_ed25519_hex(&payload, &sig_hex, pk)?;
-        sig_hex_opt = Some(sig_hex);
-        verified = true;
+            .map_err(|e| format!("Failed reading {} body: {}", json_url, e))?
+            .to_vec();
+
+        let mut sig_hex_opt: Option<String> = None;
+        let mut verified = false;
+
+        if let Some(ref pk) = pubkey_opt {
+            let sig_resp = client
+                .get(&sig_url)
+                .timeout(Duration::from_secs(45))
+                .send()
+                .await
+                .map_err(|e| format!("Failed fetching signature {}: {}", sig_url, e))?;
+            if !sig_resp.status().is_success() {
+                return Err(format!(
+                    "Manifest signature {} returned HTTP {}",
+                    sig_url,
+                    sig_resp.status()
+                ));
+            }
+            let sig_hex = sig_resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed reading signature {}: {}", sig_url, e))?;
+            verify_ed25519_hex(&payload, &sig_hex, pk)?;
+            sig_hex_opt = Some(sig_hex);
+            verified = true;
+        }
+
+        // Validate JSON and schema_version before touching the cached manifest on disk.
+        validate(&payload)?;
+
+        if let Some(sig_hex) = sig_hex_opt {
+            write_atomic_file(&cache_dir, &format!("{}.sig", name), &sig_path, sig_hex.as_bytes())?;
+        }
+        write_atomic_file(&cache_dir, name, &json_path, &payload)?;
+        if let Some(etag) = new_etag {
+            let _ = write_atomic_file(&cache_dir, &format!("{}.etag", name), &etag_path, etag.as_bytes());
+        }
+
+        return Ok((payload, verified));
     }
 
-    // Write atomically via temp file in cache dir
-    let tmp_json = cache_dir.join(format!(".{}.{}.tmp", name, std::process::id()));
-    fs::write(&tmp_json, &payload)
-        .map_err(|e| format!("Failed writing temp manifest cache: {}", e))?;
-    fs::rename(&tmp_json, &json_path)
-        .map_err(|e| format!("Failed committing cached {}.json: {}", name, e))?;
-
-    if let Some(sig_hex) = sig_hex_opt {
-        let _ = fs::write(&sig_path, sig_hex);
-    }
-    if let Some(etag) = new_etag {
-        let _ = fs::write(&etag_path, etag);
-    }
-
-    Ok((payload, verified))
+    Err(format!("Failed fetching {}", json_url))
 }
 
 /// Fetches and verifies both remote manifests (`runtimes.json` and `services.json`),
@@ -372,46 +431,35 @@ pub async fn refresh_remote_manifests() -> CatalogSyncStatus {
         }
     };
 
-    let rt_res = fetch_and_cache_manifest(client, "runtimes").await;
-    let svc_res = fetch_and_cache_manifest(client, "services").await;
+    let rt_res = fetch_and_cache_manifest(client, "runtimes", |b| {
+        validate_runtimes_manifest_bytes(b).map(|_| ())
+    })
+    .await;
+    let svc_res = fetch_and_cache_manifest(client, "services", |b| {
+        validate_services_manifest_bytes(b).map(|_| ())
+    })
+    .await;
 
     match (rt_res, svc_res) {
         (Ok((rt_bytes, rt_ver)), Ok((svc_bytes, svc_ver))) => {
-            let rt_parsed = serde_json::from_slice::<RuntimesManifestFile>(&rt_bytes);
-            let svc_parsed = serde_json::from_slice::<ServicesManifestFile>(&svc_bytes);
+            let rt_parsed = validate_runtimes_manifest_bytes(&rt_bytes);
+            let svc_parsed = validate_services_manifest_bytes(&svc_bytes);
             match (rt_parsed, svc_parsed) {
-                (Ok(rt), Ok(svc)) => {
-                    if rt.schema_version > MAX_SUPPORTED_SCHEMA_VERSION
-                        || svc.schema_version > MAX_SUPPORTED_SCHEMA_VERSION
-                    {
-                        return CatalogSyncStatus {
-                            synced: false,
-                            runtimes_count: 0,
-                            services_count: 0,
-                            generated_at: rt.generated_at.or(svc.generated_at),
-                            signature_verified: rt_ver && svc_ver,
-                            error: Some(
-                                "Remote manifest requires a newer version of Workbench. Please update Workbench."
-                                    .to_string(),
-                            ),
-                        };
-                    }
-                    CatalogSyncStatus {
-                        synced: true,
-                        runtimes_count: rt.runtimes.len(),
-                        services_count: svc.services.len(),
-                        generated_at: rt.generated_at.or(svc.generated_at),
-                        signature_verified: rt_ver && svc_ver,
-                        error: None,
-                    }
-                }
+                (Ok(rt), Ok(svc)) => CatalogSyncStatus {
+                    synced: true,
+                    runtimes_count: rt.runtimes.len(),
+                    services_count: svc.services.len(),
+                    generated_at: rt.generated_at.or(svc.generated_at),
+                    signature_verified: rt_ver && svc_ver,
+                    error: None,
+                },
                 (Err(e), _) | (_, Err(e)) => CatalogSyncStatus {
                     synced: false,
                     runtimes_count: 0,
                     services_count: 0,
                     generated_at: None,
                     signature_verified: false,
-                    error: Some(format!("Invalid remote manifest JSON: {}", e)),
+                    error: Some(e),
                 },
             }
         }
@@ -514,5 +562,21 @@ mod tests {
             compare_semver("12.3.10", "12.3.4"),
             std::cmp::Ordering::Greater
         );
+    }
+
+    #[test]
+    fn validates_manifest_schema_version_and_decode_hex() {
+        let too_new = br#"{"schema_version":99,"runtimes":[]}"#;
+        assert!(validate_runtimes_manifest_bytes(too_new).is_err());
+
+        let too_new_svc = br#"{"schema_version":99,"services":[]}"#;
+        assert!(validate_services_manifest_bytes(too_new_svc).is_err());
+
+        let valid = br#"{"schema_version":2,"runtimes":[]}"#;
+        assert!(validate_runtimes_manifest_bytes(valid).is_ok());
+
+        assert!(decode_hex("abc").is_err());
+        assert!(decode_hex("zzzz").is_err());
+        assert_eq!(decode_hex("0aFF").unwrap(), vec![0x0a, 0xff]);
     }
 }

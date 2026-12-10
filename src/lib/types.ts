@@ -65,6 +65,16 @@ export interface WorkbenchConfig {
 	initial_setup_completed?: boolean;
 }
 
+export interface WorkbenchConfigPatch {
+	delete_mode?: DeleteMode;
+	stale_days?: number;
+	theme?: 'system' | 'light' | 'dark' | string;
+	disabled_services?: string[];
+	disabled_runtimes?: string[];
+	auto_check_updates?: boolean;
+	initial_setup_completed?: boolean;
+}
+
 export interface GitHubStatus {
 	connected: boolean;
 	user_login: string | null;

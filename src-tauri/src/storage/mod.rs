@@ -362,6 +362,30 @@ pub fn inspect_project_fast(dir: &Path) -> Option<ProjectInfo> {
     inspect_project_inner(dir, false)
 }
 
+fn cleanable_dir_stats(dir: &Path, compute_sizes: bool) -> (bool, u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (false, 0);
+    };
+    let mut has_cleanable = false;
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.file_name().is_some_and(|n| n == ".gitignore") {
+            continue;
+        }
+        has_cleanable = true;
+        if compute_sizes {
+            let is_symlink = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false);
+            if is_symlink {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(1);
+            } else {
+                total += dir_size_bytes(&p);
+            }
+        }
+    }
+    (has_cleanable, total)
+}
+
 fn inspect_project_inner(dir: &Path, compute_sizes: bool) -> Option<ProjectInfo> {
     let kinds = detect_project_kinds(dir);
     if kinds.is_empty() {
@@ -394,17 +418,28 @@ fn inspect_project_inner(dir: &Path, compute_sizes: bool) -> Option<ProjectInfo>
         .iter()
         .filter_map(|spec| {
             let abs = dir.join(spec.rel_path);
-            if !abs.exists() {
-                return None;
-            }
-            let size = if compute_sizes {
-                let s = dir_size_bytes(&abs);
-                if s == 0 {
+            let size = if spec.clean_contents_only {
+                if !abs.is_dir() {
+                    return None;
+                }
+                let (has_cleanable, s) = cleanable_dir_stats(&abs, compute_sizes);
+                if !has_cleanable || (compute_sizes && s == 0) {
                     return None;
                 }
                 s
             } else {
-                0
+                if !abs.exists() {
+                    return None;
+                }
+                if compute_sizes {
+                    let s = dir_size_bytes(&abs);
+                    if s == 0 {
+                        return None;
+                    }
+                    s
+                } else {
+                    0
+                }
             };
             Some(ArtifactInfo {
                 rel_path: spec.rel_path.to_string(),
@@ -514,25 +549,89 @@ pub fn scan_workspaces(roots: &[String]) -> ScanResult {
     }
 }
 
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    if meta.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+}
+
 fn remove_path(path: &Path, mode: &DeleteMode) -> Result<(), String> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(());
     };
     if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if meta.file_type().is_symlink_dir() {
+                return fs::remove_dir(path)
+                    .map_err(|e| format!("Failed to remove dir symlink {}: {}", path.display(), e));
+            }
+        }
         return fs::remove_file(path)
             .map_err(|e| format!("Failed to remove symlink {}: {}", path.display(), e));
     }
     match mode {
-        DeleteMode::Trash => trash::delete(path)
-            .map_err(|e| format!("Failed to move {} to trash: {}", path.display(), e)),
+        DeleteMode::Trash => {
+            let clean = strip_windows_verbatim_prefix(path);
+            trash::delete(&clean)
+                .map_err(|e| format!("Failed to move {} to trash: {}", clean.display(), e))
+        }
         DeleteMode::Permanent => {
-            if meta.is_dir() {
+            let res = if meta.is_dir() {
                 fs::remove_dir_all(path)
-                    .map_err(|e| format!("Failed to remove dir {}: {}", path.display(), e))
             } else {
                 fs::remove_file(path)
-                    .map_err(|e| format!("Failed to remove file {}: {}", path.display(), e))
-            }
+            };
+            #[cfg(windows)]
+            let res = match res {
+                Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    clear_readonly_recursive(path);
+                    if meta.is_dir() {
+                        fs::remove_dir_all(path)
+                    } else {
+                        fs::remove_file(path)
+                    }
+                }
+                other => other,
+            };
+            res.map_err(|e| {
+                let kind = if meta.is_dir() { "dir" } else { "file" };
+                format!("Failed to remove {} {}: {}", kind, path.display(), e)
+            })
         }
     }
 }
@@ -566,7 +665,35 @@ pub fn hibernate_project(
             }
         }
         let target = proj_dir.join(&artifact.rel_path);
-        // Safety guard: canonical path MUST stay strictly inside canonical_project
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        let parent_inside = target
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .is_some_and(|cp| cp.starts_with(&canonical_project));
+        if !parent_inside {
+            errors.push(format!("Blocked unsafe path outside project: {}", artifact.rel_path));
+            continue;
+        }
+
+        // Handle symlinks without following them into in-project targets, while still blocking
+        // symlinks whose resolved destination escapes the project root.
+        if meta.file_type().is_symlink() {
+            if let Ok(canon) = fs::canonicalize(&target) {
+                if !canon.starts_with(&canonical_project) || canon == canonical_project {
+                    errors.push(format!("Blocked unsafe path outside project: {}", artifact.rel_path));
+                    continue;
+                }
+            }
+            match remove_path(&target, mode) {
+                Ok(()) => deleted_artifacts.push(artifact.rel_path),
+                Err(e) => errors.push(e),
+            }
+            continue;
+        }
+
+        // Non-symlink containment check (avoid passing `\\?\` canonical paths to Win32 `trash`).
         let Ok(canonical_target) = fs::canonicalize(&target) else {
             continue;
         };
@@ -575,30 +702,41 @@ pub fn hibernate_project(
             continue;
         }
 
-        if artifact.clean_contents_only && canonical_target.is_dir() {
-            match fs::read_dir(&canonical_target) {
+        if artifact.clean_contents_only && meta.is_dir() {
+            match fs::read_dir(&target) {
                 Ok(entries) => {
                     let mut had_err = false;
+                    let mut deleted_count = 0usize;
                     for entry in entries.flatten() {
                         let p = entry.path();
                         // Preserve .gitignore inside Laravel storage dirs
                         if p.file_name().map(|n| n == ".gitignore").unwrap_or(false) {
                             continue;
                         }
-                        if let Err(e) = remove_path(&p, mode) {
-                            errors.push(e);
-                            had_err = true;
+                        let entry_bytes = if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false) {
+                            entry.metadata().map(|m| m.len()).unwrap_or(0)
+                        } else {
+                            dir_size_bytes(&p)
+                        };
+                        match remove_path(&p, mode) {
+                            Ok(()) => {
+                                deleted_count += 1;
+                                bytes_reclaimed += entry_bytes;
+                            }
+                            Err(e) => {
+                                errors.push(e);
+                                had_err = true;
+                            }
                         }
                     }
-                    if !had_err {
-                        bytes_reclaimed += artifact.size_bytes;
+                    if !had_err && deleted_count > 0 {
                         deleted_artifacts.push(artifact.rel_path);
                     }
                 }
                 Err(e) => errors.push(format!("Failed reading {}: {}", artifact.rel_path, e)),
             }
         } else {
-            match remove_path(&canonical_target, mode) {
+            match remove_path(&target, mode) {
                 Ok(()) => {
                     bytes_reclaimed += artifact.size_bytes;
                     deleted_artifacts.push(artifact.rel_path);
@@ -793,6 +931,19 @@ mod tests {
         assert!(proj.join("artisan").is_file());
         assert!(proj.join("composer.json").is_file());
         assert!(proj.join("storage/logs/.gitignore").is_file());
+
+        // Preserved .gitignore must NOT leave the project marked un-hibernated or yield fake reclaimed bytes
+        let after = inspect_project(&proj).expect("should still inspect Laravel");
+        assert!(after.hibernated);
+        assert_eq!(after.total_reclaimable_bytes, 0);
+        let repeat = hibernate_project(
+            &proj.to_string_lossy(),
+            None,
+            &DeleteMode::Permanent,
+        )
+        .unwrap();
+        assert_eq!(repeat.bytes_reclaimed, 0);
+        assert!(repeat.deleted_artifacts.is_empty());
     }
 
     #[test]
@@ -842,5 +993,26 @@ mod tests {
         .unwrap();
         assert!(res.errors.iter().any(|e| e.contains("Blocked unsafe path")));
         assert!(outside.join("important.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hibernate_unlinks_in_project_symlink_without_deleting_target() {
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("flutter-app");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("pubspec.yaml"), "name: demo").unwrap();
+        fs::write(proj.join("src/keep.txt"), "source code").unwrap();
+        std::os::unix::fs::symlink(proj.join("src"), proj.join("build")).unwrap();
+
+        let res = hibernate_project(
+            &proj.to_string_lossy(),
+            None,
+            &DeleteMode::Permanent,
+        )
+        .unwrap();
+        assert!(res.errors.is_empty());
+        assert!(fs::symlink_metadata(proj.join("build")).is_err());
+        assert!(proj.join("src/keep.txt").is_file());
     }
 }

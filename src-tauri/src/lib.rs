@@ -36,6 +36,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             share::kill_orphans();
+            databases::cleanup_stale_temp_defaults();
             dns::spawn_local_test_dns();
             tray::init_tray(app)?;
             tauri::async_runtime::spawn(async {

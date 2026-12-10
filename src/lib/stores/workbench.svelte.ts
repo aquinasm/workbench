@@ -25,7 +25,8 @@ import type {
 	UpdateCheckResult,
 	VcRedistStatus,
 	WakeLogEvent,
-	WorkbenchConfig
+	WorkbenchConfig,
+	WorkbenchConfigPatch
 } from '$lib/types';
 
 class WorkbenchStore {
@@ -77,6 +78,7 @@ class WorkbenchStore {
 
 	private unlisteners: UnlistenFn[] = [];
 	private scanInFlight = 0;
+	private saveConfigChain: Promise<void> = Promise.resolve();
 
 	// Toast feedback
 	toastMessage = $state<string | null>(null);
@@ -622,15 +624,18 @@ class WorkbenchStore {
 		}
 	}
 
-	async saveConfig(partial: Partial<WorkbenchConfig>) {
-		const next: WorkbenchConfig = { ...this.config, ...partial };
-		try {
-			this.config = await api.updateConfig(next);
-			this.applyTheme(this.config.theme);
-			this.showToast('Preferences saved', 'success');
-		} catch (e) {
-			this.showToast(`Failed saving config: ${e}`, 'error');
-		}
+	async saveConfig(partial: WorkbenchConfigPatch) {
+		const run = this.saveConfigChain.then(async () => {
+			try {
+				this.config = await api.updateConfig(partial);
+				this.applyTheme(this.config.theme);
+				this.showToast('Preferences saved', 'success');
+			} catch (e) {
+				this.showToast(`Failed saving config: ${e}`, 'error');
+			}
+		});
+		this.saveConfigChain = run.catch(() => {});
+		return run;
 	}
 
 	async hibernateOne(projectPath: string, selectedArtifacts?: string[], mode?: DeleteMode) {

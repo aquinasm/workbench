@@ -1,5 +1,5 @@
 use crate::config::{load_config, modify_config, workbench_home, DbServerProfile};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -103,6 +103,9 @@ pub fn validate_identifier(raw: &str, label: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err(format!("{} must be between 1 and 64 characters.", label));
     }
+    if trimmed.starts_with('-') {
+        return Err(format!("{} cannot start with '-'.", label));
+    }
     if !trimmed
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '$')
@@ -150,9 +153,13 @@ impl TempMysqlDefaultsFile {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Failed creating data dir for DB client config: {}", e))?;
 
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = dir.join(format!(".my-{}-{}.cnf", pid, unique));
+        let path = dir.join(format!(".my-{}-{}-{}.cnf", pid, nanos, unique));
 
         let escaped = password
             .replace('\\', "\\\\")
@@ -187,13 +194,36 @@ impl TempMysqlDefaultsFile {
     }
 
     fn arg(&self) -> String {
-        format!("--defaults-extra-file={}", self.path.display())
+        format!("--defaults-file={}", self.path.display())
     }
 }
 
 impl Drop for TempMysqlDefaultsFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn apply_defaults_arg(cmd: &mut Command, creds: &Option<TempMysqlDefaultsFile>) {
+    if let Some(ref cf) = creds {
+        cmd.arg(cf.arg());
+    } else {
+        cmd.arg("--no-defaults");
+    }
+}
+
+/// Removes leftover temporary `.my-*.cnf` credential files left by crashes or forced exits.
+pub fn cleanup_stale_temp_defaults() {
+    let dir = workbench_home().join("data");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".my-") && name.ends_with(".cnf") {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -288,9 +318,7 @@ fn run_sql_stdin(server: &DbServerProfile, sql: &str) -> Result<String, String> 
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if let Some(ref cf) = _creds_file {
-        cmd.arg(cf.arg());
-    }
+    apply_defaults_arg(&mut cmd, &_creds_file);
     cmd.args(build_base_args(server))
         .args(["--batch", "--skip-column-names"])
         .stdin(Stdio::piped())
@@ -302,9 +330,13 @@ fn run_sql_stdin(server: &DbServerProfile, sql: &str) -> Result<String, String> 
         .map_err(|e| format!("Failed spawning SQL client: {}", e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(sql.as_bytes())
-            .map_err(|e| format!("Failed writing SQL statement: {}", e))?;
+        if let Err(e) = stdin.write_all(sql.as_bytes()) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed writing SQL statement: {}", e));
+            }
+        }
     }
 
     let out = child
@@ -335,9 +367,7 @@ fn run_sql_query(server: &DbServerProfile, sql: &str) -> Result<String, String> 
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if let Some(ref cf) = _creds_file {
-        cmd.arg(cf.arg());
-    }
+    apply_defaults_arg(&mut cmd, &_creds_file);
     cmd.args(build_base_args(server))
         .args(["--batch", "--skip-column-names", "-e", sql]);
 
@@ -627,16 +657,25 @@ pub fn revoke_user_from_database(
     Ok(())
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Strips `DEFINER=` clauses from mysqldump/mariadb-dump SQL lines so backups
 /// can be imported cleanly under any local or remote database user.
 pub fn strip_sql_definer_line(line: &str) -> String {
-    if !line.contains("DEFINER=") {
+    if find_ascii_case_insensitive(line, "DEFINER=").is_none() {
         return line.to_string();
     }
     let mut s = line.to_string();
 
     // 1. Strip conditional comment wrapper: /*!50013 DEFINER=`user`@`host` SQL SECURITY DEFINER */
-    while let Some(start) = s.find("/*!50013 DEFINER=") {
+    while let Some(start) = find_ascii_case_insensitive(&s, "/*!50013 DEFINER=") {
         if let Some(end_rel) = s[start..].find("*/") {
             let end = start + end_rel + 2;
             s.replace_range(start..end, "");
@@ -646,7 +685,7 @@ pub fn strip_sql_definer_line(line: &str) -> String {
     }
 
     // 2. Strip inline `DEFINER=`user`@`host` ` or `DEFINER='user'@'host' `
-    while let Some(start) = s.find("DEFINER=") {
+    while let Some(start) = find_ascii_case_insensitive(&s, "DEFINER=") {
         let rest = &s[start + "DEFINER=".len()..];
         let mut end_offset = 0usize;
         let bytes = rest.as_bytes();
@@ -733,6 +772,9 @@ fn run_dump_to_file(
     extra_args: &[String],
     output_path: &str,
 ) -> Result<u64, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let emit_err = |msg: &str| {
         let _ = app.emit(
             "db-transfer-progress",
@@ -748,6 +790,11 @@ fn run_dump_to_file(
             },
         );
     };
+
+    if let Err(e) = ensure_mysql_compatible(server) {
+        emit_err(&e);
+        return Err(e);
+    }
 
     let _ = app.emit(
         "db-transfer-progress",
@@ -770,7 +817,20 @@ fn run_dump_to_file(
             return Err(e);
         }
     };
-    let out_file = match File::create(output_path) {
+
+    let out_path = Path::new(output_path);
+    let out_parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let out_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.sql");
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = out_parent.join(format!(".{}.{}.{}.tmp", out_name, std::process::id(), seq));
+
+    let tmp_file = match File::create(&tmp_path) {
         Ok(f) => f,
         Err(e) => {
             let msg = format!("Failed creating export file {}: {}", output_path, e);
@@ -783,6 +843,7 @@ fn run_dump_to_file(
         match TempMysqlDefaultsFile::create(&server.password) {
             Ok(cf) => Some(cf),
             Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
                 emit_err(&e);
                 return Err(e);
             }
@@ -794,9 +855,7 @@ fn run_dump_to_file(
     let mut cmd = Command::new(bin);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if let Some(ref cf) = _creds_file {
-        cmd.arg(cf.arg());
-    }
+    apply_defaults_arg(&mut cmd, &_creds_file);
     cmd.args(build_dump_base_args(server))
         .args([
             "--single-transaction",
@@ -818,16 +877,21 @@ fn run_dump_to_file(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
             let msg = format!("Failed running dump client: {}", e);
             emit_err(&msg);
             return Err(msg);
         }
     };
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed capturing dump stdout".to_string())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&tmp_path);
+        let msg = "Failed capturing dump stdout".to_string();
+        emit_err(&msg);
+        return Err(msg);
+    };
     let stderr = child.stderr.take();
 
     // Drain stderr concurrently on a background thread so it can never deadlock
@@ -840,113 +904,69 @@ fn run_dump_to_file(
     });
 
     let use_gzip = output_path.to_ascii_lowercase().ends_with(".gz");
-    let mut streamed_bytes: u64 = 0;
     let mut last_emitted: u64 = 0;
-    let mut saw_dump_completed = false;
 
-    let write_res: Result<(), String> = (|| {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
+    let write_res: Result<(u64, bool), String> = {
+        let mut on_bytes = |streamed_bytes: u64| {
+            if streamed_bytes.saturating_sub(last_emitted) >= 262_144 {
+                last_emitted = streamed_bytes;
+                let _ = app.emit(
+                    "db-transfer-progress",
+                    DbTransferProgressEvent {
+                        op: "export".to_string(),
+                        target: target_label.to_string(),
+                        stage: "running".to_string(),
+                        bytes_processed: streamed_bytes,
+                        total_bytes: 0,
+                        percent: 0,
+                        file_path: Some(output_path.to_string()),
+                        message: format!("Exporting {}...", target_label),
+                    },
+                );
+            }
+        };
         if use_gzip {
-            let mut encoder = GzEncoder::new(BufWriter::new(out_file), Compression::default());
-            loop {
-                line.clear();
-                let n = reader
-                    .read_line(&mut line)
-                    .map_err(|e| format!("Failed reading dump stream: {}", e))?;
-                if n == 0 {
-                    break;
-                }
-                if line.starts_with("-- Dump completed") {
-                    saw_dump_completed = true;
-                }
-                let cleaned = strip_sql_definer_line(&line);
-                encoder
-                    .write_all(cleaned.as_bytes())
-                    .map_err(|e| format!("Failed writing gzipped dump: {}", e))?;
-                streamed_bytes += cleaned.len() as u64;
-                if streamed_bytes.saturating_sub(last_emitted) >= 262_144 {
-                    last_emitted = streamed_bytes;
-                    let _ = app.emit(
-                        "db-transfer-progress",
-                        DbTransferProgressEvent {
-                            op: "export".to_string(),
-                            target: target_label.to_string(),
-                            stage: "running".to_string(),
-                            bytes_processed: streamed_bytes,
-                            total_bytes: 0,
-                            percent: 0,
-                            file_path: Some(output_path.to_string()),
-                            message: format!("Exporting {}...", target_label),
-                        },
-                    );
-                }
+            let mut encoder = GzEncoder::new(BufWriter::new(tmp_file), Compression::default());
+            let res = stream_sanitized_export(stdout, &mut encoder, &mut on_bytes);
+            match res {
+                Ok(pair) => encoder
+                    .finish()
+                    .map(|_| pair)
+                    .map_err(|e| format!("Failed finalizing gzipped dump: {}", e)),
+                Err(e) => Err(e),
             }
-            encoder
-                .finish()
-                .map_err(|e| format!("Failed finalizing gzipped dump: {}", e))?;
         } else {
-            let mut writer = BufWriter::new(out_file);
-            loop {
-                line.clear();
-                let n = reader
-                    .read_line(&mut line)
-                    .map_err(|e| format!("Failed reading dump stream: {}", e))?;
-                if n == 0 {
-                    break;
-                }
-                if line.starts_with("-- Dump completed") {
-                    saw_dump_completed = true;
-                }
-                let cleaned = strip_sql_definer_line(&line);
-                writer
-                    .write_all(cleaned.as_bytes())
-                    .map_err(|e| format!("Failed writing SQL dump: {}", e))?;
-                streamed_bytes += cleaned.len() as u64;
-                if streamed_bytes.saturating_sub(last_emitted) >= 262_144 {
-                    last_emitted = streamed_bytes;
-                    let _ = app.emit(
-                        "db-transfer-progress",
-                        DbTransferProgressEvent {
-                            op: "export".to_string(),
-                            target: target_label.to_string(),
-                            stage: "running".to_string(),
-                            bytes_processed: streamed_bytes,
-                            total_bytes: 0,
-                            percent: 0,
-                            file_path: Some(output_path.to_string()),
-                            message: format!("Exporting {}...", target_label),
-                        },
-                    );
-                }
-            }
-            writer
-                .flush()
-                .map_err(|e| format!("Failed flushing SQL dump: {}", e))?;
+            let mut writer = BufWriter::new(tmp_file);
+            stream_sanitized_export(stdout, &mut writer, &mut on_bytes)
         }
-        Ok(())
-    })();
+    };
 
     let status = child
         .wait()
         .map_err(|e| format!("Failed waiting for dump client: {}", e))?;
     let stderr_text = stderr_handle.join().unwrap_or_default().trim().to_string();
 
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(output_path);
-        emit_err(&e);
-        return Err(e);
-    }
+    let (streamed_bytes, saw_dump_completed) = match write_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            emit_err(&e);
+            return Err(e);
+        }
+    };
 
-    let bytes = Path::new(output_path)
-        .metadata()
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let tmp_bytes = tmp_path.metadata().map(|m| m.len()).unwrap_or(0);
 
     if !status.success() {
         // With --force, mariadb-dump skips broken views/objects, logs them to stderr,
         // finishes the remaining databases, and writes "-- Dump completed".
-        if saw_dump_completed && streamed_bytes > 0 && bytes > 0 {
+        if saw_dump_completed && streamed_bytes > 0 && tmp_bytes > 0 {
+            if let Err(e) = fs::rename(&tmp_path, out_path) {
+                let _ = fs::remove_file(&tmp_path);
+                let msg = format!("Failed finalizing export file {}: {}", output_path, e);
+                emit_err(&msg);
+                return Err(msg);
+            }
             let warn_msg = if stderr_text.is_empty() {
                 format!(
                     "Exported {} with warnings (exit status {}).",
@@ -961,17 +981,17 @@ fn run_dump_to_file(
                     op: "export".to_string(),
                     target: target_label.to_string(),
                     stage: "warning".to_string(),
-                    bytes_processed: bytes,
-                    total_bytes: bytes,
+                    bytes_processed: tmp_bytes,
+                    total_bytes: tmp_bytes,
                     percent: 100,
                     file_path: Some(output_path.to_string()),
                     message: warn_msg,
                 },
             );
-            return Ok(bytes);
+            return Ok(tmp_bytes);
         }
 
-        let _ = fs::remove_file(output_path);
+        let _ = fs::remove_file(&tmp_path);
         let msg = if stderr_text.is_empty() {
             format!("Export failed with status {}", status)
         } else {
@@ -980,6 +1000,15 @@ fn run_dump_to_file(
         emit_err(&msg);
         return Err(msg);
     }
+
+    if let Err(e) = fs::rename(&tmp_path, out_path) {
+        let _ = fs::remove_file(&tmp_path);
+        let msg = format!("Failed finalizing export file {}: {}", output_path, e);
+        emit_err(&msg);
+        return Err(msg);
+    }
+
+    let bytes = out_path.metadata().map(|m| m.len()).unwrap_or(tmp_bytes);
 
     let _ = app.emit(
         "db-transfer-progress",
@@ -998,34 +1027,89 @@ fn run_dump_to_file(
     Ok(bytes)
 }
 
+fn stream_sanitized_export<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<(u64, bool), String> {
+    let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
+    let mut raw_line = Vec::with_capacity(8192);
+    let mut lex_state = SqlLexState::Normal;
+    let mut streamed_bytes: u64 = 0;
+    let mut saw_dump_completed = false;
+
+    loop {
+        raw_line.clear();
+        let n = buf_reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|e| format!("Failed reading dump stream: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        if lex_state == SqlLexState::Normal {
+            if let Ok(text) = std::str::from_utf8(&raw_line) {
+                let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                if trimmed.starts_with("-- Dump completed") {
+                    saw_dump_completed = true;
+                }
+                let is_ddl_definer = starts_with_sql_keyword(trimmed, "CREATE")
+                    || starts_with_sql_keyword(trimmed, "ALTER")
+                    || trimmed.starts_with("/*!")
+                    || starts_with_ignore_ascii_case(trimmed, "DEFINER=");
+                if is_ddl_definer && find_ascii_case_insensitive(text, "DEFINER=").is_some() {
+                    let cleaned = strip_sql_definer_line(text);
+                    advance_sql_lex_state_and_check_end(cleaned.as_bytes(), &mut lex_state, false);
+                    writer
+                        .write_all(cleaned.as_bytes())
+                        .map_err(|e| format!("Failed writing SQL dump: {}", e))?;
+                    streamed_bytes += cleaned.len() as u64;
+                    on_bytes(streamed_bytes);
+                    continue;
+                }
+            }
+        }
+        advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state, false);
+        writer
+            .write_all(&raw_line)
+            .map_err(|e| format!("Failed writing SQL dump: {}", e))?;
+        streamed_bytes += raw_line.len() as u64;
+        on_bytes(streamed_bytes);
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing SQL dump: {}", e))?;
+    Ok((streamed_bytes, saw_dump_completed))
+}
+
 /// Sanitizes a single SQL line during import so MySQL 8, RDS, and MariaDB dumps
 /// import cleanly into local MariaDB without collation, GTID, sandbox, or DEFINER errors.
 fn sanitize_sql_import_line(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches('\u{feff}').trim_start();
     // Skip MariaDB dump sandbox pragma (fails when piped to mismatched clients)
     if trimmed.starts_with("/*!999999\\-") || trimmed.starts_with("/*!999999-") {
         return None;
     }
-    // Skip RDS / MySQL 8 GTID & binlog directives unsupported on local MariaDB
-    let upper = trimmed.to_ascii_uppercase();
-    // Never mutate row payload lines (`INSERT ...`, `REPLACE ...`, or multi-line value rows starting with `(`)
+    // Never mutate row payload lines (`INSERT ...`, `REPLACE ...`, or multi-line value rows)
     // so user data containing DEFINER= or _0900_ is preserved verbatim without corrupting quotes.
-    if upper.starts_with("INSERT ")
-        || upper.starts_with("REPLACE ")
+    if starts_with_sql_keyword(trimmed, "INSERT")
+        || starts_with_sql_keyword(trimmed, "REPLACE")
         || trimmed.starts_with('(')
+        || trimmed.starts_with(',')
     {
         return Some(line.to_string());
     }
-    if upper.starts_with("SET @@GLOBAL.GTID_PURGED")
-        || upper.starts_with("SET @@SESSION.SQL_LOG_BIN")
+    // Skip RDS / MySQL 8 GTID & binlog directives unsupported on local MariaDB
+    if starts_with_ignore_ascii_case(trimmed, "SET @@GLOBAL.GTID_PURGED")
+        || starts_with_ignore_ascii_case(trimmed, "SET @@SESSION.SQL_LOG_BIN")
     {
         return None;
     }
 
-    let is_ddl_or_cond = upper.starts_with("CREATE ")
-        || upper.starts_with("ALTER ")
-        || trimmed.starts_with("/*!");
-    let mut out = if is_ddl_or_cond && (line.contains("DEFINER=") || line.contains("definer=")) {
+    let is_ddl_or_cond = starts_with_sql_keyword(trimmed, "CREATE")
+        || starts_with_sql_keyword(trimmed, "ALTER")
+        || trimmed.starts_with("/*!")
+        || starts_with_ignore_ascii_case(trimmed, "DEFINER=");
+    let mut out = if is_ddl_or_cond && find_ascii_case_insensitive(line, "DEFINER=").is_some() {
         strip_sql_definer_line(line)
     } else {
         line.to_string()
@@ -1036,7 +1120,7 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
         out = out
             .replace("utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci")
             .replace("utf8mb4_0900_as_ci", "utf8mb4_unicode_ci")
-            .replace("utf8mb4_0900_as_cs", "utf8mb4_unicode_ci")
+            .replace("utf8mb4_0900_as_cs", "utf8mb4_bin")
             .replace("utf8mb4_0900_bin", "utf8mb4_bin")
             .replace("utf8mb3_0900_ai_ci", "utf8mb3_unicode_ci");
     }
@@ -1067,7 +1151,11 @@ fn trim_ascii_bom_and_ws_start(mut bytes: &[u8]) -> &[u8] {
 
 /// Advances `state` across a single SQL line and returns `true` when the line completes a
 /// top-level SQL statement outside string literals, identifiers, and comments.
-fn advance_sql_lex_state_and_check_end(bytes: &[u8], state: &mut SqlLexState) -> bool {
+fn advance_sql_lex_state_and_check_end(
+    bytes: &[u8],
+    state: &mut SqlLexState,
+    in_cond: bool,
+) -> bool {
     let mut i = 0;
     let mut last_non_ws: Option<usize> = None;
 
@@ -1157,11 +1245,11 @@ fn advance_sql_lex_state_and_check_end(bytes: &[u8], state: &mut SqlLexState) ->
     if bytes[idx] == b';' {
         return true;
     }
-    // Single-line conditional directives sometimes place `;` right before `*/` (e.g. `/*!40000 DROP DATABASE foo; */`).
+    // Single- or multi-line conditional directives sometimes place `;` right before `*/` (e.g. `/*!40000 DROP DATABASE foo; */`).
     if idx >= 1
         && bytes[idx] == b'/'
         && bytes[idx - 1] == b'*'
-        && trim_ascii_bom_and_ws_start(bytes).starts_with(b"/*!")
+        && (in_cond || trim_ascii_bom_and_ws_start(bytes).starts_with(b"/*!"))
     {
         return bytes[..idx - 1]
             .iter()
@@ -1175,6 +1263,14 @@ fn advance_sql_lex_state_and_check_end(bytes: &[u8], state: &mut SqlLexState) ->
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len())
         .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+fn starts_with_sql_keyword(s: &str, kw: &str) -> bool {
+    starts_with_ignore_ascii_case(s, kw)
+        && s[kw.len()..]
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_whitespace() || b == b'/')
 }
 
 fn strip_mysql_conditional_prefix(s: &str) -> &str {
@@ -1204,15 +1300,19 @@ fn is_sql_db_ddl_statement(trimmed: &str) -> bool {
     let inner = strip_mysql_conditional_prefix(trimmed);
     starts_with_two_keywords(inner, "CREATE", "DATABASE")
         || starts_with_two_keywords(inner, "CREATE", "SCHEMA")
+        || starts_with_two_keywords(inner, "ALTER", "DATABASE")
+        || starts_with_two_keywords(inner, "ALTER", "SCHEMA")
         || starts_with_two_keywords(inner, "DROP", "DATABASE")
         || starts_with_two_keywords(inner, "DROP", "SCHEMA")
 }
 
 fn is_sql_use_statement(trimmed: &str) -> bool {
-    if !starts_with_ignore_ascii_case(trimmed, "USE") {
+    let inner = strip_mysql_conditional_prefix(trimmed);
+    let is_cond = inner.len() < trimmed.len();
+    if !starts_with_ignore_ascii_case(inner, "USE") {
         return false;
     }
-    let after_use = &trimmed[3..];
+    let after_use = &inner[3..];
     let Some(first_byte) = after_use.bytes().next() else {
         return false;
     };
@@ -1220,19 +1320,19 @@ fn is_sql_use_statement(trimmed: &str) -> bool {
         return false;
     }
     let rest = after_use.trim_start();
-    let after_ident = if let Some(mut inner) = rest.strip_prefix('`') {
+    let after_ident = if let Some(mut quoted) = rest.strip_prefix('`') {
         let mut saw_char = false;
         loop {
-            let Some(pos) = inner.find('`') else {
+            let Some(pos) = quoted.find('`') else {
                 return false;
             };
             if pos > 0 {
                 saw_char = true;
             }
-            let after_tick = &inner[pos + 1..];
-            if let Some(next_inner) = after_tick.strip_prefix('`') {
+            let after_tick = &quoted[pos + 1..];
+            if let Some(next_quoted) = after_tick.strip_prefix('`') {
                 saw_char = true;
-                inner = next_inner;
+                quoted = next_quoted;
             } else {
                 if !saw_char {
                     return false;
@@ -1260,6 +1360,14 @@ fn is_sql_use_statement(trimmed: &str) -> bool {
         || tail.starts_with("--")
         || tail.starts_with('#')
         || tail.starts_with("/*")
+        || (is_cond && tail.starts_with("*/"))
+}
+
+fn is_dangerous_mysql_client_command(trimmed: &str) -> bool {
+    trimmed.starts_with(r"\!")
+        || trimmed.starts_with(r"\.")
+        || starts_with_sql_keyword(trimmed, "system")
+        || starts_with_sql_keyword(trimmed, "source")
 }
 
 fn stream_sanitized_sql<R: Read, W: Write>(
@@ -1275,7 +1383,9 @@ fn stream_sanitized_sql<R: Read, W: Write>(
     )?;
     let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
     let mut raw_line = Vec::with_capacity(8192);
+    let mut is_first_line = true;
     let mut in_skipped_stmt = false;
+    let mut in_skipped_cond = false;
     let mut lex_state = SqlLexState::Normal;
     loop {
         raw_line.clear();
@@ -1283,9 +1393,16 @@ fn stream_sanitized_sql<R: Read, W: Write>(
         if n == 0 {
             break;
         }
+        if is_first_line {
+            is_first_line = false;
+            if raw_line.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                raw_line.drain(..3);
+            }
+        }
         if in_skipped_stmt {
-            if advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state) {
+            if advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state, in_skipped_cond) {
                 in_skipped_stmt = false;
+                in_skipped_cond = false;
             }
             continue;
         }
@@ -1293,47 +1410,78 @@ fn stream_sanitized_sql<R: Read, W: Write>(
         // multi-line string payloads and binary BLOB INSERT lines pass through verbatim.
         if lex_state == SqlLexState::Normal {
             if let Ok(text) = std::str::from_utf8(&raw_line) {
+                let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                if is_dangerous_mysql_client_command(trimmed) {
+                    continue;
+                }
                 if strip_db_switch {
-                    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
                     if is_sql_use_statement(trimmed) {
                         // `USE` is always a single-line directive; leave `lex_state` Normal
                         // and never enter `in_skipped_stmt` even if `;` was omitted.
                         continue;
                     }
                     if is_sql_db_ddl_statement(trimmed) {
-                        if !advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state) {
+                        let is_cond = trimmed.starts_with("/*!");
+                        if !advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state, is_cond) {
                             in_skipped_stmt = true;
+                            in_skipped_cond = is_cond;
                         }
                         continue;
                     }
                 }
                 if text.contains("999999")
-                    || text.contains("GTID_PURGED")
-                    || text.contains("SQL_LOG_BIN")
-                    || text.contains("DEFINER=")
-                    || text.contains("definer=")
+                    || find_ascii_case_insensitive(text, "GTID_PURGED").is_some()
+                    || find_ascii_case_insensitive(text, "SQL_LOG_BIN").is_some()
+                    || find_ascii_case_insensitive(text, "DEFINER=").is_some()
                     || text.contains("_0900_")
                 {
                     if let Some(cleaned) = sanitize_sql_import_line(text) {
-                        advance_sql_lex_state_and_check_end(cleaned.as_bytes(), &mut lex_state);
+                        advance_sql_lex_state_and_check_end(cleaned.as_bytes(), &mut lex_state, false);
                         writer.write_all(cleaned.as_bytes())?;
-                    } else {
-                        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-                        if (starts_with_ignore_ascii_case(trimmed, "SET @@GLOBAL.GTID_PURGED")
-                            || starts_with_ignore_ascii_case(trimmed, "SET @@SESSION.SQL_LOG_BIN"))
-                            && !advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state)
-                        {
+                    } else if starts_with_ignore_ascii_case(trimmed, "SET @@GLOBAL.GTID_PURGED")
+                        || starts_with_ignore_ascii_case(trimmed, "SET @@SESSION.SQL_LOG_BIN")
+                    {
+                        let is_cond = trimmed.starts_with("/*!");
+                        if !advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state, is_cond) {
                             in_skipped_stmt = true;
+                            in_skipped_cond = is_cond;
                         }
                     }
                     continue;
                 }
             }
         }
-        advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state);
+        advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state, false);
         writer.write_all(&raw_line)?;
     }
     writer.flush()
+}
+
+fn supports_sandbox_flag(bin: &Path) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&supported) = guard.get(bin) {
+            return supported;
+        }
+    }
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let supported = cmd
+        .arg("--help")
+        .output()
+        .map(|o| {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            stdout.contains("--sandbox") || stderr.contains("--sandbox")
+        })
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(bin.to_path_buf(), supported);
+    }
+    supported
 }
 
 /// Extracts actionable SQL error lines from `mariadb` / `mysql` stderr, ignoring
@@ -1343,8 +1491,11 @@ fn extract_sql_import_errors(stderr_text: &str) -> Vec<String> {
         .lines()
         .map(str::trim)
         .filter(|t| {
+            let lower = t.to_ascii_lowercase();
             !t.is_empty()
-                && !t.to_ascii_lowercase().starts_with("warning:")
+                && !lower.starts_with("warning:")
+                && !lower.contains(": [warning]")
+                && !lower.contains("deprecated program name")
                 && !t.contains("Using a password on the command line")
                 && !t.chars().all(|c| c == '-')
         })
@@ -1393,6 +1544,11 @@ fn run_import_from_file(
             },
         );
     };
+
+    if let Err(e) = ensure_mysql_compatible(server) {
+        emit_err(&e);
+        return Err(e);
+    }
 
     let total_bytes = Path::new(input_path)
         .metadata()
@@ -1453,18 +1609,19 @@ fn run_import_from_file(
         None
     };
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if let Some(ref cf) = _creds_file {
-        cmd.arg(cf.arg());
-    }
+    apply_defaults_arg(&mut cmd, &_creds_file);
     cmd.args(build_base_args(server))
         .arg("--default-character-set=utf8mb4")
         .arg("--max-allowed-packet=512M")
         .arg("--force");
+    if supports_sandbox_flag(&bin) {
+        cmd.arg("--sandbox");
+    }
     if let Some(db) = target_db {
-        cmd.arg(db);
+        cmd.arg("--").arg(db);
     }
 
     cmd.stdin(Stdio::piped())
@@ -1507,7 +1664,7 @@ fn run_import_from_file(
     let strip_db_switch = target_db.is_some();
     let mut buf_stdin = BufWriter::with_capacity(256 * 1024, stdin);
     let copy_res = if is_gzip {
-        let decoder = GzDecoder::new(progress_reader);
+        let decoder = MultiGzDecoder::new(progress_reader);
         stream_sanitized_sql(decoder, &mut buf_stdin, strip_db_switch)
     } else {
         stream_sanitized_sql(progress_reader, &mut buf_stdin, strip_db_switch)
@@ -1581,13 +1738,8 @@ pub fn export_database(
 ) -> Result<u64, String> {
     let server = get_server_by_id(server_id)?;
     let clean_db = validate_identifier(database, "Database name")?;
-    run_dump_to_file(
-        app,
-        &server,
-        &clean_db,
-        std::slice::from_ref(&clean_db),
-        output_path,
-    )
+    let args = vec!["--".to_string(), clean_db.clone()];
+    run_dump_to_file(app, &server, &clean_db, &args, output_path)
 }
 
 pub fn import_database(
@@ -1756,6 +1908,8 @@ mod tests {
     #[test]
     fn validates_sql_identifiers_and_blocks_injection() {
         assert_eq!(validate_identifier("laravel_app", "DB").unwrap(), "laravel_app");
+        assert!(validate_identifier("--all-databases", "DB").is_err());
+        assert!(validate_identifier("-rfile", "DB").is_err());
         assert!(validate_identifier("bad; DROP TABLE x;--", "DB").is_err());
         assert!(validate_identifier("has space", "DB").is_err());
         assert!(validate_identifier("", "DB").is_err());
@@ -1772,6 +1926,11 @@ mod tests {
         let cleaned = strip_sql_definer_line(view_line);
         assert!(!cleaned.contains("DEFINER="));
         assert!(cleaned.contains("VIEW `v_users`"));
+
+        let lower_view = "CREATE definer=`cpanel_user`@`localhost` VIEW `v_lower` AS select 1;";
+        let cleaned_lower = strip_sql_definer_line(lower_view);
+        assert!(!cleaned_lower.contains("definer="));
+        assert!(cleaned_lower.contains("VIEW `v_lower`"));
 
         let cond_line = "/*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */\n";
         assert_eq!(strip_sql_definer_line(cond_line), "\n");
@@ -1862,6 +2021,7 @@ mod tests {
     #[test]
     fn stream_sanitized_sql_preserves_db_switch_on_server_import() {
         let input = concat!(
+            "\u{feff}/*!999999\\- enable the sandbox mode */\n",
             "CREATE DATABASE `app_db`;\n",
             "DROP DATABASE IF EXISTS `app_db`;\n",
             "USE `app_db`;\n",
@@ -1872,10 +2032,73 @@ mod tests {
         stream_sanitized_sql(input.as_bytes(), &mut output, false).unwrap();
 
         let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains('\u{feff}'));
+        assert!(!text.contains("999999"));
         assert!(text.contains("CREATE DATABASE `app_db`;"));
         assert!(text.contains("DROP DATABASE IF EXISTS `app_db`;"));
         assert!(text.contains("USE `app_db`;"));
         assert!(text.contains("CREATE TABLE t (id INT);"));
+    }
+
+    #[test]
+    fn stream_sanitized_sql_strips_client_cmds_multiline_definer_and_bom() {
+        let input = concat!(
+            "\u{feff}SET @@GLOBAL.gtid_purged='abc';\n",
+            "\\! id\n",
+            "\\. /etc/passwd\n",
+            "system rm -rf /\n",
+            "source /etc/passwd\n",
+            "/*!40000 DROP DATABASE IF EXISTS `old_db`\n",
+            "; */\n",
+            "ALTER DATABASE `old_db` CHARACTER SET utf8mb4;\n",
+            "/*!50000 USE `old_db`; */\n",
+            "CREATE\n",
+            "  definer=`admin`@`%`\n",
+            "  VIEW `v` AS SELECT 1;\n",
+            "CREATE TABLE t (c VARCHAR(10) COLLATE utf8mb4_0900_as_cs);\n",
+            "INSERT INTO logs VALUES (1, 'safe line\n",
+            "\\! id\n",
+            "system rm -rf /\n",
+            "source /etc/passwd\n",
+            "');\n",
+        );
+
+        let mut output: Vec<u8> = Vec::new();
+        stream_sanitized_sql(input.as_bytes(), &mut output, true).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains('\u{feff}'));
+        assert!(!text.contains("gtid_purged"));
+        assert!(!text.contains("old_db"));
+        assert!(!text.contains("definer="));
+        assert!(text.contains("VIEW `v` AS SELECT 1;"));
+        assert!(text.contains("COLLATE utf8mb4_bin"));
+        assert!(text.contains("INSERT INTO logs VALUES (1, 'safe line\n\\! id\nsystem rm -rf /\nsource /etc/passwd\n');"));
+        // Top-level client commands outside INSERT must be stripped (only the INSERT payload keeps them)
+        assert_eq!(text.matches("\\! id").count(), 1);
+        assert_eq!(text.matches("system rm -rf /").count(), 1);
+        assert_eq!(text.matches("source /etc/passwd").count(), 1);
+        assert!(!text.contains("\\. /etc/passwd"));
+    }
+
+    #[test]
+    fn stream_sanitized_export_preserves_insert_definer_and_non_utf8_bytes() {
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(b"CREATE DEFINER=`root`@`localhost` VIEW `v` AS SELECT 1;\n");
+        input.extend_from_slice(b"INSERT INTO notes VALUES (1, 'keep DEFINER=\\'x\\') intact');\n");
+        input.extend_from_slice(b"INSERT INTO blobs VALUES (X'00', '\xff\xfe\x80');\n");
+        input.extend_from_slice(b"-- Dump completed on 2026-12-10\n");
+
+        let mut output: Vec<u8> = Vec::new();
+        let (bytes, saw_done) = stream_sanitized_export(&input[..], &mut output, |_| {}).unwrap();
+        assert!(bytes > 0);
+        assert!(saw_done);
+
+        let lossy = String::from_utf8_lossy(&output);
+        assert!(!lossy.contains("DEFINER=`root`@`localhost`"));
+        assert!(lossy.contains("VIEW `v` AS SELECT 1;"));
+        assert!(lossy.contains("keep DEFINER=\\'x\\') intact"));
+        assert!(output.windows(3).any(|w| w == [0xff, 0xfe, 0x80]));
     }
 
     #[test]
@@ -1902,8 +2125,11 @@ mod tests {
 
     #[test]
     fn extract_sql_import_errors_surfaces_error_lines_past_warnings_and_echoed_sql() {
-        let only_warning =
-            "WARNING: option --ssl-verify-server-cert is disabled, because of an insecure passwordless login.\n";
+        let only_warning = concat!(
+            "WARNING: option --ssl-verify-server-cert is disabled, because of an insecure passwordless login.\n",
+            "mysql: [Warning] Using a password on the command line interface can be insecure.\n",
+            "mysql: Deprecated program name. It will be removed in a future release, use '/usr/bin/mariadb' instead\n",
+        );
         assert!(extract_sql_import_errors(only_warning).is_empty());
 
         let echoed = "\

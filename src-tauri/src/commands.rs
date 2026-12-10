@@ -58,16 +58,37 @@ pub struct WakeDoneEvent {
 
 #[tauri::command]
 pub fn get_config() -> Result<WorkbenchConfig, String> {
-    load_config()
+    load_config().map(crate::config::sanitize_config_for_frontend)
 }
 
 #[tauri::command]
-pub fn update_config(mut config: WorkbenchConfig) -> Result<WorkbenchConfig, String> {
+pub fn update_config(config: crate::config::WorkbenchConfigPatch) -> Result<WorkbenchConfig, String> {
     modify_config(|existing| {
-        // Preserve backend-managed executable paths so frontend cannot inject arbitrary shim binaries
-        config.external_paths = existing.external_paths.clone();
-        *existing = config.clone();
-        Ok((config, true))
+        if let Some(delete_mode) = config.delete_mode {
+            existing.delete_mode = delete_mode;
+        }
+        if let Some(stale_days) = config.stale_days {
+            existing.stale_days = stale_days.clamp(1, 365);
+        }
+        if let Some(theme) = config.theme {
+            existing.theme = theme;
+        }
+        if let Some(disabled_services) = config.disabled_services {
+            existing.disabled_services = disabled_services;
+        }
+        if let Some(disabled_runtimes) = config.disabled_runtimes {
+            existing.disabled_runtimes = disabled_runtimes;
+        }
+        if let Some(auto_check_updates) = config.auto_check_updates {
+            existing.auto_check_updates = auto_check_updates;
+        }
+        if let Some(initial_setup_completed) = config.initial_setup_completed {
+            existing.initial_setup_completed = initial_setup_completed;
+        }
+        Ok((
+            crate::config::sanitize_config_for_frontend(existing.clone()),
+            true,
+        ))
     })
 }
 
@@ -99,7 +120,10 @@ pub fn add_scan_root(path: String) -> Result<WorkbenchConfig, String> {
             cfg.scan_roots.push(path);
             changed = true;
         }
-        Ok((cfg.clone(), changed))
+        Ok((
+            crate::config::sanitize_config_for_frontend(cfg.clone()),
+            changed,
+        ))
     })
 }
 
@@ -108,7 +132,10 @@ pub fn remove_scan_root(path: String) -> Result<WorkbenchConfig, String> {
     modify_config(|cfg| {
         let before = cfg.scan_roots.len();
         cfg.scan_roots.retain(|r| r != &path);
-        Ok((cfg.clone(), cfg.scan_roots.len() != before))
+        Ok((
+            crate::config::sanitize_config_for_frontend(cfg.clone()),
+            cfg.scan_roots.len() != before,
+        ))
     })
 }
 

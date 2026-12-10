@@ -41,12 +41,13 @@ import type {
 	VcRedistStatus,
 	WakeDoneEvent,
 	WakeLogEvent,
-	WorkbenchConfig
+	WorkbenchConfig,
+	WorkbenchConfigPatch
 } from './types';
 
 export const api = {
 	getConfig: () => invoke<WorkbenchConfig>('get_config'),
-	updateConfig: (config: WorkbenchConfig) => invoke<WorkbenchConfig>('update_config', { config }),
+	updateConfig: (config: WorkbenchConfigPatch) => invoke<WorkbenchConfig>('update_config', { config }),
 	addScanRoot: (path: string) => invoke<WorkbenchConfig>('add_scan_root', { path }),
 	removeScanRoot: (path: string) => invoke<WorkbenchConfig>('remove_scan_root', { path }),
 

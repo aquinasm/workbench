@@ -84,6 +84,22 @@ pub struct WorkbenchConfig {
     pub initial_setup_completed: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkbenchConfigPatch {
+    pub delete_mode: Option<DeleteMode>,
+    pub stale_days: Option<u32>,
+    pub theme: Option<String>,
+    pub disabled_services: Option<Vec<String>>,
+    pub disabled_runtimes: Option<Vec<String>>,
+    pub auto_check_updates: Option<bool>,
+    pub initial_setup_completed: Option<bool>,
+}
+
+pub fn sanitize_config_for_frontend(mut cfg: WorkbenchConfig) -> WorkbenchConfig {
+    cfg.github_token = None;
+    cfg
+}
+
 fn default_auto_check_updates() -> bool {
     true
 }
