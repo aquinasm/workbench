@@ -940,9 +940,9 @@ pub async fn stop_all_shares_cmd(
     app: AppHandle,
     sup: State<'_, SharedSupervisor>,
     shares: State<'_, crate::share::ShareManager>,
-) -> Vec<crate::share::ShareStatus> {
+) -> Result<Vec<crate::share::ShareStatus>, String> {
     shares.stop_all_and_reload(&app, &sup).await;
-    shares.list()
+    Ok(shares.list())
 }
 
 #[tauri::command]

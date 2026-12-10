@@ -119,6 +119,35 @@ jobs:
           cp "src-tauri/target/release/workbench-shim${EXT}" "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}"
           ls -lh "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}"
 
+      - name: Sync bundle & RPM version from release tag
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = "src-tauri/tauri.conf.json";
+            const rawTag = (process.env.RELEASE_TAG || "").trim().replace(/^v/i, "");
+            const m = rawTag.match(/^(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]*?(\d+))?/);
+            if (!m) {
+              console.log("Keeping existing tauri.conf.json version for tag:", rawTag);
+              process.exit(0);
+            }
+            const baseVersion = m[1];
+            const preNum = m[2];
+            const conf = JSON.parse(fs.readFileSync(path, "utf8"));
+            const prevVersion = conf.version;
+            const prevRel = Number.parseInt(conf.bundle?.linux?.rpm?.release || "1", 10) || 1;
+            const rpmRelease = preNum ? String(Number.parseInt(preNum, 10)) : (prevVersion === baseVersion ? String(prevRel) : "1");
+            conf.version = baseVersion;
+            conf.bundle = conf.bundle || {};
+            conf.bundle.linux = conf.bundle.linux || {};
+            conf.bundle.linux.rpm = conf.bundle.linux.rpm || {};
+            conf.bundle.linux.rpm.release = rpmRelease;
+            fs.writeFileSync(path, JSON.stringify(conf, null, 2) + "\n", "utf8");
+            console.log(`Synced tauri.conf.json -> version=${baseVersion}, rpm.release=${rpmRelease}`);
+          '
+
       - name: Build & Upload Tauri Bundles
         uses: tauri-apps/tauri-action@v0
         env:

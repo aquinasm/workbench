@@ -303,6 +303,7 @@ pub fn strip_workbench_block(content: &str) -> (String, bool) {
 }
 
 pub fn get_shell_status() -> ShellIntegrationStatus {
+    #[cfg_attr(target_os = "windows", allow(unused_variables))]
     let (shell_name, profile_path) = detect_shell_profile();
     let shims = shims_dir();
     #[cfg(target_os = "windows")]
@@ -424,6 +425,7 @@ pub fn upgrade_legacy_windows_shell_integration_if_needed() {
 
 pub fn remove_shell_integration() -> Result<Vec<String>, String> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut candidates = vec![
         home.join(".zshrc"),
         home.join(".bashrc"),

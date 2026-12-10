@@ -338,10 +338,11 @@ async fn resolve_bottle_tree(
         let meta = fetch_formula_meta(client, &curr).await?;
         let files = meta
             .bottle
-            .and_then(|b| b.stable)
-            .map(|s| s.files)
+            .as_ref()
+            .and_then(|b| b.stable.as_ref())
+            .map(|s| &s.files)
             .ok_or_else(|| format!("No prebuilt bottle table found for {}", meta.name))?;
-        let (selected_tag, bottle) = select_bottle_file(&files, platform_key).ok_or_else(|| {
+        let (selected_tag, bottle) = select_bottle_file(files, platform_key).ok_or_else(|| {
             format!(
                 "No prebuilt {} binary bottle available for {}",
                 meta.name, platform_key
