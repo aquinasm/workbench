@@ -1659,11 +1659,13 @@ mod tests {
             let file = File::create(&good_zip).unwrap();
             let mut writer = zip::ZipWriter::new(file);
             // Symlink entry listed BEFORE its target regular file to exercise two-pass safety
-            let sym_opts = SimpleFileOptions::default().unix_permissions(0o120777);
             writer
-                .start_file("flutter/bin/cache/artifacts/engine/Current", sym_opts)
+                .add_symlink(
+                    "flutter/bin/cache/artifacts/engine/Current",
+                    "Versions/A",
+                    SimpleFileOptions::default(),
+                )
                 .unwrap();
-            writer.write_all(b"Versions/A").unwrap();
 
             let file_opts = SimpleFileOptions::default().unix_permissions(0o755);
             writer
@@ -1689,11 +1691,13 @@ mod tests {
         {
             let file = File::create(&evil_zip).unwrap();
             let mut writer = zip::ZipWriter::new(file);
-            let sym_opts = SimpleFileOptions::default().unix_permissions(0o120777);
             writer
-                .start_file("pkg/bin/escape", sym_opts)
+                .add_symlink(
+                    "pkg/bin/escape",
+                    "../../../../etc/passwd",
+                    SimpleFileOptions::default(),
+                )
                 .unwrap();
-            writer.write_all(b"../../../../etc/passwd").unwrap();
             writer.finish().unwrap();
         }
         let err = extract_zip(&evil_zip, &evil_dest, 1).unwrap_err();

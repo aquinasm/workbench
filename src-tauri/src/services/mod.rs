@@ -3826,10 +3826,8 @@ fn is_hosts_writable(path: &Path) -> bool {
 fn parse_windows_whoami_sid(raw: &str) -> Option<String> {
     let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
     let candidate = line.rsplit(',').next()?.trim().trim_matches('"').trim();
-    if candidate.starts_with("S-1-5-")
-        && candidate.len() > 6
-        && candidate.chars().all(|c| c.is_ascii_digit() || c == '-')
-    {
+    let rest = candidate.strip_prefix("S-1-5-")?;
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '-') {
         Some(candidate.to_string())
     } else {
         None
