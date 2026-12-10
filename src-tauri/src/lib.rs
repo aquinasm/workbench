@@ -9,6 +9,7 @@ pub mod manifests;
 pub mod prebuilt;
 pub mod runtimes;
 pub mod services;
+pub mod share;
 pub mod shell;
 pub mod storage;
 pub mod telemetry;
@@ -30,9 +31,11 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(supervisor)
         .manage(telemetry)
+        .manage(share::ShareManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            share::kill_orphans();
             dns::spawn_local_test_dns();
             tray::init_tray(app)?;
             tauri::async_runtime::spawn(async {
@@ -101,6 +104,9 @@ pub fn run() {
             commands::start_all_services_cmd,
             commands::stop_all_services_cmd,
             commands::get_service_logs_cmd,
+            commands::list_shares_cmd,
+            commands::start_share_cmd,
+            commands::stop_share_cmd,
             commands::add_local_site_cmd,
             commands::remove_local_site_cmd,
             commands::preview_webserver_config_cmd,
@@ -142,12 +148,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Workbench");
 
+    let shares_for_exit = app.state::<share::ShareManager>().inner().clone();
     app.run(move |app_handle, event| match event {
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
             tray::show_main_window(app_handle);
         }
         RunEvent::Exit => {
+            shares_for_exit.stop_all(app_handle);
             tauri::async_runtime::block_on(stop_all_services(&sup_for_exit));
         }
         _ => {

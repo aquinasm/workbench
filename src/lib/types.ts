@@ -13,6 +13,17 @@ export interface LocalSite {
 	expose_lan?: boolean;
 }
 
+export interface ShareStatus {
+	site: string;
+	state: 'starting' | 'running' | 'failed' | string;
+	url: string | null;
+	allow: string[];
+	started_at: string;
+	expires_at: string | null;
+	error: string | null;
+	log: string[];
+}
+
 export interface NetworkStatus {
 	lan_ip: string | null;
 	hosts_path: string;

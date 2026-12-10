@@ -29,6 +29,7 @@ import type {
 	RustupStatus,
 	ScanResult,
 	ServiceLogEvent,
+	ShareStatus,
 	ServiceLogsResponse,
 	ServiceProgressEvent,
 	ServiceStatusInfo,
@@ -138,6 +139,11 @@ export const api = {
 		invoke<ServiceLogsResponse>('get_service_logs_cmd', { serviceId }),
 	addLocalSite: (site: LocalSite) => invoke<LocalSite[]>('add_local_site_cmd', { site }),
 	removeLocalSite: (domain: string) => invoke<LocalSite[]>('remove_local_site_cmd', { domain }),
+	listShares: () => invoke<ShareStatus[]>('list_shares_cmd'),
+	startShare: (domain: string, allow: string[]) =>
+		invoke<ShareStatus[]>('start_share_cmd', { domain, allow }),
+	stopShare: (domain: string) => invoke<ShareStatus[]>('stop_share_cmd', { domain }),
+	onSharesChanged: (cb: () => void): Promise<UnlistenFn> => listen('shares-changed', () => cb()),
 	previewWebserverConfig: (server: string) =>
 		invoke<string>('preview_webserver_config_cmd', { server }),
 	getNetworkStatus: () => invoke<NetworkStatus>('get_network_status_cmd'),
