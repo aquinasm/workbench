@@ -1044,6 +1044,224 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
     Some(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlLexState {
+    Normal,
+    SingleQuote,
+    DoubleQuote,
+    Backtick,
+    BlockComment,
+}
+
+fn trim_ascii_bom_and_ws_start(mut bytes: &[u8]) -> &[u8] {
+    loop {
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            bytes = rest;
+        } else if bytes.first().is_some_and(|b| b.is_ascii_whitespace()) {
+            bytes = &bytes[1..];
+        } else {
+            return bytes;
+        }
+    }
+}
+
+/// Advances `state` across a single SQL line and returns `true` when the line completes a
+/// top-level SQL statement outside string literals, identifiers, and comments.
+fn advance_sql_lex_state_and_check_end(bytes: &[u8], state: &mut SqlLexState) -> bool {
+    let mut i = 0;
+    let mut last_non_ws: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match *state {
+            SqlLexState::Normal => match b {
+                b'\'' => {
+                    *state = SqlLexState::SingleQuote;
+                    last_non_ws = Some(i);
+                    i += 1;
+                }
+                b'"' => {
+                    *state = SqlLexState::DoubleQuote;
+                    last_non_ws = Some(i);
+                    i += 1;
+                }
+                b'`' => {
+                    *state = SqlLexState::Backtick;
+                    last_non_ws = Some(i);
+                    i += 1;
+                }
+                b'#' => break,
+                b'-' if bytes.get(i + 1) == Some(&b'-')
+                    && bytes.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) =>
+                {
+                    break;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    if bytes.get(i + 2) == Some(&b'!') {
+                        // MySQL conditional comments (`/*!...`) execute SQL tokens inside.
+                        last_non_ws = Some(i + 2);
+                        i += 3;
+                    } else {
+                        *state = SqlLexState::BlockComment;
+                        i += 2;
+                    }
+                }
+                _ => {
+                    if !b.is_ascii_whitespace() {
+                        last_non_ws = Some(i);
+                    }
+                    i += 1;
+                }
+            },
+            SqlLexState::SingleQuote | SqlLexState::DoubleQuote => {
+                let quote = if *state == SqlLexState::SingleQuote {
+                    b'\''
+                } else {
+                    b'"'
+                };
+                if b == b'\\' {
+                    last_non_ws = Some((i + 1).min(bytes.len() - 1));
+                    i += 2;
+                } else {
+                    last_non_ws = Some(i);
+                    if b == quote {
+                        *state = SqlLexState::Normal;
+                    }
+                    i += 1;
+                }
+            }
+            SqlLexState::Backtick => {
+                last_non_ws = Some(i);
+                if b == b'`' {
+                    *state = SqlLexState::Normal;
+                }
+                i += 1;
+            }
+            SqlLexState::BlockComment => {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    *state = SqlLexState::Normal;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    if *state != SqlLexState::Normal {
+        return false;
+    }
+    let Some(idx) = last_non_ws else {
+        return false;
+    };
+    if bytes[idx] == b';' {
+        return true;
+    }
+    // Single-line conditional directives sometimes place `;` right before `*/` (e.g. `/*!40000 DROP DATABASE foo; */`).
+    if idx >= 1
+        && bytes[idx] == b'/'
+        && bytes[idx - 1] == b'*'
+        && trim_ascii_bom_and_ws_start(bytes).starts_with(b"/*!")
+    {
+        return bytes[..idx - 1]
+            .iter()
+            .rev()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| *b == b';');
+    }
+    false
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+fn strip_mysql_conditional_prefix(s: &str) -> &str {
+    let Some(rest) = s.strip_prefix("/*!") else {
+        return s;
+    };
+    let digits_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    rest[digits_end..].trim_start()
+}
+
+fn starts_with_two_keywords(s: &str, first: &str, second: &str) -> bool {
+    if !starts_with_ignore_ascii_case(s, first) {
+        return false;
+    }
+    let after_first = &s[first.len()..];
+    let rest = after_first.trim_start();
+    if rest.len() == after_first.len() || !starts_with_ignore_ascii_case(rest, second) {
+        return false;
+    }
+    rest[second.len()..]
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_whitespace() || b == b'`' || b == b'/')
+}
+
+fn is_sql_db_ddl_statement(trimmed: &str) -> bool {
+    let inner = strip_mysql_conditional_prefix(trimmed);
+    starts_with_two_keywords(inner, "CREATE", "DATABASE")
+        || starts_with_two_keywords(inner, "CREATE", "SCHEMA")
+        || starts_with_two_keywords(inner, "DROP", "DATABASE")
+        || starts_with_two_keywords(inner, "DROP", "SCHEMA")
+}
+
+fn is_sql_use_statement(trimmed: &str) -> bool {
+    if !starts_with_ignore_ascii_case(trimmed, "USE") {
+        return false;
+    }
+    let after_use = &trimmed[3..];
+    let Some(first_byte) = after_use.bytes().next() else {
+        return false;
+    };
+    if !first_byte.is_ascii_whitespace() && first_byte != b'`' {
+        return false;
+    }
+    let rest = after_use.trim_start();
+    let after_ident = if let Some(mut inner) = rest.strip_prefix('`') {
+        let mut saw_char = false;
+        loop {
+            let Some(pos) = inner.find('`') else {
+                return false;
+            };
+            if pos > 0 {
+                saw_char = true;
+            }
+            let after_tick = &inner[pos + 1..];
+            if let Some(next_inner) = after_tick.strip_prefix('`') {
+                saw_char = true;
+                inner = next_inner;
+            } else {
+                if !saw_char {
+                    return false;
+                }
+                break after_tick;
+            }
+        }
+    } else {
+        let ident_len = rest
+            .char_indices()
+            .take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '$')
+            .last()
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        if ident_len == 0 {
+            return false;
+        }
+        &rest[ident_len..]
+    };
+
+    let mut tail = after_ident.trim_start();
+    if let Some(after_semi) = tail.strip_prefix(';') {
+        tail = after_semi.trim_start();
+    }
+    tail.is_empty()
+        || tail.starts_with("--")
+        || tail.starts_with('#')
+        || tail.starts_with("/*")
+}
+
 fn stream_sanitized_sql<R: Read, W: Write>(
     reader: R,
     writer: &mut W,
@@ -1058,6 +1276,7 @@ fn stream_sanitized_sql<R: Read, W: Write>(
     let mut buf_reader = BufReader::with_capacity(256 * 1024, reader);
     let mut raw_line = Vec::with_capacity(8192);
     let mut in_skipped_stmt = false;
+    let mut lex_state = SqlLexState::Normal;
     loop {
         raw_line.clear();
         let n = buf_reader.read_until(b'\n', &mut raw_line)?;
@@ -1065,50 +1284,53 @@ fn stream_sanitized_sql<R: Read, W: Write>(
             break;
         }
         if in_skipped_stmt {
-            if let Ok(text) = std::str::from_utf8(&raw_line) {
-                if text.trim_end().ends_with(';') {
-                    in_skipped_stmt = false;
-                }
+            if advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state) {
+                in_skipped_stmt = false;
             }
             continue;
         }
-        // Only run string sanitization on valid UTF-8 lines that contain known MySQL/MariaDB hazards;
-        // binary BLOB INSERT lines pass through verbatim without allocating or corrupting bytes.
-        if let Ok(text) = std::str::from_utf8(&raw_line) {
-            if strip_db_switch {
-                let upper = text.trim_start().to_ascii_uppercase();
-                if upper.starts_with("CREATE DATABASE ")
-                    || upper.starts_with("CREATE SCHEMA ")
-                    || upper.starts_with("USE ")
-                    || upper.starts_with("USE `")
+        // Only inspect/sanitize lines starting outside quoted literals or block comments;
+        // multi-line string payloads and binary BLOB INSERT lines pass through verbatim.
+        if lex_state == SqlLexState::Normal {
+            if let Ok(text) = std::str::from_utf8(&raw_line) {
+                if strip_db_switch {
+                    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                    if is_sql_use_statement(trimmed) {
+                        // `USE` is always a single-line directive; leave `lex_state` Normal
+                        // and never enter `in_skipped_stmt` even if `;` was omitted.
+                        continue;
+                    }
+                    if is_sql_db_ddl_statement(trimmed) {
+                        if !advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state) {
+                            in_skipped_stmt = true;
+                        }
+                        continue;
+                    }
+                }
+                if text.contains("999999")
+                    || text.contains("GTID_PURGED")
+                    || text.contains("SQL_LOG_BIN")
+                    || text.contains("DEFINER=")
+                    || text.contains("definer=")
+                    || text.contains("_0900_")
                 {
-                    if !text.trim_end().ends_with(';') {
-                        in_skipped_stmt = true;
+                    if let Some(cleaned) = sanitize_sql_import_line(text) {
+                        advance_sql_lex_state_and_check_end(cleaned.as_bytes(), &mut lex_state);
+                        writer.write_all(cleaned.as_bytes())?;
+                    } else {
+                        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                        if (starts_with_ignore_ascii_case(trimmed, "SET @@GLOBAL.GTID_PURGED")
+                            || starts_with_ignore_ascii_case(trimmed, "SET @@SESSION.SQL_LOG_BIN"))
+                            && !advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state)
+                        {
+                            in_skipped_stmt = true;
+                        }
                     }
                     continue;
                 }
             }
-            if text.contains("999999")
-                || text.contains("GTID_PURGED")
-                || text.contains("SQL_LOG_BIN")
-                || text.contains("DEFINER=")
-                || text.contains("definer=")
-                || text.contains("_0900_")
-            {
-                if let Some(cleaned) = sanitize_sql_import_line(text) {
-                    writer.write_all(cleaned.as_bytes())?;
-                } else {
-                    let upper = text.trim_start().to_ascii_uppercase();
-                    if (upper.starts_with("SET @@GLOBAL.GTID_PURGED")
-                        || upper.starts_with("SET @@SESSION.SQL_LOG_BIN"))
-                        && !text.trim_end().ends_with(';')
-                    {
-                        in_skipped_stmt = true;
-                    }
-                }
-                continue;
-            }
         }
+        advance_sql_lex_state_and_check_end(&raw_line, &mut lex_state);
         writer.write_all(&raw_line)?;
     }
     writer.flush()
@@ -1596,6 +1818,64 @@ mod tests {
         assert!(lossy.contains("(1, 'keep DEFINER=foo intact');"));
         assert!(!lossy.contains("SET FOREIGN_KEY_CHECKS=1"));
         assert!(output.windows(3).any(|w| w == [0xff, 0xfe, 0x80]));
+    }
+
+    #[test]
+    fn stream_sanitized_sql_strips_db_switch_on_single_db_import() {
+        let input = concat!(
+            "\u{feff}CREATE DATABASE /*!32312 IF NOT EXISTS*/ `old_db` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;\n",
+            "/*!40000 DROP DATABASE IF EXISTS `old_db`*/;\n",
+            "/*!40000 DROP DATABASE IF EXISTS `old_db`; */\n",
+            "CREATE SCHEMA IF NOT EXISTS `other_db`\n",
+            "  DEFAULT CHARACTER SET utf8mb4;\n",
+            "USE `old_db`;\n",
+            "USE old_db\n",
+            "USE `old_db`; -- comment\n",
+            "CREATE TABLE `posts` (id INT, body TEXT);\n",
+            "INSERT INTO `posts` VALUES\n",
+            "(1, 'First line\n",
+            "Use a clean editor\n",
+            "Use rust\n",
+            "CREATE DATABASE example;\n",
+            "');\n",
+        );
+
+        assert!(!is_sql_use_statement("Use a clean editor"));
+        assert!(!is_sql_use_statement("USER foo;"));
+        assert!(is_sql_use_statement("USE `old_db`; -- comment"));
+        assert!(is_sql_use_statement("USE old_db"));
+
+        let mut output: Vec<u8> = Vec::new();
+        stream_sanitized_sql(input.as_bytes(), &mut output, true).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains("old_db"));
+        assert!(!text.contains("other_db"));
+        assert!(!text.contains("DROP DATABASE"));
+        assert!(!text.contains("CREATE SCHEMA"));
+        assert!(text.contains("CREATE TABLE `posts` (id INT, body TEXT);"));
+        assert!(text.contains("Use a clean editor"));
+        assert!(text.contains("Use rust"));
+        assert!(text.contains("CREATE DATABASE example;"));
+    }
+
+    #[test]
+    fn stream_sanitized_sql_preserves_db_switch_on_server_import() {
+        let input = concat!(
+            "CREATE DATABASE `app_db`;\n",
+            "DROP DATABASE IF EXISTS `app_db`;\n",
+            "USE `app_db`;\n",
+            "CREATE TABLE t (id INT);\n",
+        );
+
+        let mut output: Vec<u8> = Vec::new();
+        stream_sanitized_sql(input.as_bytes(), &mut output, false).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("CREATE DATABASE `app_db`;"));
+        assert!(text.contains("DROP DATABASE IF EXISTS `app_db`;"));
+        assert!(text.contains("USE `app_db`;"));
+        assert!(text.contains("CREATE TABLE t (id INT);"));
     }
 
     #[test]
