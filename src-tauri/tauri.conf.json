@@ -37,7 +37,7 @@
     },
     "linux": {
       "rpm": {
-        "release": "21"
+        "release": "22"
       }
     },
     "icon": [
