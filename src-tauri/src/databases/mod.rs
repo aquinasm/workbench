@@ -1044,7 +1044,11 @@ fn sanitize_sql_import_line(line: &str) -> Option<String> {
     Some(out)
 }
 
-fn stream_sanitized_sql<R: Read, W: Write>(reader: R, writer: &mut W) -> std::io::Result<()> {
+fn stream_sanitized_sql<R: Read, W: Write>(
+    reader: R,
+    writer: &mut W,
+    strip_db_switch: bool,
+) -> std::io::Result<()> {
     // Session-scoped settings for faster, order-independent imports; automatically reset
     // when the `mariadb` CLI session closes at EOF (no trailing footer needed, avoiding
     // syntax errors if a dump leaves a custom DELIMITER active or omits a final semicolon).
@@ -1071,6 +1075,19 @@ fn stream_sanitized_sql<R: Read, W: Write>(reader: R, writer: &mut W) -> std::io
         // Only run string sanitization on valid UTF-8 lines that contain known MySQL/MariaDB hazards;
         // binary BLOB INSERT lines pass through verbatim without allocating or corrupting bytes.
         if let Ok(text) = std::str::from_utf8(&raw_line) {
+            if strip_db_switch {
+                let upper = text.trim_start().to_ascii_uppercase();
+                if upper.starts_with("CREATE DATABASE ")
+                    || upper.starts_with("CREATE SCHEMA ")
+                    || upper.starts_with("USE ")
+                    || upper.starts_with("USE `")
+                {
+                    if !text.trim_end().ends_with(';') {
+                        in_skipped_stmt = true;
+                    }
+                    continue;
+                }
+            }
             if text.contains("999999")
                 || text.contains("GTID_PURGED")
                 || text.contains("SQL_LOG_BIN")
@@ -1265,12 +1282,13 @@ fn run_import_from_file(
         file_path: input_path.to_string(),
     };
 
+    let strip_db_switch = target_db.is_some();
     let mut buf_stdin = BufWriter::with_capacity(256 * 1024, stdin);
     let copy_res = if is_gzip {
         let decoder = GzDecoder::new(progress_reader);
-        stream_sanitized_sql(decoder, &mut buf_stdin)
+        stream_sanitized_sql(decoder, &mut buf_stdin, strip_db_switch)
     } else {
-        stream_sanitized_sql(progress_reader, &mut buf_stdin)
+        stream_sanitized_sql(progress_reader, &mut buf_stdin, strip_db_switch)
     };
     drop(buf_stdin);
 
@@ -1567,7 +1585,7 @@ mod tests {
         input.extend_from_slice(b"INSERT INTO blobs VALUES (X'00', '\xff\xfe\x80');\n");
 
         let mut output: Vec<u8> = Vec::new();
-        stream_sanitized_sql(&input[..], &mut output).unwrap();
+        stream_sanitized_sql(&input[..], &mut output, false).unwrap();
 
         let lossy = String::from_utf8_lossy(&output);
         assert!(!lossy.contains("999999"));
