@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-10T10:49:21.090Z",
+  "generated_at": "2026-12-11T19:02:49.257Z",
   "runtimes": [
     {
       "tool": "php",
@@ -132,28 +132,28 @@
     },
     {
       "tool": "flutter",
-      "version": "3.50.2",
+      "version": "3.50.3",
       "label": "Flutter 3.50 (Stable)",
       "channel": "stable",
       "size_hint_mb": 990,
       "targets": {
         "macos-aarch64": {
-          "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.2-stable.zip",
+          "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos_arm64_3.50.3-stable.zip",
           "format": "zip",
           "strip_components": 1,
-          "sha256": "b68ccf5b6632f71ab0c8c7071e9e5017880933a311c164a51c7d03719f7d9578"
+          "sha256": "2a6c9fef5472d4edf8ca56ac32ba9b09220146c10e07ca219cd4b7d65cb981ae"
         },
         "linux-x86_64": {
-          "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.2-stable.tar.xz",
+          "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.3-stable.tar.xz",
           "format": "tar.xz",
           "strip_components": 1,
-          "sha256": "7a625ddf6a3370342e36e9a8b81092150f02455457ba81a17286e1ad0fd71462"
+          "sha256": "2e33e549e2dc61593bad95296ca55da2bae072c2d84e9c010d80a982037364ce"
         },
         "windows-x86_64": {
-          "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.2-stable.zip",
+          "url": "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.50.3-stable.zip",
           "format": "zip",
           "strip_components": 1,
-          "sha256": "66e36808bef44e7eea605e13cb18e809ff6529d4fbda8bb330a0a1e6603775e8"
+          "sha256": "83e0f5179acbef95a2f01db609753820296834fb7b4e15907a425726fb9963b3"
         }
       },
       "series": "3.50"
