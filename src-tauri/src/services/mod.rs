@@ -212,16 +212,17 @@ pub fn service_install_dir(id: &str, version: &str) -> PathBuf {
 }
 
 /// Returns the data directory for a service:
-/// - Stateful services (`mariadb`) are keyed by release series (`12.3`) so patch upgrades
-///   (`12.3.4` -> `12.3.5`) share databases seamlessly while major/minor lines stay isolated.
+/// - Stateful services (`mariadb`, `postgresql`) are keyed by release series (`12.3`, `17`) so patch upgrades
+///   (`12.3.4` -> `12.3.5`, `17.11` -> `17.12`) share databases seamlessly while incompatible lines stay isolated.
 ///   If a legacy exact-version datadir (`data/mariadb/12.3.4/mysql`) already exists, it is reused.
 /// - Stateless services (`caddy`, `apache`, `redis`, `phpmyadmin`) use a stable `data/<id>/` dir.
 pub fn service_data_dir(id: &str, version: &str) -> PathBuf {
     let base = workbench_home().join("data").join(id);
-    if id == "mariadb" {
+    if id == "mariadb" || id == "postgresql" {
         if !version.is_empty() {
             let legacy = base.join(version);
-            if legacy.join("mysql").is_dir() {
+            let marker = if id == "postgresql" { "PG_VERSION" } else { "mysql" };
+            if legacy.join(marker).exists() {
                 return legacy;
             }
             return base.join(series_of(id, version));
@@ -286,6 +287,7 @@ fn host_binary_for_service_in_dirs(id: &str, search_dirs: &[PathBuf]) -> Option<
     let names: &[&str] = match id {
         "caddy" => &["caddy"],
         "mariadb" => &["mariadbd", "mysqld"],
+        "postgresql" => &["postgres"],
         "redis" => &["redis-server"],
         "apache" => &["httpd", "apache2"],
         _ => return None,
@@ -298,6 +300,7 @@ fn host_binary_for_service(id: &str) -> Option<String> {
     match id {
         "caddy" => find_host_binary(&["caddy"]),
         "mariadb" => find_host_binary(&["mariadbd", "mysqld"]),
+        "postgresql" => find_host_binary(&["postgres"]),
         "redis" => find_host_binary(&["redis-server"]),
         "apache" => find_host_binary(&["httpd", "apache2"]),
         _ => None,
@@ -307,7 +310,7 @@ fn host_binary_for_service(id: &str) -> Option<String> {
 fn probe_service_version(id: &str, bin: &str) -> Option<String> {
     let args: &[&str] = match id {
         "caddy" => &["version"],
-        "mariadb" | "redis" => &["--version"],
+        "mariadb" | "postgresql" | "redis" => &["--version"],
         "apache" => &["-v"],
         _ => return None,
     };
@@ -396,6 +399,7 @@ fn find_external_service_pid(service_id: &str, port: u16) -> Option<u32> {
     // 1. Check exact process names first (catches services on IPv6, Unix sockets, or ports 80/443)
     let proc_names: &[&str] = match service_id {
         "mariadb" => &["mariadbd", "mysqld"],
+        "postgresql" => &["postgres", "postmaster"],
         "redis" => &["redis-server"],
         "caddy" => &["caddy"],
         "apache" => &["httpd", "apache2"],
@@ -431,6 +435,10 @@ fn managed_binary_for_service(id: &str, version: &str) -> Option<PathBuf> {
             base.join("bin/mysqld"),
             base.join("sbin/mysqld"),
             base.join("bin/mysqld.exe"),
+        ],
+        "postgresql" => vec![
+            base.join("bin/postgres"),
+            base.join("bin/postgres.exe"),
         ],
         "redis" => vec![
             base.join("redis-server"),
@@ -1069,7 +1077,17 @@ pub async fn install_service(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for bin in ["caddy", "bin/mariadbd", "bin/mariadb-install-db", "redis-server"] {
+        for bin in [
+            "caddy",
+            "bin/mariadbd",
+            "bin/mariadb-install-db",
+            "bin/postgres",
+            "bin/initdb",
+            "bin/psql",
+            "bin/pg_dump",
+            "bin/pg_dumpall",
+            "redis-server",
+        ] {
             let p = extract_dir.join(bin);
             if p.is_file() {
                 let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
@@ -2923,6 +2941,142 @@ async fn start_service_unlocked(
             c.arg(format!("--socket={}", data_dir.join("mariadb.sock").display()));
             c
         }
+        "postgresql" => {
+            let managed_bin = active_ver
+                .as_deref()
+                .and_then(|v| managed_binary_for_service("postgresql", v));
+            #[cfg(target_os = "linux")]
+            let managed_install = managed_bin
+                .as_ref()
+                .and(active_ver.as_deref())
+                .map(|v| service_install_dir("postgresql", v));
+            let bin = managed_bin
+                .or_else(|| host_binary_for_service("postgresql").map(PathBuf::from))
+                .ok_or_else(|| {
+                    "PostgreSQL binary not found. Install PostgreSQL via Workbench or Homebrew/apt."
+                        .to_string()
+                })?;
+
+            let pg_version_file = data_dir.join("PG_VERSION");
+            if !pg_version_file.is_file() {
+                // Clean any partial files from an aborted earlier startup before running initdb
+                if let Ok(entries) = fs::read_dir(&data_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            let _ = fs::remove_dir_all(&p);
+                        } else {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+                let initdb_bin = bin
+                    .parent()
+                    .and_then(|p| {
+                        #[cfg(target_os = "windows")]
+                        let names = ["initdb.exe"];
+                        #[cfg(not(target_os = "windows"))]
+                        let names = ["initdb"];
+                        names.into_iter().map(|n| p.join(n)).find(|c| c.is_file())
+                    })
+                    .or_else(|| find_host_binary(&["initdb"]).map(PathBuf::from))
+                    .ok_or_else(|| {
+                        "PostgreSQL initdb binary not found alongside postgres.".to_string()
+                    })?;
+
+                let data_clone = data_dir.clone();
+                #[cfg(target_os = "linux")]
+                let install_clone = managed_install.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    let mut init_cmd = std::process::Command::new(initdb_bin);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        init_cmd.creation_flags(0x08000000);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref dir) = install_clone {
+                        let lib = dir.join("lib");
+                        if lib.is_dir() {
+                            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                            let next = if existing.is_empty() {
+                                lib.display().to_string()
+                            } else {
+                                format!("{}:{}", lib.display(), existing)
+                            };
+                            init_cmd.env("LD_LIBRARY_PATH", next);
+                        }
+                    }
+                    init_cmd
+                        .arg("-D")
+                        .arg(&data_clone)
+                        .args([
+                            "-U",
+                            "postgres",
+                            "--encoding=UTF8",
+                            "--locale=C",
+                            "--auth-local=trust",
+                            "--auth-host=trust",
+                        ])
+                        .output()
+                })
+                .await
+                .map_err(|e| format!("PostgreSQL initdb task failed: {}", e))?
+                .map_err(|e| format!("Failed running initdb: {}", e))?;
+
+                if !out.status.success() {
+                    let err = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    return Err(format!(
+                        "PostgreSQL cluster initialization failed: {}",
+                        err.trim()
+                    ));
+                }
+            }
+
+            // Auto-configure Workbench's Databases tab so managed PostgreSQL connects automatically
+            let _ = modify_config(|c| {
+                let mut changed = false;
+                if let Some(local) = c.db_servers.iter_mut().find(|s| s.id == "local-postgresql") {
+                    if local.port != port {
+                        local.port = port;
+                        local.name = format!("Local PostgreSQL ({})", port);
+                        changed = true;
+                    }
+                } else if !c.db_servers.iter().any(|s| {
+                    s.engine == "postgresql"
+                        && (s.host == "127.0.0.1" || s.host == "localhost")
+                        && s.port == port
+                }) {
+                    c.db_servers.push(DbServerProfile {
+                        id: "local-postgresql".to_string(),
+                        name: format!("Local PostgreSQL ({})", port),
+                        engine: "postgresql".to_string(),
+                        host: "127.0.0.1".to_string(),
+                        port,
+                        username: "postgres".to_string(),
+                        password: String::new(),
+                    });
+                    changed = true;
+                }
+                Ok(((), changed))
+            });
+
+            let mut c = Command::new(bin);
+            #[cfg(target_os = "linux")]
+            if let Some(ref dir) = managed_install {
+                apply_managed_linux_ld_path(&mut c, dir);
+            }
+            c.arg("-D")
+                .arg(&data_dir)
+                .args(["-p", &port.to_string(), "-h", "127.0.0.1"]);
+            #[cfg(unix)]
+            c.arg("-k").arg(&data_dir);
+            c
+        }
         "apache" => {
             let managed_bin = active_ver
                 .as_deref()
@@ -3251,9 +3405,16 @@ async fn stop_service_unlocked(sup: &SharedSupervisor, service_id: &str) -> Resu
             }
             #[cfg(unix)]
             {
+                // PostgreSQL uses SIGINT for fast shutdown (immediate rollback & checkpoint);
+                // SIGTERM triggers smart shutdown which waits indefinitely for open connections.
+                let sig = if service_id == "postgresql" {
+                    "-INT"
+                } else {
+                    "-TERM"
+                };
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
+                        .args([sig, &pid.to_string()])
                         .status();
                 })
                 .await;
@@ -3554,6 +3715,10 @@ fn find_external_log_file(service_id: &str) -> Option<PathBuf> {
             candidate_dirs.push(PathBuf::from("/Applications/ServBay/db/mariadb"));
             candidate_dirs.push(PathBuf::from("/opt/homebrew/var/mysql"));
         }
+        if service_id == "postgresql" {
+            candidate_dirs.push(PathBuf::from("/Applications/ServBay/db/postgresql"));
+            candidate_dirs.push(PathBuf::from("/opt/homebrew/var/postgresql"));
+        }
         if service_id == "apache" {
             candidate_dirs.push(PathBuf::from("/Applications/ServBay/logs/apache"));
             candidate_dirs.push(PathBuf::from("/opt/homebrew/var/log/httpd"));
@@ -3565,6 +3730,7 @@ fn find_external_log_file(service_id: &str) -> Option<PathBuf> {
         candidate_dirs.extend([
             PathBuf::from("/var/log").join(service_id),
             PathBuf::from("/var/log/mysql"),
+            PathBuf::from("/var/log/postgresql"),
             PathBuf::from("/var/log/apache2"),
             PathBuf::from("/var/log/httpd"),
             PathBuf::from("/var/log/redis"),
@@ -3574,6 +3740,7 @@ fn find_external_log_file(service_id: &str) -> Option<PathBuf> {
 
     let keywords: &[&str] = match service_id {
         "mariadb" => &["mariadb", "mysql", ".err"],
+        "postgresql" => &["postgresql", "postgres", "pg_log"],
         "redis" => &["redis"],
         "caddy" => &["caddy"],
         "apache" => &["apache", "httpd", "error_log", "error.log"],
@@ -5301,6 +5468,7 @@ mod tests {
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "caddy"));
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "phpmyadmin"));
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "mariadb"));
+        assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "postgresql"));
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "redis"));
         assert!(BUILTIN_SERVICES.iter().any(|s| s.id == "apache"));
     }

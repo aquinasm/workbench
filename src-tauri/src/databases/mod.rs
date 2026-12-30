@@ -25,6 +25,8 @@ pub struct DbTransferProgressEvent {
 }
 
 const SYSTEM_SCHEMAS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+const PG_SYSTEM_DBS: &[&str] = &["template0", "template1"];
+const PG_PROTECTED_DBS: &[&str] = &["template0", "template1", "postgres"];
 const PROTECTED_USERS: &[&str] = &[
     "root",
     "PUBLIC",
@@ -33,6 +35,7 @@ const PROTECTED_USERS: &[&str] = &[
     "mysql.session",
     "mysql.infoschema",
 ];
+const PG_PROTECTED_USERS: &[&str] = &["postgres", "PUBLIC"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseInfo {
@@ -139,6 +142,40 @@ pub fn escape_sql_str(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('\'', "''")
 }
 
+pub fn escape_pg_sql_str(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+pub fn quote_pg_ident(raw: &str) -> String {
+    format!("\"{}\"", raw.replace('"', "\"\""))
+}
+
+fn validate_pg_table_ref(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if let Some((schema, table)) = trimmed.split_once('.') {
+        if table.contains('.') {
+            return Err("Invalid table reference.".to_string());
+        }
+        Ok((
+            validate_identifier(schema, "Schema name")?,
+            validate_identifier(table, "Table name")?,
+        ))
+    } else {
+        Ok((
+            "public".to_string(),
+            validate_identifier(trimmed, "Table name")?,
+        ))
+    }
+}
+
+fn is_postgres(server: &DbServerProfile) -> bool {
+    server.engine == "postgresql"
+}
+
+fn is_mysql_compatible(server: &DbServerProfile) -> bool {
+    matches!(server.engine.as_str(), "mariadb" | "mysql")
+}
+
 struct TempMysqlDefaultsFile {
     path: PathBuf,
 }
@@ -227,12 +264,16 @@ pub fn cleanup_stale_temp_defaults() {
     }
 }
 
-fn find_cli_binary(managed_names: &[&str], host_names: &[&str]) -> Option<PathBuf> {
-    // 1. Check active Workbench-managed MariaDB version first, then highest installed version
-    let mariadb_root = workbench_home().join("runtimes/services/mariadb");
+fn find_cli_binary_for_service(
+    service_id: &str,
+    managed_names: &[&str],
+    host_names: &[&str],
+) -> Option<PathBuf> {
+    // 1. Check active Workbench-managed service version first, then highest installed version
+    let service_root = workbench_home().join("runtimes/services").join(service_id);
     if let Ok(cfg) = load_config() {
-        if let Some(active) = cfg.active_service_versions.get("mariadb") {
-            let active_dir = mariadb_root.join(active);
+        if let Some(active) = cfg.active_service_versions.get(service_id) {
+            let active_dir = service_root.join(active);
             for name in managed_names {
                 let candidate = active_dir.join("bin").join(name);
                 if candidate.is_file() {
@@ -241,7 +282,7 @@ fn find_cli_binary(managed_names: &[&str], host_names: &[&str]) -> Option<PathBu
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(&mariadb_root) {
+    if let Ok(entries) = fs::read_dir(&service_root) {
         let mut dirs: Vec<(String, PathBuf)> = entries
             .flatten()
             .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
@@ -268,7 +309,7 @@ fn find_mysql_client() -> Result<PathBuf, String> {
     #[cfg(not(target_os = "windows"))]
     let managed = &["mariadb", "mysql"];
 
-    find_cli_binary(managed, &["mariadb", "mysql"]).ok_or_else(|| {
+    find_cli_binary_for_service("mariadb", managed, &["mariadb", "mysql"]).ok_or_else(|| {
         "No mariadb/mysql CLI client found. Install MariaDB in Services or via Homebrew/apt."
             .to_string()
     })
@@ -280,10 +321,165 @@ fn find_mysqldump_client() -> Result<PathBuf, String> {
     #[cfg(not(target_os = "windows"))]
     let managed = &["mariadb-dump", "mysqldump"];
 
-    find_cli_binary(managed, &["mariadb-dump", "mysqldump"]).ok_or_else(|| {
-        "No mariadb-dump/mysqldump CLI found. Install MariaDB in Services or via Homebrew/apt."
-            .to_string()
+    find_cli_binary_for_service("mariadb", managed, &["mariadb-dump", "mysqldump"]).ok_or_else(
+        || {
+            "No mariadb-dump/mysqldump CLI found. Install MariaDB in Services or via Homebrew/apt."
+                .to_string()
+        },
+    )
+}
+
+fn find_psql_client() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let managed = &["psql.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let managed = &["psql"];
+
+    find_cli_binary_for_service("postgresql", managed, &["psql"]).ok_or_else(|| {
+        "No psql CLI client found. Install PostgreSQL in Services or via Homebrew/apt.".to_string()
     })
+}
+
+fn find_pg_dump_client() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let managed = &["pg_dump.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let managed = &["pg_dump"];
+
+    find_cli_binary_for_service("postgresql", managed, &["pg_dump"]).ok_or_else(|| {
+        "No pg_dump CLI found. Install PostgreSQL in Services or via Homebrew/apt.".to_string()
+    })
+}
+
+fn find_pg_dumpall_client() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let managed = &["pg_dumpall.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let managed = &["pg_dumpall"];
+
+    find_cli_binary_for_service("postgresql", managed, &["pg_dumpall"]).ok_or_else(|| {
+        "No pg_dumpall CLI found. Install PostgreSQL in Services or via Homebrew/apt.".to_string()
+    })
+}
+
+fn apply_pg_env(cmd: &mut Command, server: &DbServerProfile) {
+    cmd.env("PGCONNECT_TIMEOUT", "10");
+    if !server.password.is_empty() {
+        cmd.env("PGPASSWORD", &server.password);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let root = workbench_home().join("runtimes/services/postgresql");
+        let active_dir = load_config()
+            .ok()
+            .and_then(|c| c.active_service_versions.get("postgresql").cloned())
+            .map(|v| root.join(v))
+            .filter(|d| d.join("lib").is_dir());
+        if let Some(dir) = active_dir {
+            let lib = dir.join("lib");
+            let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let next = if existing.is_empty() {
+                lib.display().to_string()
+            } else {
+                format!("{}:{}", lib.display(), existing)
+            };
+            cmd.env("LD_LIBRARY_PATH", next);
+        }
+    }
+}
+
+fn build_pg_conn_args(server: &DbServerProfile, database: &str) -> Vec<String> {
+    let mut args = vec![
+        format!("--host={}", server.host),
+        format!("--port={}", server.port),
+        format!("--username={}", server.username),
+        format!("--dbname={}", database),
+    ];
+    if server.password.is_empty() {
+        args.push("--no-password".to_string());
+    }
+    args
+}
+
+fn run_pg_query(server: &DbServerProfile, database: &str, sql: &str) -> Result<String, String> {
+    let bin = find_psql_client()?;
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    apply_pg_env(&mut cmd, server);
+    cmd.arg("--no-psqlrc")
+        .args(build_pg_conn_args(server, database))
+        .args([
+            "--no-align",
+            "--tuples-only",
+            "--field-separator=\t",
+            "--pset=null=NULL",
+            "--pset=footer=off",
+            "--set=ON_ERROR_STOP=1",
+            "--quiet",
+            "-c",
+            sql,
+        ]);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed executing psql client: {}", e))?;
+
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("psql command exited with status {}", out.status)
+        } else {
+            err
+        })
+    }
+}
+
+fn run_pg_stdin(server: &DbServerProfile, database: &str, sql: &str) -> Result<String, String> {
+    let bin = find_psql_client()?;
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    apply_pg_env(&mut cmd, server);
+    cmd.arg("--no-psqlrc")
+        .args(build_pg_conn_args(server, database))
+        .args([
+            "--no-align",
+            "--tuples-only",
+            "--field-separator=\t",
+            "--set=ON_ERROR_STOP=1",
+            "--quiet",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning psql client: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(sql.as_bytes())
+            .map_err(|e| format!("Failed writing SQL statement: {}", e))?;
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for psql client: {}", e))?;
+
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("psql command exited with status {}", out.status)
+        } else {
+            err
+        })
+    }
 }
 
 fn build_base_args(server: &DbServerProfile) -> Vec<String> {
@@ -429,19 +625,137 @@ pub fn remove_db_server(server_id: &str) -> Result<Vec<DbServerProfile>, String>
 }
 
 fn ensure_mysql_compatible(server: &DbServerProfile) -> Result<(), String> {
-    if matches!(server.engine.as_str(), "mariadb" | "mysql") {
+    if is_mysql_compatible(server) {
         Ok(())
     } else {
         Err(format!(
-            "Engine '{}' is not yet supported for SQL inspection/management (only MariaDB and MySQL are currently supported).",
+            "Engine '{}' is not compatible with MariaDB/MySQL commands.",
             server.engine
         ))
     }
 }
 
+fn ensure_sql_supported(server: &DbServerProfile) -> Result<(), String> {
+    if is_mysql_compatible(server) || is_postgres(server) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Engine '{}' is not yet supported for SQL inspection/management (supported: MariaDB, MySQL, PostgreSQL).",
+            server.engine
+        ))
+    }
+}
+
+fn inspect_pg_server(server: DbServerProfile) -> Result<DbServerInspection, String> {
+    let version = match run_pg_query(&server, "postgres", "SHOW server_version;") {
+        Ok(v) => v.lines().next().map(|l| l.trim().to_string()),
+        Err(err) => {
+            return Ok(DbServerInspection {
+                server,
+                connected: false,
+                server_version: None,
+                error: Some(err),
+                databases: vec![],
+                users: vec![],
+            });
+        }
+    };
+
+    let db_sql = "SELECT d.datname, CASE WHEN has_database_privilege(d.datname, 'CONNECT') THEN pg_database_size(d.oid) ELSE 0 END, pg_encoding_to_char(d.encoding), COALESCE(d.datcollate, ''), d.datistemplate FROM pg_database d ORDER BY d.datname;";
+    let db_raw = run_pg_query(&server, "postgres", db_sql).unwrap_or_default();
+    let mut databases: Vec<DatabaseInfo> = db_raw
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 5 {
+                return None;
+            }
+            let name = parts[0].trim().to_string();
+            let is_system =
+                PG_SYSTEM_DBS.contains(&name.as_str()) || parts[4].trim().eq_ignore_ascii_case("t");
+            Some(DatabaseInfo {
+                name,
+                table_count: 0,
+                size_bytes: parts[1].trim().parse().unwrap_or(0),
+                charset: parts[2].trim().to_string(),
+                collation: parts[3].trim().to_string(),
+                is_system,
+            })
+        })
+        .collect();
+
+    // Populate table counts for up to 20 non-template databases on localhost/remote
+    let count_sql = "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','p') AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast');";
+    let mut queried = 0usize;
+    for db in &mut databases {
+        if db.is_system {
+            continue;
+        }
+        if queried >= 20 {
+            break;
+        }
+        queried += 1;
+        if let Ok(cnt) = run_pg_query(&server, &db.name, count_sql) {
+            db.table_count = cnt.lines().next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
+        }
+    }
+
+    let grants_sql = "SELECT d.datname, r.rolname, CASE WHEN bool_or(acl.privilege_type = 'CREATE') THEN 'ALL PRIVILEGES' ELSE 'READ ONLY' END FROM pg_database d, LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) acl JOIN pg_roles r ON r.oid = acl.grantee WHERE NOT d.datistemplate AND acl.grantee <> 0 AND r.rolname <> 'postgres' GROUP BY d.datname, r.rolname ORDER BY d.datname, r.rolname;";
+    let mut grants_map: HashMap<String, Vec<DbUserGrant>> = HashMap::new();
+    if let Ok(grants_raw) = run_pg_query(&server, "postgres", grants_sql) {
+        for line in grants_raw.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let db_name = parts[0].trim().to_string();
+            let role_name = parts[1].trim().to_string();
+            let privilege = parts[2].trim().to_string();
+            grants_map.entry(role_name).or_default().push(DbUserGrant {
+                database: db_name,
+                privilege,
+            });
+        }
+    }
+
+    let users_sql = "SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname;";
+    let users_raw = run_pg_query(&server, "postgres", users_sql).unwrap_or_default();
+    let users: Vec<DbUserInfo> = users_raw
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 {
+                return None;
+            }
+            let username = parts[0].trim().to_string();
+            if username.is_empty() {
+                return None;
+            }
+            let is_protected =
+                PG_PROTECTED_USERS.contains(&username.as_str()) || username.starts_with("pg_");
+            let grants = grants_map.remove(&username).unwrap_or_default();
+            Some(DbUserInfo {
+                username,
+                host: String::new(),
+                is_protected,
+                grants,
+            })
+        })
+        .collect();
+
+    Ok(DbServerInspection {
+        server,
+        connected: true,
+        server_version: version,
+        error: None,
+        databases,
+        users,
+    })
+}
+
 pub fn inspect_db_server(server_id: &str) -> Result<DbServerInspection, String> {
     let server = get_server_by_id(server_id)?;
-    if let Err(err) = ensure_mysql_compatible(&server) {
+    if let Err(err) = ensure_sql_supported(&server) {
         return Ok(DbServerInspection {
             server,
             connected: false,
@@ -450,6 +764,9 @@ pub fn inspect_db_server(server_id: &str) -> Result<DbServerInspection, String> 
             databases: vec![],
             users: vec![],
         });
+    }
+    if is_postgres(&server) {
+        return inspect_pg_server(server);
     }
 
     let version = match run_sql_query(&server, "SELECT VERSION();") {
@@ -556,7 +873,23 @@ pub fn create_database(
     collation: Option<&str>,
 ) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_name = validate_identifier(name, "Database name")?;
+    if is_postgres(&server) {
+        let raw_enc = charset.unwrap_or("UTF8").trim();
+        let enc = if raw_enc.is_empty() || raw_enc.eq_ignore_ascii_case("utf8mb4") || raw_enc.eq_ignore_ascii_case("utf8") {
+            "UTF8".to_string()
+        } else {
+            validate_identifier(raw_enc, "Encoding")?.to_ascii_uppercase()
+        };
+        let sql = format!(
+            "CREATE DATABASE {} ENCODING '{}';",
+            quote_pg_ident(&clean_name),
+            escape_pg_sql_str(&enc)
+        );
+        run_pg_query(&server, "postgres", &sql)?;
+        return Ok(());
+    }
     let cs = validate_identifier(charset.unwrap_or("utf8mb4"), "Charset")?;
     let col = validate_identifier(collation.unwrap_or("utf8mb4_unicode_ci"), "Collation")?;
     let sql = format!(
@@ -569,7 +902,16 @@ pub fn create_database(
 
 pub fn drop_database(server_id: &str, name: &str) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_name = validate_identifier(name, "Database name")?;
+    if is_postgres(&server) {
+        if PG_PROTECTED_DBS.contains(&clean_name.as_str()) {
+            return Err(format!("Refusing to drop protected database '{}'", clean_name));
+        }
+        let sql = format!("DROP DATABASE {};", quote_pg_ident(&clean_name));
+        run_pg_query(&server, "postgres", &sql)?;
+        return Ok(());
+    }
     if SYSTEM_SCHEMAS.contains(&clean_name.as_str()) {
         return Err(format!("Refusing to drop system database '{}'", clean_name));
     }
@@ -585,7 +927,22 @@ pub fn create_db_user(
     password: &str,
 ) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_user = validate_identifier(username, "Username")?;
+    if is_postgres(&server) {
+        let sql = if password.is_empty() {
+            format!("CREATE ROLE {} WITH LOGIN;\n", quote_pg_ident(&clean_user))
+        } else {
+            format!(
+                "CREATE ROLE {} WITH LOGIN PASSWORD '{}';\n",
+                quote_pg_ident(&clean_user),
+                escape_pg_sql_str(password)
+            )
+        };
+        // Pipe via stdin so the new role's password never appears in process argv
+        run_pg_stdin(&server, "postgres", &sql)?;
+        return Ok(());
+    }
     let clean_host = validate_db_host(host)?;
     let sql = format!(
         "CREATE USER '{}'@'{}' IDENTIFIED BY '{}'; FLUSH PRIVILEGES;\n",
@@ -600,7 +957,16 @@ pub fn create_db_user(
 
 pub fn drop_db_user(server_id: &str, username: &str, host: &str) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_user = validate_identifier(username, "Username")?;
+    if is_postgres(&server) {
+        if PG_PROTECTED_USERS.contains(&clean_user.as_str()) || clean_user.starts_with("pg_") {
+            return Err(format!("Refusing to drop protected role '{}'", clean_user));
+        }
+        let sql = format!("DROP ROLE {};", quote_pg_ident(&clean_user));
+        run_pg_query(&server, "postgres", &sql)?;
+        return Ok(());
+    }
     let clean_host = validate_db_host(host)?;
     if PROTECTED_USERS.contains(&clean_user.as_str()) {
         return Err(format!("Refusing to drop protected user '{}'", clean_user));
@@ -622,9 +988,33 @@ pub fn assign_user_to_database(
     read_only: bool,
 ) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_user = validate_identifier(username, "Username")?;
-    let clean_host = validate_db_host(host)?;
     let clean_db = validate_identifier(database, "Database name")?;
+    if is_postgres(&server) {
+        let u = quote_pg_ident(&clean_user);
+        let d = quote_pg_ident(&clean_db);
+        let sql = if read_only {
+            format!(
+                "GRANT CONNECT ON DATABASE {d} TO {u};\n\
+                 GRANT USAGE ON SCHEMA public TO {u};\n\
+                 GRANT SELECT ON ALL TABLES IN SCHEMA public TO {u};\n\
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {u};\n"
+            )
+        } else {
+            format!(
+                "GRANT ALL PRIVILEGES ON DATABASE {d} TO {u};\n\
+                 GRANT ALL ON SCHEMA public TO {u};\n\
+                 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO {u};\n\
+                 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO {u};\n\
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {u};\n\
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO {u};\n"
+            )
+        };
+        run_pg_stdin(&server, &clean_db, &sql)?;
+        return Ok(());
+    }
+    let clean_host = validate_db_host(host)?;
     let privs = if read_only { "SELECT" } else { "ALL PRIVILEGES" };
     let sql = format!(
         "GRANT {} ON `{}`.* TO '{}'@'{}'; FLUSH PRIVILEGES;",
@@ -644,9 +1034,22 @@ pub fn revoke_user_from_database(
     database: &str,
 ) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_user = validate_identifier(username, "Username")?;
-    let clean_host = validate_db_host(host)?;
     let clean_db = validate_identifier(database, "Database name")?;
+    if is_postgres(&server) {
+        let u = quote_pg_ident(&clean_user);
+        let d = quote_pg_ident(&clean_db);
+        let sql = format!(
+            "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {u};\n\
+             REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {u};\n\
+             REVOKE ALL ON SCHEMA public FROM {u};\n\
+             REVOKE ALL PRIVILEGES ON DATABASE {d} FROM {u};\n"
+        );
+        run_pg_stdin(&server, &clean_db, &sql)?;
+        return Ok(());
+    }
+    let clean_host = validate_db_host(host)?;
     let sql = format!(
         "REVOKE ALL PRIVILEGES ON `{}`.* FROM '{}'@'{}'; FLUSH PRIVILEGES;",
         clean_db,
@@ -1730,6 +2133,433 @@ fn run_import_from_file(
     Ok(())
 }
 
+fn extract_pg_import_errors(stderr_text: &str) -> Vec<String> {
+    stderr_text
+        .lines()
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && (t.starts_with("ERROR:")
+                    || t.starts_with("FATAL:")
+                    || t.contains(": ERROR:")
+                    || t.contains(": FATAL:")
+                    || t.starts_with("psql: error:"))
+        })
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn run_pg_dump_cmd_to_file(
+    app: &AppHandle,
+    server: &DbServerProfile,
+    target_label: &str,
+    bin_res: Result<PathBuf, String>,
+    extra_args: &[String],
+    output_path: &str,
+) -> Result<u64, String> {
+    let emit_err = |msg: &str| {
+        let _ = app.emit(
+            "db-transfer-progress",
+            DbTransferProgressEvent {
+                op: "export".to_string(),
+                target: target_label.to_string(),
+                stage: "error".to_string(),
+                bytes_processed: 0,
+                total_bytes: 0,
+                percent: 0,
+                file_path: Some(output_path.to_string()),
+                message: msg.to_string(),
+            },
+        );
+    };
+
+    let _ = app.emit(
+        "db-transfer-progress",
+        DbTransferProgressEvent {
+            op: "export".to_string(),
+            target: target_label.to_string(),
+            stage: "running".to_string(),
+            bytes_processed: 0,
+            total_bytes: 0,
+            percent: 0,
+            file_path: Some(output_path.to_string()),
+            message: format!("Exporting {}...", target_label),
+        },
+    );
+
+    let bin = match bin_res {
+        Ok(b) => b,
+        Err(e) => {
+            emit_err(&e);
+            return Err(e);
+        }
+    };
+    let out_file = match File::create(output_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("Failed creating export file {}: {}", output_path, e);
+            emit_err(&msg);
+            return Err(msg);
+        }
+    };
+
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    apply_pg_env(&mut cmd, server);
+    cmd.arg(format!("--host={}", server.host))
+        .arg(format!("--port={}", server.port))
+        .arg(format!("--username={}", server.username));
+    if server.password.is_empty() {
+        cmd.arg("--no-password");
+    }
+    cmd.args(extra_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("Failed running PostgreSQL dump client: {}", e);
+            emit_err(&msg);
+            return Err(msg);
+        }
+    };
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed capturing dump stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut se) = stderr {
+            let _ = se.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let use_gzip = output_path.to_ascii_lowercase().ends_with(".gz");
+    let mut streamed_bytes: u64 = 0;
+    let mut last_emitted: u64 = 0;
+
+    let write_res: Result<(), String> = (|| {
+        let mut reader = BufReader::with_capacity(256 * 1024, stdout);
+        let mut buf = [0u8; 64 * 1024];
+        if use_gzip {
+            let mut encoder = GzEncoder::new(BufWriter::new(out_file), Compression::default());
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed reading dump stream: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                encoder
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Failed writing gzipped dump: {}", e))?;
+                streamed_bytes += n as u64;
+                if streamed_bytes.saturating_sub(last_emitted) >= 262_144 {
+                    last_emitted = streamed_bytes;
+                    let _ = app.emit(
+                        "db-transfer-progress",
+                        DbTransferProgressEvent {
+                            op: "export".to_string(),
+                            target: target_label.to_string(),
+                            stage: "running".to_string(),
+                            bytes_processed: streamed_bytes,
+                            total_bytes: 0,
+                            percent: 0,
+                            file_path: Some(output_path.to_string()),
+                            message: format!("Exporting {}...", target_label),
+                        },
+                    );
+                }
+            }
+            encoder
+                .finish()
+                .map_err(|e| format!("Failed finalizing gzipped dump: {}", e))?;
+        } else {
+            let mut writer = BufWriter::new(out_file);
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed reading dump stream: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Failed writing SQL dump: {}", e))?;
+                streamed_bytes += n as u64;
+                if streamed_bytes.saturating_sub(last_emitted) >= 262_144 {
+                    last_emitted = streamed_bytes;
+                    let _ = app.emit(
+                        "db-transfer-progress",
+                        DbTransferProgressEvent {
+                            op: "export".to_string(),
+                            target: target_label.to_string(),
+                            stage: "running".to_string(),
+                            bytes_processed: streamed_bytes,
+                            total_bytes: 0,
+                            percent: 0,
+                            file_path: Some(output_path.to_string()),
+                            message: format!("Exporting {}...", target_label),
+                        },
+                    );
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed flushing SQL dump: {}", e))?;
+        }
+        Ok(())
+    })();
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for PostgreSQL dump client: {}", e))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default().trim().to_string();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(output_path);
+        emit_err(&e);
+        return Err(e);
+    }
+
+    if !status.success() {
+        let _ = fs::remove_file(output_path);
+        let msg = if stderr_text.is_empty() {
+            format!("Export failed with status {}", status)
+        } else {
+            stderr_text
+        };
+        emit_err(&msg);
+        return Err(msg);
+    }
+
+    let bytes = Path::new(output_path)
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let _ = app.emit(
+        "db-transfer-progress",
+        DbTransferProgressEvent {
+            op: "export".to_string(),
+            target: target_label.to_string(),
+            stage: "done".to_string(),
+            bytes_processed: bytes,
+            total_bytes: bytes,
+            percent: 100,
+            file_path: Some(output_path.to_string()),
+            message: format!("Exported {} successfully.", target_label),
+        },
+    );
+
+    Ok(bytes)
+}
+
+fn run_pg_import_from_file(
+    app: &AppHandle,
+    server: &DbServerProfile,
+    target_label: &str,
+    target_db: &str,
+    input_path: &str,
+) -> Result<(), String> {
+    let emit_err = |msg: &str| {
+        let _ = app.emit(
+            "db-transfer-progress",
+            DbTransferProgressEvent {
+                op: "import".to_string(),
+                target: target_label.to_string(),
+                stage: "error".to_string(),
+                bytes_processed: 0,
+                total_bytes: 0,
+                percent: 0,
+                file_path: Some(input_path.to_string()),
+                message: msg.to_string(),
+            },
+        );
+    };
+
+    let total_bytes = Path::new(input_path)
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    let _ = app.emit(
+        "db-transfer-progress",
+        DbTransferProgressEvent {
+            op: "import".to_string(),
+            target: target_label.to_string(),
+            stage: "running".to_string(),
+            bytes_processed: 0,
+            total_bytes,
+            percent: 0,
+            file_path: Some(input_path.to_string()),
+            message: format!("Importing into {}...", target_label),
+        },
+    );
+
+    let bin = match find_psql_client() {
+        Ok(b) => b,
+        Err(e) => {
+            emit_err(&e);
+            return Err(e);
+        }
+    };
+
+    let mut in_file = match File::open(input_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = format!("Failed opening SQL file {}: {}", input_path, e);
+            emit_err(&msg);
+            return Err(msg);
+        }
+    };
+    let mut magic = [0u8; 2];
+    let is_gzip = in_file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+    if let Err(e) = in_file.seek(SeekFrom::Start(0)) {
+        let msg = format!("Failed rewinding SQL file {}: {}", input_path, e);
+        emit_err(&msg);
+        return Err(msg);
+    }
+
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    apply_pg_env(&mut cmd, server);
+    cmd.arg("--no-psqlrc")
+        .args(build_pg_conn_args(server, target_db))
+        .args(["--set=ON_ERROR_STOP=0", "--quiet"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("Failed running psql import: {}", e);
+            emit_err(&msg);
+            return Err(msg);
+        }
+    };
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed opening psql stdin".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut se) = stderr {
+            let _ = se.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let progress_reader = ProgressReader {
+        inner: BufReader::new(in_file),
+        read_bytes: 0,
+        last_emitted: 0,
+        total_bytes,
+        app: app.clone(),
+        target: target_label.to_string(),
+        file_path: input_path.to_string(),
+    };
+
+    let mut buf_stdin = BufWriter::with_capacity(256 * 1024, stdin);
+    let copy_res = if is_gzip {
+        let mut decoder = MultiGzDecoder::new(progress_reader);
+        std::io::copy(&mut decoder, &mut buf_stdin)
+    } else {
+        let mut reader = progress_reader;
+        std::io::copy(&mut reader, &mut buf_stdin)
+    };
+    let _ = buf_stdin.flush();
+    drop(buf_stdin);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for psql import: {}", e))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default().trim().to_string();
+    let real_errors = extract_pg_import_errors(&stderr_text);
+
+    if !status.success() || !real_errors.is_empty() {
+        let is_fatal = copy_res.is_err()
+            || real_errors.iter().any(|l| {
+                l.contains("FATAL:")
+                    || l.starts_with("psql: error:")
+                    || l.contains("connection refused")
+                    || l.contains("authentication failed")
+            });
+        if is_fatal || (!status.success() && real_errors.is_empty()) {
+            let preview: Vec<&str> = real_errors.iter().take(5).map(String::as_str).collect();
+            let msg = if preview.is_empty() {
+                format!("Import failed with status {}", status)
+            } else if real_errors.len() > 5 {
+                format!(
+                    "{}\n...and {} more error(s)",
+                    preview.join("\n"),
+                    real_errors.len() - 5
+                )
+            } else {
+                preview.join("\n")
+            };
+            emit_err(&msg);
+            return Err(msg);
+        }
+
+        let first_warn = real_errors
+            .first()
+            .map(String::as_str)
+            .unwrap_or("Some statements failed.");
+        let _ = app.emit(
+            "db-transfer-progress",
+            DbTransferProgressEvent {
+                op: "import".to_string(),
+                target: target_label.to_string(),
+                stage: "warning".to_string(),
+                bytes_processed: total_bytes,
+                total_bytes,
+                percent: 100,
+                file_path: Some(input_path.to_string()),
+                message: format!(
+                    "Imported into {} with {} error(s) skipped: {}",
+                    target_label,
+                    real_errors.len(),
+                    first_warn
+                ),
+            },
+        );
+        return Ok(());
+    }
+    if let Err(e) = copy_res {
+        let msg = format!("Failed streaming SQL backup: {}", e);
+        emit_err(&msg);
+        return Err(msg);
+    }
+
+    let _ = app.emit(
+        "db-transfer-progress",
+        DbTransferProgressEvent {
+            op: "import".to_string(),
+            target: target_label.to_string(),
+            stage: "done".to_string(),
+            bytes_processed: total_bytes,
+            total_bytes,
+            percent: 100,
+            file_path: Some(input_path.to_string()),
+            message: format!("Imported into {} successfully.", target_label),
+        },
+    );
+
+    Ok(())
+}
+
 pub fn export_database(
     app: &AppHandle,
     server_id: &str,
@@ -1737,7 +2567,25 @@ pub fn export_database(
     output_path: &str,
 ) -> Result<u64, String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_db = validate_identifier(database, "Database name")?;
+    if is_postgres(&server) {
+        let args = vec![
+            "--no-owner".to_string(),
+            "--no-privileges".to_string(),
+            "--clean".to_string(),
+            "--if-exists".to_string(),
+            format!("--dbname={}", clean_db),
+        ];
+        return run_pg_dump_cmd_to_file(
+            app,
+            &server,
+            &clean_db,
+            find_pg_dump_client(),
+            &args,
+            output_path,
+        );
+    }
     let args = vec!["--".to_string(), clean_db.clone()];
     run_dump_to_file(app, &server, &clean_db, &args, output_path)
 }
@@ -1749,7 +2597,11 @@ pub fn import_database(
     input_path: &str,
 ) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_db = validate_identifier(database, "Database name")?;
+    if is_postgres(&server) {
+        return run_pg_import_from_file(app, &server, &clean_db, &clean_db, input_path);
+    }
     run_import_from_file(app, &server, &clean_db, Some(&clean_db), input_path)
 }
 
@@ -1759,6 +2611,28 @@ pub fn export_server(
     output_path: &str,
 ) -> Result<(u64, usize), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
+    if is_postgres(&server) {
+        let dbs_raw = run_pg_query(
+            &server,
+            "postgres",
+            "SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY datname;",
+        )?;
+        let count = dbs_raw.lines().filter(|l| !l.trim().is_empty()).count();
+        if count == 0 {
+            return Err("No user databases found on this server to export.".to_string());
+        }
+        let args = vec!["--clean".to_string(), "--if-exists".to_string()];
+        let bytes = run_pg_dump_cmd_to_file(
+            app,
+            &server,
+            &server.name,
+            find_pg_dumpall_client(),
+            &args,
+            output_path,
+        )?;
+        return Ok((bytes, count));
+    }
     let schemas_raw = run_sql_query(
         &server,
         "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME;",
@@ -1783,12 +2657,49 @@ pub fn export_server(
 
 pub fn import_server(app: &AppHandle, server_id: &str, input_path: &str) -> Result<(), String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
+    if is_postgres(&server) {
+        return run_pg_import_from_file(app, &server, &server.name, "postgres", input_path);
+    }
     run_import_from_file(app, &server, &server.name, None, input_path)
 }
 
 pub fn list_database_tables(server_id: &str, database: &str) -> Result<Vec<DbTableInfo>, String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_db = validate_identifier(database, "Database name")?;
+    if is_postgres(&server) {
+        let sql = "SELECT n.nspname, c.relname, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'BASE TABLE' END, GREATEST(c.reltuples::bigint, 0), pg_total_relation_size(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v','m','p') AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END, n.nspname, c.relname;";
+        let raw = run_pg_query(&server, &clean_db, sql)?;
+        let tables = raw
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() < 5 {
+                    return None;
+                }
+                let schema = parts[0].trim();
+                let tbl = parts[1].trim();
+                if tbl.is_empty() {
+                    return None;
+                }
+                let name = if schema == "public" {
+                    tbl.to_string()
+                } else {
+                    format!("{}.{}", schema, tbl)
+                };
+                Some(DbTableInfo {
+                    name,
+                    table_type: parts[2].trim().to_string(),
+                    engine: schema.to_string(),
+                    row_count: parts[3].trim().parse().unwrap_or(0),
+                    size_bytes: parts[4].trim().parse().unwrap_or(0),
+                    collation: String::new(),
+                })
+            })
+            .collect();
+        return Ok(tables);
+    }
     let sql = format!(
         "SELECT TABLE_NAME, COALESCE(TABLE_TYPE, 'BASE TABLE'), COALESCE(ENGINE, ''), COALESCE(TABLE_ROWS, 0), COALESCE(DATA_LENGTH + INDEX_LENGTH, 0), COALESCE(TABLE_COLLATION, '') FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{}' ORDER BY TABLE_NAME;",
         escape_sql_str(&clean_db)
@@ -1826,9 +2737,98 @@ pub fn inspect_table(
     offset: u64,
 ) -> Result<DbTablePreview, String> {
     let server = get_server_by_id(server_id)?;
+    ensure_sql_supported(&server)?;
     let clean_db = validate_identifier(database, "Database name")?;
-    let clean_table = validate_identifier(table, "Table name")?;
     let capped_limit = limit.clamp(1, 200);
+
+    if is_postgres(&server) {
+        let (schema, tbl) = validate_pg_table_ref(table)?;
+        let display_name = if schema == "public" {
+            tbl.clone()
+        } else {
+            format!("{}.{}", schema, tbl)
+        };
+        let cols_sql = format!(
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END, \
+             CASE WHEN EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)) THEN 'PRI' ELSE '' END, \
+             COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '__WB_NULL__'), \
+             CASE WHEN a.attidentity <> '' THEN 'identity' ELSE '' END \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
+             WHERE n.nspname = '{}' AND c.relname = '{}' AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum;",
+            escape_pg_sql_str(&schema),
+            escape_pg_sql_str(&tbl)
+        );
+        let cols_raw = run_pg_query(&server, &clean_db, &cols_sql)?;
+        let columns: Vec<DbColumnInfo> = cols_raw
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() < 6 {
+                    return None;
+                }
+                let def = parts[4].trim();
+                let default_value = if def == "__WB_NULL__" || def == "NULL" {
+                    None
+                } else {
+                    Some(def.to_string())
+                };
+                Some(DbColumnInfo {
+                    name: parts[0].trim().to_string(),
+                    col_type: parts[1].trim().to_string(),
+                    nullable: parts[2].trim().eq_ignore_ascii_case("YES"),
+                    key: parts[3].trim().to_string(),
+                    default_value,
+                    extra: parts[5].trim().to_string(),
+                })
+            })
+            .collect();
+
+        let est_sql = format!(
+            "SELECT GREATEST(c.reltuples::bigint, 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{}' AND c.relname = '{}';",
+            escape_pg_sql_str(&schema),
+            escape_pg_sql_str(&tbl)
+        );
+        let est_rows = run_pg_query(&server, &clean_db, &est_sql)
+            .ok()
+            .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u64>().ok()))
+            .unwrap_or(0);
+        let fq_table = format!("{}.{}", quote_pg_ident(&schema), quote_pg_ident(&tbl));
+        let total_rows = if est_rows > 100_000 {
+            est_rows
+        } else {
+            let count_sql = format!("SELECT COUNT(*) FROM {};", fq_table);
+            run_pg_query(&server, &clean_db, &count_sql)
+                .ok()
+                .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<u64>().ok()))
+                .unwrap_or(est_rows)
+        };
+
+        let rows_sql = format!(
+            "SELECT * FROM {} LIMIT {} OFFSET {};",
+            fq_table, capped_limit, offset
+        );
+        let rows_raw = run_pg_query(&server, &clean_db, &rows_sql).unwrap_or_default();
+        let rows: Vec<Vec<String>> = rows_raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|line| line.split('\t').map(|cell| cell.to_string()).collect())
+            .collect();
+
+        return Ok(DbTablePreview {
+            table: display_name,
+            columns,
+            rows,
+            total_rows,
+            limit: capped_limit,
+            offset,
+        });
+    }
+
+    let clean_table = validate_identifier(table, "Table name")?;
 
     let cols_sql = format!(
         "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COALESCE(COLUMN_KEY, ''), COALESCE(COLUMN_DEFAULT, '__WB_NULL__'), COALESCE(EXTRA, '') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' ORDER BY ORDINAL_POSITION;",
@@ -1951,7 +2951,63 @@ mod tests {
             username: "postgres".to_string(),
             password: String::new(),
         };
+        assert!(ensure_sql_supported(&pg).is_ok());
         assert!(ensure_mysql_compatible(&pg).is_err());
+
+        let redis = DbServerProfile {
+            id: "redis".to_string(),
+            name: "Local Redis".to_string(),
+            engine: "redis".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 6379,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert!(ensure_sql_supported(&redis).is_err());
+    }
+
+    #[test]
+    fn postgres_helpers_escape_quote_and_extract_errors() {
+        assert_eq!(escape_pg_sql_str("p@ss'w\\ord"), "p@ss''w\\ord");
+        assert_eq!(quote_pg_ident("my_db"), "\"my_db\"");
+        assert_eq!(quote_pg_ident("weird\"id"), "\"weird\"\"id\"");
+
+        assert_eq!(
+            validate_pg_table_ref("users").unwrap(),
+            ("public".to_string(), "users".to_string())
+        );
+        assert_eq!(
+            validate_pg_table_ref("auth.sessions").unwrap(),
+            ("auth".to_string(), "sessions".to_string())
+        );
+        assert!(validate_pg_table_ref("a.b.c").is_err());
+        assert!(validate_pg_table_ref("bad;drop").is_err());
+
+        let stderr = "\
+NOTICE: table \"foo\" does not exist, skipping
+psql:dump.sql:42: ERROR: syntax error at or near \"BAD\"
+psql: error: connection to server failed
+";
+        let errs = extract_pg_import_errors(stderr);
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("ERROR: syntax error"));
+        assert!(errs[1].contains("connection to server failed"));
+
+        let pg = DbServerProfile {
+            id: "local-pg".to_string(),
+            name: "Local PostgreSQL".to_string(),
+            engine: "postgresql".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            username: "postgres".to_string(),
+            password: String::new(),
+        };
+        let args = build_pg_conn_args(&pg, "mydb");
+        assert!(args.contains(&"--host=127.0.0.1".to_string()));
+        assert!(args.contains(&"--port=5432".to_string()));
+        assert!(args.contains(&"--username=postgres".to_string()));
+        assert!(args.contains(&"--dbname=mydb".to_string()));
+        assert!(args.contains(&"--no-password".to_string()));
     }
 
     #[test]

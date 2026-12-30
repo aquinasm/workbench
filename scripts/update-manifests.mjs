@@ -73,7 +73,7 @@ async function urlExists(url) {
 function seriesOf(kind, version) {
 	const clean = String(version).replace(/^v/i, '');
 	const [major = clean, minor] = clean.split('.');
-	if (kind === 'node' || kind === 'caddy' || kind === 'redis') return major;
+	if (kind === 'node' || kind === 'caddy' || kind === 'redis' || kind === 'postgresql') return major;
 	return minor ? `${major}.${minor}` : major;
 }
 
@@ -509,6 +509,15 @@ async function refreshHomebrewBackedServices(services) {
 				}
 				if (winOk && updatedTargets['windows-x86_64']) {
 					updatedTargets['windows-x86_64'] = { ...updatedTargets['windows-x86_64'], url: winUrl };
+				}
+			}
+			if (svc.id === 'postgresql' && ver !== svc.version && updatedTargets['windows-x86_64']) {
+				for (const rev of [1, 2, 3]) {
+					const winUrl = `https://get.enterprisedb.com/postgresql/postgresql-${ver}-${rev}-windows-x64-binaries.zip`;
+					if (await urlExists(winUrl)) {
+						updatedTargets['windows-x86_64'] = { ...updatedTargets['windows-x86_64'], url: winUrl };
+						break;
+					}
 				}
 			}
 			next.push({

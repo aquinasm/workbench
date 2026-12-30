@@ -724,6 +724,7 @@ pub fn detect_system_tools() -> Vec<DetectedTool> {
         ("rust", "Rust (rustc)", "runtime", &["rustc"], &["-V"]),
         ("cargo", "Cargo", "runtime", &["cargo"], &["-V"]),
         ("mariadb", "MariaDB / MySQL", "service", &["mariadbd", "mysqld", "mariadb"], &["--version"]),
+        ("postgresql", "PostgreSQL", "service", &["postgres", "psql"], &["--version"]),
         ("redis", "Redis", "service", &["redis-server"], &["--version"]),
         ("caddy", "Caddy", "service", &["caddy"], &["version"]),
         ("apache", "Apache HTTP", "service", &["httpd", "apache2"], &["-v"]),

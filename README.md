@@ -4,11 +4,11 @@ Workbench is a cross-platform local development environment built with Tauri v2,
 
 ## Features
 
-- **Local Services**: Install, start, stop, and monitor Caddy (with local HTTPS and reverse proxy support), Apache HTTP, MariaDB, Redis, and phpMyAdmin. Includes live log streaming, configurable ports, local site routing, and system tray controls.
+- **Local Services**: Install, start, stop, and monitor Caddy (with local HTTPS and reverse proxy support), Apache HTTP, MariaDB, PostgreSQL, Redis, and phpMyAdmin. Includes live log streaming, configurable ports, local site routing, and system tray controls.
 - **Runtime Version Manager**: Download and switch between multiple versions of PHP, Composer, Node.js, and Flutter, alongside `rustup` toolchain management.
 - **Fast PATH Shims (`workbench-shim`)**: A native Rust shim resolver that routes CLI invocations to your global default, a per-project `.workbench.toml` pin, or an existing host binary.
 - **PHP Configuration**: Inspect PHP installations, toggle extensions, and edit `php.ini` settings directly from the interface.
-- **Database Administration**: Connect to local or remote MariaDB/MySQL servers to inspect schemas, create or drop databases and users, manage grants, and import/export SQL dumps.
+- **Database Administration**: Connect to local or remote MariaDB, MySQL, or PostgreSQL servers to inspect schemas, create or drop databases and users/roles, manage grants, and import/export SQL dumps.
 - **Project Discovery and Storage Hibernation**: Scan workspace directories for Laravel, PHP, SvelteKit, Node.js, Flutter, and Rust projects. Reclaim disk space by hibernating idle projects (removing rebuildable artifacts such as `node_modules`, `vendor`, and build caches) and waking them back up on demand, plus inspect and clean global ecosystem caches.
 - **Shell Integration**: Non-destructive `PATH` integration for `zsh`, `bash`, `fish`, and PowerShell, with a clean uninstall option that removes Workbench files and shell blocks without touching your projects.
 
@@ -31,7 +31,7 @@ Workbench is a cross-platform local development environment built with Tauri v2,
 │   ├── src/
 │   │   ├── commands.rs         # Tauri IPC command handlers
 │   │   ├── config.rs           # Global config (~/.workbench/config.toml)
-│   │   ├── databases/          # MariaDB/MySQL inspection, grants, import/export
+│   │   ├── databases/          # MariaDB/MySQL/PostgreSQL inspection, grants, import/export
 │   │   ├── db.rs               # Local SQLite persistence for cleanup stats
 │   │   ├── runtimes/           # Runtime installer, rustup, PHP ini/extensions
 │   │   ├── services/           # Process supervisor, logs, Caddy/Apache configs

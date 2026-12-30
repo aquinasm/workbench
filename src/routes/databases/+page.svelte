@@ -118,6 +118,8 @@
 	let busyAction = $state(false);
 
 	const activeServer = $derived(servers.find((s) => s.id === activeServerId) ?? servers[0]);
+	const activeEngine = $derived(engineOf(activeServer));
+	const isPostgresActive = $derived(activeEngine === 'postgresql');
 	const userDatabases = $derived((inspection?.databases ?? []).filter((d) => !d.is_system));
 	const filteredDatabases = $derived.by(() => {
 		const q = query.trim().toLowerCase();
@@ -159,6 +161,14 @@
 			if (res?.server) {
 				quickUser = res.server.username;
 				quickPass = res.server.password;
+				if ((res.server.engine ?? '').toLowerCase() === 'postgresql') {
+					newDbCharset = 'UTF8';
+					newUserHost = '';
+				} else {
+					newDbCharset = 'utf8mb4';
+					newDbCollation = 'utf8mb4_unicode_ci';
+					newUserHost = 'localhost';
+				}
 			}
 		} catch (e) {
 			if (seq !== serverReqSeq) return;
@@ -292,7 +302,12 @@
 		if (!name) return;
 		busyAction = true;
 		try {
-			await api.createDatabase(activeServerId, name, newDbCharset, newDbCollation);
+			await api.createDatabase(
+				activeServerId,
+				name,
+				newDbCharset,
+				isPostgresActive ? undefined : newDbCollation
+			);
 			newDbName = '';
 			showCreateDb = false;
 			wb.showToast(`Created database '${name}'`, 'success');
@@ -385,7 +400,7 @@
 	async function handleCreateUser() {
 		const user = newUsername.trim();
 		if (!user) return;
-		const host = newUserHost.trim() || 'localhost';
+		const host = isPostgresActive ? '' : newUserHost.trim() || 'localhost';
 		busyAction = true;
 		try {
 			await api.createDbUser(activeServerId, user, host, newUserPass);
@@ -404,7 +419,7 @@
 			newUserReadOnly = false;
 			showNewUserPass = false;
 			showCreateUser = false;
-			wb.showToast(`Created user '${user}@${host}'`, 'success');
+			wb.showToast(`Created user '${host ? `${user}@${host}` : user}'`, 'success');
 			await loadServer(activeServerId);
 		} catch (e) {
 			wb.showToast(`${e}`, 'error');
@@ -424,12 +439,13 @@
 	}
 
 	function askDropUser(username: string, host: string) {
-		confirmTitle = `Delete user '${username}'@'${host}'?`;
-		confirmBody = `This revokes all access and removes the database account '${username}'@'${host}'.`;
+		const label = host ? `'${username}'@'${host}'` : `'${username}'`;
+		confirmTitle = `Delete ${isPostgresActive ? 'role' : 'user'} ${label}?`;
+		confirmBody = `This revokes all access and removes the database ${isPostgresActive ? 'role' : 'account'} ${label}.`;
 		confirmAction = async () => {
 			try {
 				await api.dropDbUser(activeServerId, username, host);
-				wb.showToast(`Deleted user '${username}'@'${host}'`, 'info');
+				wb.showToast(`Deleted ${isPostgresActive ? 'role' : 'user'} ${label}`, 'info');
 				await loadServer(activeServerId);
 			} catch (e) {
 				wb.showToast(`${e}`, 'error');
@@ -440,6 +456,7 @@
 
 	async function handleAssignUser(username: string, host: string) {
 		if (!assignDbName) return;
+		const label = host ? `${username}@${host}` : username;
 		busyAction = true;
 		try {
 			await api.assignUserToDatabase(
@@ -449,7 +466,7 @@
 				assignDbName,
 				assignReadOnly
 			);
-			wb.showToast(`Granted access on '${assignDbName}' to ${username}@${host}`, 'success');
+			wb.showToast(`Granted access on '${assignDbName}' to ${label}`, 'success');
 			grantingUserKey = null;
 			assignDbName = '';
 			assignReadOnly = false;
@@ -462,10 +479,11 @@
 	}
 
 	async function handleRevokeGrant(username: string, host: string, database: string) {
+		const label = host ? `${username}@${host}` : username;
 		busyAction = true;
 		try {
 			await api.revokeUserFromDatabase(activeServerId, username, host, database);
-			wb.showToast(`Revoked ${username}@${host} from '${database}'`, 'info');
+			wb.showToast(`Revoked ${label} from '${database}'`, 'info');
 			await loadServer(activeServerId);
 		} catch (e) {
 			wb.showToast(`${e}`, 'error');
@@ -708,7 +726,7 @@
 						Cannot connect to {activeServer?.name}
 					</div>
 					<div class="selectable font-mono text-xs" style="color: var(--text-secondary);">
-						{inspection.error ?? 'Connection refused. Make sure MariaDB/MySQL is running.'}
+						{inspection.error ?? `Connection refused. Make sure ${ENGINE_META[activeEngine].label} is running.`}
 					</div>
 				</div>
 			</div>
@@ -867,26 +885,38 @@
 							/>
 						</label>
 						<label class="w-36 space-y-1">
-							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Charset</span>
-							<select
-								value={newDbCharset}
-								onchange={(e) => onDbCharsetChange((e.currentTarget as HTMLSelectElement).value)}
-								class="w-full px-3 py-2 font-mono text-xs"
-								style="color: var(--text-primary);"
-							>
-								<option value="utf8mb4">utf8mb4</option>
-								<option value="utf8">utf8</option>
-								<option value="latin1">latin1</option>
-							</select>
+							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">
+								{isPostgresActive ? 'Encoding' : 'Charset'}
+							</span>
+							{#if isPostgresActive}
+								<select bind:value={newDbCharset} class="w-full px-3 py-2 font-mono text-xs" style="color: var(--text-primary);">
+									<option value="UTF8">UTF8</option>
+									<option value="LATIN1">LATIN1</option>
+									<option value="SQL_ASCII">SQL_ASCII</option>
+								</select>
+							{:else}
+								<select
+									value={newDbCharset}
+									onchange={(e) => onDbCharsetChange((e.currentTarget as HTMLSelectElement).value)}
+									class="w-full px-3 py-2 font-mono text-xs"
+									style="color: var(--text-primary);"
+								>
+									<option value="utf8mb4">utf8mb4</option>
+									<option value="utf8">utf8</option>
+									<option value="latin1">latin1</option>
+								</select>
+							{/if}
 						</label>
-						<label class="w-48 space-y-1">
-							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Collation</span>
-							<select bind:value={newDbCollation} class="w-full px-3 py-2 font-mono text-xs" style="color: var(--text-primary);">
-								{#each collationsForCharset(newDbCharset) as col (col)}
-									<option value={col}>{col}</option>
-								{/each}
-							</select>
-						</label>
+						{#if !isPostgresActive}
+							<label class="w-48 space-y-1">
+								<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Collation</span>
+								<select bind:value={newDbCollation} class="w-full px-3 py-2 font-mono text-xs" style="color: var(--text-primary);">
+									{#each collationsForCharset(newDbCharset) as col (col)}
+										<option value={col}>{col}</option>
+									{/each}
+								</select>
+							</label>
+						{/if}
 						<button type="button" disabled={busyAction || !newDbName.trim()} onclick={handleCreateDb} class="wb-btn-primary">
 							Create
 						</button>
@@ -1033,9 +1063,11 @@
 						</button>
 					</div>
 
-					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2 {isPostgresActive ? 'lg:grid-cols-3' : 'lg:grid-cols-4'}">
 						<label class="space-y-1">
-							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Username</span>
+							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">
+								{isPostgresActive ? 'Role Name' : 'Username'}
+							</span>
 							<input
 								type="text"
 								bind:value={newUsername}
@@ -1046,27 +1078,29 @@
 							/>
 						</label>
 
-						<label class="space-y-1">
-							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Host</span>
-							<div class="flex items-center gap-1.5">
-								<input
-									type="text"
-									bind:value={newUserHost}
-									placeholder="localhost"
-									class="min-w-0 flex-1 px-3 py-2 font-mono text-xs"
-									style="color: var(--text-primary);"
-								/>
-								<button
-									type="button"
-									onclick={() => (newUserHost = newUserHost === '%' ? 'localhost' : '%')}
-									class="shrink-0 rounded-full px-2.5 py-2 font-mono text-[11px] transition"
-									style="background-color: {newUserHost === '%' ? 'var(--accent-soft)' : 'var(--bg-elevated)'}; color: {newUserHost === '%' ? 'var(--accent)' : 'var(--text-secondary)'};"
-									title="Toggle wildcard host (%)"
-								>
-									%
-								</button>
-							</div>
-						</label>
+						{#if !isPostgresActive}
+							<label class="space-y-1">
+								<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Host</span>
+								<div class="flex items-center gap-1.5">
+									<input
+										type="text"
+										bind:value={newUserHost}
+										placeholder="localhost"
+										class="min-w-0 flex-1 px-3 py-2 font-mono text-xs"
+										style="color: var(--text-primary);"
+									/>
+									<button
+										type="button"
+										onclick={() => (newUserHost = newUserHost === '%' ? 'localhost' : '%')}
+										class="shrink-0 rounded-full px-2.5 py-2 font-mono text-[11px] transition"
+										style="background-color: {newUserHost === '%' ? 'var(--accent-soft)' : 'var(--bg-elevated)'}; color: {newUserHost === '%' ? 'var(--accent)' : 'var(--text-secondary)'};"
+										title="Toggle wildcard host (%)"
+									>
+										%
+									</button>
+								</div>
+							</label>
+						{/if}
 
 						<label class="space-y-1">
 							<span class="block font-mono text-[10.5px] uppercase" style="color: var(--text-secondary);">Password</span>
@@ -1116,6 +1150,10 @@
 								<input type="checkbox" bind:checked={newUserReadOnly} class="h-3.5 w-3.5" />
 								Read-only (SELECT) on <span class="font-mono">{newUserInitialDb}</span>
 							</label>
+						{:else if isPostgresActive}
+							<span class="font-mono text-[11px]" style="color: var(--text-muted);">
+								Creates a PostgreSQL login role; leave password empty for trust auth.
+							</span>
 						{:else}
 							<span class="font-mono text-[11px]" style="color: var(--text-muted);">
 								Use <code class="px-1">%</code> as host to allow connections from any IP.
@@ -1183,7 +1221,7 @@
 												</span>
 											</div>
 											<div class="font-mono text-[11px]" style="color: var(--text-muted);">
-												{user.host ? `@${user.host}` : 'Built-in role'}
+												{user.host ? `@${user.host}` : isPostgresActive ? 'PostgreSQL role' : 'Built-in role'}
 											</div>
 										</div>
 									</div>
@@ -1194,7 +1232,7 @@
 												class="rounded-full px-2 py-0.5 font-mono text-[10px]"
 												style="background-color: var(--bg-elevated); color: var(--text-muted);"
 											>
-												{user.username === 'root' ? 'Superuser' : 'System'}
+												{user.username === 'root' || user.username === 'postgres' ? 'Superuser' : 'System'}
 											</span>
 										{:else}
 											<button
@@ -1258,13 +1296,13 @@
 													{/if}
 												</span>
 											{/each}
-										{:else if user.username === 'root'}
+										{:else if user.username === 'root' || user.username === 'postgres'}
 											<span
 												class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px]"
 												style="background-color: var(--bg-elevated); color: var(--text-secondary);"
 											>
 												<ShieldCheck class="h-3 w-3" style="color: var(--success);" />
-												Global privileges (*.*)
+												{user.username === 'postgres' ? 'Superuser (all databases)' : 'Global privileges (*.*)'}
 											</span>
 										{:else if user.is_protected}
 											<span class="font-mono text-[11px]" style="color: var(--text-muted);">

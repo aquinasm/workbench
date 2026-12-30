@@ -144,6 +144,12 @@ pub const BUILTIN_SERVICES: &[BuiltinServiceMeta] = &[
         default_port: 3306,
     },
     BuiltinServiceMeta {
+        id: "postgresql",
+        name: "PostgreSQL",
+        description: "PostgreSQL object-relational database with isolated per-major data directory",
+        default_port: 5432,
+    },
+    BuiltinServiceMeta {
         id: "redis",
         name: "Redis",
         description: "In-memory cache & queue broker for Laravel Horizon / queues",
@@ -173,7 +179,7 @@ pub fn manifest_base_url() -> String {
 }
 
 /// Computes the release line ("series") for a runtime or service version.
-/// - `node` / `caddy` / `redis` -> major (`24.22.3` -> `24`)
+/// - `node` / `caddy` / `redis` / `postgresql` -> major (`24.22.3` -> `24`, `17.12` -> `17`)
 /// - `php` / `composer` / `flutter` / `mariadb` / `apache` / `phpmyadmin` -> major.minor (`8.4.23` -> `8.4`)
 pub fn series_of(kind: &str, version: &str) -> String {
     let clean = version.trim().trim_start_matches(['v', 'V']);
@@ -181,7 +187,7 @@ pub fn series_of(kind: &str, version: &str) -> String {
     let major = parts.next().unwrap_or(clean);
     let minor = parts.next();
     match kind {
-        "node" | "caddy" | "redis" => major.to_string(),
+        "node" | "caddy" | "redis" | "postgresql" => major.to_string(),
         _ => match minor {
             Some(m) if !m.is_empty() => format!("{}.{}", major, m),
             _ => major.to_string(),
@@ -560,6 +566,7 @@ mod tests {
     fn computes_series_and_compares_semver() {
         assert_eq!(series_of("php", "8.4.23"), "8.4");
         assert_eq!(series_of("mariadb", "12.3.4"), "12.3");
+        assert_eq!(series_of("postgresql", "17.12"), "17");
         assert_eq!(series_of("node", "24.22.3"), "24");
         assert_eq!(series_of("caddy", "2.11.9"), "2");
         assert_eq!(

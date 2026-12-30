@@ -27,6 +27,7 @@
 		{ id: 'caddy', label: 'Caddy' },
 		{ id: 'apache', label: 'Apache HTTP' },
 		{ id: 'mariadb', label: 'MariaDB' },
+		{ id: 'postgresql', label: 'PostgreSQL' },
 		{ id: 'redis', label: 'Redis' },
 		{ id: 'phpmyadmin', label: 'phpMyAdmin' }
 	] as const;
