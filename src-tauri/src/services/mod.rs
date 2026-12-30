@@ -1279,6 +1279,50 @@ pub async fn upgrade_service(
     switch_service_version(app, sup, service_id, &installed_ver).await
 }
 
+/// Homebrew PostgreSQL bottles bake absolute `sharedir`/`pkglibdir` paths (e.g. `/opt/homebrew/share/postgresql@18`)
+/// into the binaries and do not relocate them. If those paths are missing, symlink them to the managed install.
+#[cfg(unix)]
+fn ensure_pg_prefix_links(postgres_bin: &Path) -> Result<(), String> {
+    let Some(bin_dir) = postgres_bin.parent() else { return Ok(()) };
+    let Some(root) = bin_dir.parent() else { return Ok(()) };
+    let pg_config = bin_dir.join("pg_config");
+    if !pg_config.is_file() {
+        return Ok(());
+    }
+    for (flag, rel) in [("--sharedir", "share/postgresql"), ("--pkglibdir", "lib/postgresql")] {
+        let out = std::process::Command::new(&pg_config).arg(flag).output();
+        let Ok(out) = out else { continue };
+        let configured = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let actual = root.join(rel);
+        if !configured.is_absolute() || configured.exists() || !actual.is_dir() {
+            continue;
+        }
+        // Already points at the managed install (relocation worked).
+        if configured.starts_with(root) {
+            continue;
+        }
+        let Some(parent) = configured.parent() else { continue };
+        if !parent.is_dir() {
+            continue;
+        }
+        std::os::unix::fs::symlink(&actual, &configured).map_err(|e| {
+            format!(
+                "PostgreSQL needs {} but it could not be created ({}). Create it manually: ln -s {} {}",
+                configured.display(),
+                e,
+                actual.display(),
+                configured.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_pg_prefix_links(_postgres_bin: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 // --- Pure Config Generators (Caddyfile, Apache, phpMyAdmin, Redis) ---
 
 const RESERVED_DOMAINS: &[&str] = &[
@@ -2985,6 +3029,7 @@ async fn start_service_unlocked(
                     })?;
 
                 let data_clone = data_dir.clone();
+                ensure_pg_prefix_links(&bin)?;
                 #[cfg(target_os = "linux")]
                 let install_clone = managed_install.clone();
                 let out = tokio::task::spawn_blocking(move || {
