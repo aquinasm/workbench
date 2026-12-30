@@ -1091,7 +1091,7 @@ fn temp_sibling_path(dst: &Path, prefix: &str) -> PathBuf {
     parent.join(format!(".{}-{}-{}-{}", prefix, name, std::process::id(), seq))
 }
 
-fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
+pub fn atomic_replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         if let Err(e) = fs::rename(tmp, dst) {
@@ -1193,19 +1193,14 @@ fn cleanup_stale_shim_temps(sdir: &Path) {
     }
 }
 
-fn locate_shim_binary() -> Option<PathBuf> {
-    let bin_name = if cfg!(target_os = "windows") {
-        "workbench-shim.exe"
-    } else {
-        "workbench-shim"
-    };
+fn locate_companion_binary(bin_name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let beside = dir.join(bin_name);
             if is_non_empty_file(&beside) {
                 return Some(beside);
             }
-            // In dev mode, current_exe is in target/debug/workbench -> target/debug/workbench-shim
+            // In dev mode, current_exe is in target/debug/workbench -> target/debug/<bin_name>
             if let Some(parent) = dir.parent() {
                 let candidate = parent.join(bin_name);
                 if is_non_empty_file(&candidate) {
@@ -1217,12 +1212,33 @@ fn locate_shim_binary() -> Option<PathBuf> {
     None
 }
 
+fn locate_shim_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "workbench-shim.exe"
+    } else {
+        "workbench-shim"
+    };
+    locate_companion_binary(bin_name)
+}
+
+fn sync_mcp_binary(sdir: &Path) {
+    let bin_name = if cfg!(target_os = "windows") {
+        "workbench-mcp.exe"
+    } else {
+        "workbench-mcp"
+    };
+    if let Some(mcp_bin) = locate_companion_binary(bin_name) {
+        let _ = copy_if_changed(&mcp_bin, &sdir.join(bin_name));
+    }
+}
+
 pub fn sync_shims() -> Result<ShimSyncReport, String> {
     php_ext::ensure_all_managed_php_inis();
 
     let sdir = shims_dir();
     fs::create_dir_all(&sdir).map_err(|e| format!("Failed creating shims dir: {}", e))?;
     cleanup_stale_shim_temps(&sdir);
+    sync_mcp_binary(&sdir);
 
     let shim_names = [
         "php", "composer", "node", "npm", "npx", "corepack", "flutter", "dart", "git",

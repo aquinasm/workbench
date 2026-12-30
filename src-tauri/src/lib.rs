@@ -6,6 +6,8 @@ pub mod dns;
 pub mod git;
 pub mod github;
 pub mod manifests;
+pub mod mcp_bridge;
+pub mod mcp_manager;
 pub mod prebuilt;
 pub mod runtimes;
 pub mod services;
@@ -188,12 +190,18 @@ pub fn run() {
     };
     let supervisor: SharedSupervisor = Arc::new(Mutex::new(ServiceSupervisor::default()));
     let telemetry: SharedTelemetry = Arc::new(Mutex::new(TelemetryState::default()));
+    let mcp_http: mcp_manager::SharedMcpHttp = Arc::new(Mutex::new(mcp_manager::McpHttpState::default()));
     let sup_for_exit = Arc::clone(&supervisor);
+    let mcp_http_for_exit = Arc::clone(&mcp_http);
     let sup_for_vite = Arc::clone(&supervisor);
+    let sup_for_mcp = Arc::clone(&supervisor);
+    let mcp_token_cell: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let mcp_token_setup = Arc::clone(&mcp_token_cell);
 
     let app = tauri::Builder::default()
         .manage(supervisor)
         .manage(telemetry)
+        .manage(mcp_http)
         .manage(share::ShareManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -205,6 +213,12 @@ pub fn run() {
             databases::cleanup_stale_temp_defaults();
             dns::spawn_local_test_dns();
             services::spawn_vite_hot_watcher(app.handle().clone(), sup_for_vite);
+            let mcp_shares = app.state::<share::ShareManager>().inner().clone();
+            if let Some(tok) = mcp_bridge::spawn_mcp_bridge(app.handle().clone(), sup_for_mcp, mcp_shares) {
+                if let Ok(mut guard) = mcp_token_setup.lock() {
+                    *guard = Some(tok);
+                }
+            }
             tray::init_tray(app)?;
             tauri::async_runtime::spawn(async {
                 #[cfg(target_os = "windows")]
@@ -318,6 +332,16 @@ pub fn run() {
             commands::set_git_config_entry_cmd,
             commands::get_vc_redist_status_cmd,
             commands::install_vc_redist_cmd,
+            commands::get_mcp_info_cmd,
+            commands::get_mcp_overview_cmd,
+            commands::install_mcp_binary_cmd,
+            commands::connect_workbench_mcp_client_cmd,
+            commands::disconnect_workbench_mcp_client_cmd,
+            commands::save_custom_mcp_server_cmd,
+            commands::remove_custom_mcp_server_cmd,
+            commands::toggle_custom_mcp_client_cmd,
+            commands::start_mcp_http_cmd,
+            commands::stop_mcp_http_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Workbench");
@@ -330,7 +354,13 @@ pub fn run() {
         }
         RunEvent::Exit => {
             shares_for_exit.stop_all(app_handle);
+            tauri::async_runtime::block_on(mcp_manager::stop_mcp_http(&mcp_http_for_exit));
             tauri::async_runtime::block_on(stop_all_services(&sup_for_exit));
+            if let Ok(guard) = mcp_token_cell.lock() {
+                if let Some(ref tok) = *guard {
+                    mcp_bridge::cleanup_bridge_file(tok);
+                }
+            }
             if let Some((ref lock_path, ref nonce)) = instance_cleanup {
                 cleanup_instance_lock(lock_path, nonce);
             }

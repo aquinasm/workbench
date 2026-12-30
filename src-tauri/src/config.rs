@@ -52,6 +52,36 @@ pub struct DbServerProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String, // "stdio" | "http"
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub clients: Vec<String>,
+}
+
+fn default_mcp_transport() -> String {
+    "stdio".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkbenchConfig {
     pub scan_roots: Vec<String>,
     #[serde(default)]
@@ -76,6 +106,8 @@ pub struct WorkbenchConfig {
     pub sites: Vec<LocalSite>,
     #[serde(default = "default_db_servers")]
     pub db_servers: Vec<DbServerProfile>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerEntry>,
     #[serde(default)]
     pub github_token: Option<String>,
     #[serde(default = "default_auto_check_updates")]
@@ -139,6 +171,7 @@ impl Default for WorkbenchConfig {
             disabled_runtimes: Vec::new(),
             sites: Vec::new(),
             db_servers: default_db_servers(),
+            mcp_servers: Vec::new(),
             github_token: None,
             auto_check_updates: true,
             initial_setup_completed: false,

@@ -11,6 +11,7 @@ Workbench is a cross-platform local development environment built with Tauri v2,
 - **Database Administration**: Connect to local or remote MariaDB, MySQL, or PostgreSQL servers to inspect schemas, create or drop databases and users/roles, manage grants, and import/export SQL dumps.
 - **Project Discovery and Storage Hibernation**: Scan workspace directories for Laravel, PHP, SvelteKit, Node.js, Flutter, and Rust projects. Reclaim disk space by hibernating idle projects (removing rebuildable artifacts such as `node_modules`, `vendor`, and build caches) and waking them back up on demand, plus inspect and clean global ecosystem caches.
 - **Shell Integration**: Non-destructive `PATH` integration for `zsh`, `bash`, `fish`, and PowerShell, with a clean uninstall option that removes Workbench files and shell blocks without touching your projects.
+- **MCP Server for AI Agents (`workbench-mcp`)**: Native Model Context Protocol server (stdio and Streamable HTTP) for Claude Code, Claude Desktop, Gemini CLI, Codex, and ChatGPT to inspect and manage services, `.test` domains, Cloudflare shares, runtimes, project pins, workspaces, and databases.
 
 ## Tech Stack
 
@@ -28,11 +29,13 @@ Workbench is a cross-platform local development environment built with Tauri v2,
 ├── src/                        # SvelteKit frontend (routes, stores, components)
 ├── src-tauri/
 │   ├── crates/workbench-shim/  # Native PATH shim binary
+│   ├── crates/workbench-mcp/   # Native MCP server binary (stdio & Streamable HTTP)
 │   ├── src/
 │   │   ├── commands.rs         # Tauri IPC command handlers
 │   │   ├── config.rs           # Global config (~/.workbench/config.toml)
 │   │   ├── databases/          # MariaDB/MySQL/PostgreSQL inspection, grants, import/export
 │   │   ├── db.rs               # Local SQLite persistence for cleanup stats
+│   │   ├── mcp_bridge.rs       # Authenticated loopback bridge for workbench-mcp
 │   │   ├── runtimes/           # Runtime installer, rustup, PHP ini/extensions
 │   │   ├── services/           # Process supervisor, logs, Caddy/Apache configs
 │   │   ├── shell.rs            # Shell profile integration and host tool detection
@@ -152,3 +155,22 @@ On the **Domains** page, click the share icon on a site to get a temporary publi
 - Only the shared site is reachable; other sites and phpMyAdmin are not. Dotfiles (`.env`, `.git`) and Laravel dev tools (Telescope, Horizon, Debugbar, …) answer 404, and search engines are asked not to index it. Debug mode is not switched off for visitors, so turn `APP_DEBUG` off while sharing.
 - Optionally limit access to listed emails or `*@domain`; Cloudflare emails visitors a one-time code.
 - Caddy must be running. Cloudflare's limits apply: 200 concurrent requests, no server-sent events.
+
+## AI Agents (MCP Server)
+
+Workbench ships a standalone Rust MCP server (`workbench-mcp`) supporting both **stdio** (Claude Code, Claude Desktop, Gemini CLI, Codex CLI) and **Streamable HTTP** (`POST /mcp` for ChatGPT / OpenAI and remote MCP clients).
+
+Open **MCPs** in the sidebar (or **Settings → Manage MCPs**) to install `workbench-mcp`, connect Claude Code, Claude Desktop, Gemini CLI, Codex CLI, and Cursor with one click, start/stop the Streamable HTTP server for ChatGPT, and add/sync custom MCP servers — or run:
+
+```bash
+# Claude Code (stdio)
+claude mcp add --transport stdio workbench -- workbench-mcp
+
+# Print JSON/TOML snippets for Claude Desktop, Gemini CLI, Codex, and ChatGPT
+workbench-mcp --config-snippets
+
+# Streamable HTTP mode (bearer token required on non-loopback hosts)
+workbench-mcp --http --port 48123 --token "<YOUR_SECRET_TOKEN>"
+```
+
+When the Workbench desktop app is running, `workbench-mcp` connects over an authenticated loopback bridge (`~/.workbench/data/.mcp-bridge.json`, `0600`) to control live services, `.test` domains, Cloudflare shares, runtimes, and databases. Passwords and tokens are always redacted. When Workbench is closed, read-only tools (`workbench_status`, `sites_list`, `db_servers_list`, `project_pins_get`) still work from local config files.

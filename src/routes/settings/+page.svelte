@@ -20,7 +20,9 @@
 		Monitor,
 		SlidersHorizontal,
 		Layers,
-		Sparkles
+		Sparkles,
+		Bot,
+		ArrowRight
 	} from 'lucide-svelte';
 
 	const allServicesMeta = [
@@ -602,6 +604,36 @@
 					{/each}
 				</div>
 			</div>
+		</div>
+	</section>
+
+	<!-- AI Agents (MCP Server) -->
+	<section
+		class="rounded-2xl p-5"
+		style="background-color: var(--bg-surface);"
+	>
+		<div class="flex flex-wrap items-center justify-between gap-4">
+			<div class="flex items-start gap-3">
+				<div
+					class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+					style="background-color: var(--accent-soft); color: var(--accent);"
+				>
+					<Bot class="h-4 w-4" />
+				</div>
+				<div>
+					<h2 class="text-sm font-semibold" style="color: var(--text-primary);">
+						MCPs & AI Agents
+					</h2>
+					<p class="mt-0.5 text-xs" style="color: var(--text-secondary);">
+						Install <code class="font-mono">workbench-mcp</code>, connect Claude, Gemini, Codex, Cursor, or ChatGPT with one click, and manage custom MCP servers.
+					</p>
+				</div>
+			</div>
+
+			<a href="/mcp" class="wb-btn-primary shrink-0">
+				Manage MCPs
+				<ArrowRight class="h-3.5 w-3.5" />
+			</a>
 		</div>
 	</section>
 

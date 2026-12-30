@@ -231,6 +231,68 @@ export interface ShellIntegrationStatus {
 	os_platform: 'macos' | 'windows' | 'linux' | string;
 }
 
+export interface McpSnippets {
+	claude_code: string;
+	claude_desktop: string;
+	gemini_cli: string;
+	codex: string;
+	chatgpt_http: string;
+}
+
+export interface McpInfo {
+	binary_path: string;
+	binary_installed: boolean;
+	bridge_running: boolean;
+	bridge_port: number | null;
+	default_http_port: number;
+	snippets: McpSnippets;
+}
+
+export interface McpServerEntry {
+	id: string;
+	name: string;
+	transport: 'stdio' | 'http' | string;
+	command?: string | null;
+	args: string[];
+	env: Record<string, string>;
+	url?: string | null;
+	headers: Record<string, string>;
+	enabled: boolean;
+	clients: string[];
+}
+
+export interface McpHttpStatus {
+	running: boolean;
+	pid: number | null;
+	host: string;
+	port: number;
+	endpoint_url: string;
+	token: string | null;
+}
+
+export interface McpClientStatus {
+	id: string;
+	name: string;
+	format: 'json' | 'toml' | string;
+	config_path: string;
+	config_exists: boolean;
+	cli_installed: boolean;
+	supports_http: boolean;
+	workbench_connected: boolean;
+	connected_server_ids: string[];
+	snippet: string;
+}
+
+export interface McpOverview {
+	binary_path: string;
+	binary_installed: boolean;
+	bridge_running: boolean;
+	bridge_port: number | null;
+	http: McpHttpStatus;
+	clients: McpClientStatus[];
+	servers: McpServerEntry[];
+}
+
 export interface UninstallReport {
 	shell_profiles_cleaned: string[];
 	workbench_home_removed: boolean;

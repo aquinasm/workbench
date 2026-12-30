@@ -21,6 +21,10 @@ import type {
 	GlobalCacheInfo,
 	HibernateResult,
 	LocalSite,
+	McpHttpStatus,
+	McpInfo,
+	McpOverview,
+	McpServerEntry,
 	NetworkStatus,
 	PhpIniSettings,
 	PhpVersionDetails,
@@ -279,5 +283,26 @@ export const api = {
 
 	// Windows Visual C++ Redistributable (required by VS17 PHP builds)
 	getVcRedistStatus: () => invoke<VcRedistStatus>('get_vc_redist_status_cmd'),
-	installVcRedist: () => invoke<VcRedistStatus>('install_vc_redist_cmd')
+	installVcRedist: () => invoke<VcRedistStatus>('install_vc_redist_cmd'),
+
+	// MCP server info, install, agent connections, custom servers & HTTP server
+	getMcpInfo: () => invoke<McpInfo>('get_mcp_info_cmd'),
+	getMcpOverview: () => invoke<McpOverview>('get_mcp_overview_cmd'),
+	installMcpBinary: () => invoke<string>('install_mcp_binary_cmd'),
+	connectWorkbenchMcpClient: (clientId: string) =>
+		invoke<void>('connect_workbench_mcp_client_cmd', { clientId }),
+	disconnectWorkbenchMcpClient: (clientId: string) =>
+		invoke<void>('disconnect_workbench_mcp_client_cmd', { clientId }),
+	saveCustomMcpServer: (entry: McpServerEntry) =>
+		invoke<McpServerEntry[]>('save_custom_mcp_server_cmd', { entry }),
+	removeCustomMcpServer: (serverId: string) =>
+		invoke<McpServerEntry[]>('remove_custom_mcp_server_cmd', { serverId }),
+	toggleCustomMcpClient: (serverId: string, clientId: string, connect: boolean) =>
+		invoke<McpServerEntry[]>('toggle_custom_mcp_client_cmd', { serverId, clientId, connect }),
+	startMcpHttp: (port?: number, regenerateToken?: boolean) =>
+		invoke<McpHttpStatus>('start_mcp_http_cmd', {
+			port: port ?? null,
+			regenerateToken: regenerateToken ?? false
+		}),
+	stopMcpHttp: () => invoke<McpHttpStatus>('stop_mcp_http_cmd')
 };

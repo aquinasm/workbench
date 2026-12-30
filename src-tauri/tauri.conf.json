@@ -30,14 +30,15 @@
     "active": true,
     "targets": ["dmg", "app", "deb", "rpm", "appimage", "msi"],
     "externalBin": [
-      "binaries/workbench-shim"
+      "binaries/workbench-shim",
+      "binaries/workbench-mcp"
     ],
     "macOS": {
       "minimumSystemVersion": "11.0"
     },
     "linux": {
       "rpm": {
-        "release": "22"
+        "release": "23"
       }
     },
     "icon": [

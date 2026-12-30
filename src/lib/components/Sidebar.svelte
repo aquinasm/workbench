@@ -11,6 +11,7 @@
 		Cpu,
 		Server,
 		Database,
+		Bot,
 		Settings,
 		Info,
 		RefreshCw,
@@ -35,6 +36,7 @@
 		{ href: '/services', label: 'Services', shortcut: '⌘5', icon: Server },
 		{ href: '/runtimes', label: 'Runtimes', shortcut: '⌘6', icon: Cpu },
 		{ href: '/storage', label: 'Storage', shortcut: '⌘7', icon: HardDrive },
+		{ href: '/mcp', label: 'MCPs', shortcut: 'MCP', icon: Bot },
 		{ href: '/settings', label: 'Settings', shortcut: '⌘8', icon: Settings },
 		{ href: '/about', label: 'About', shortcut: '⌘9', icon: Info }
 	];

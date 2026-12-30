@@ -2023,6 +2023,88 @@ pub async fn install_vc_redist_cmd() -> Result<crate::runtimes::vcredist::VcRedi
     crate::runtimes::vcredist::install_vc_redist().await
 }
 
+#[tauri::command]
+pub fn get_mcp_info_cmd() -> crate::mcp_bridge::McpInfo {
+    crate::mcp_bridge::get_mcp_info()
+}
+
+#[tauri::command]
+pub async fn get_mcp_overview_cmd(
+    http_state: State<'_, crate::mcp_manager::SharedMcpHttp>,
+) -> Result<crate::mcp_manager::McpOverview, String> {
+    crate::mcp_manager::get_mcp_overview(&http_state).await
+}
+
+#[tauri::command]
+pub async fn install_mcp_binary_cmd() -> Result<String, String> {
+    tokio::task::spawn_blocking(crate::mcp_manager::install_mcp_binary)
+        .await
+        .map_err(|e| format!("Install MCP binary task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn connect_workbench_mcp_client_cmd(client_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::mcp_manager::connect_workbench_to_client(&client_id))
+        .await
+        .map_err(|e| format!("Connect MCP client task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn disconnect_workbench_mcp_client_cmd(client_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        crate::mcp_manager::disconnect_workbench_from_client(&client_id)
+    })
+    .await
+    .map_err(|e| format!("Disconnect MCP client task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn save_custom_mcp_server_cmd(
+    entry: crate::config::McpServerEntry,
+) -> Result<Vec<crate::config::McpServerEntry>, String> {
+    tokio::task::spawn_blocking(move || crate::mcp_manager::save_custom_mcp_server(entry))
+        .await
+        .map_err(|e| format!("Save MCP server task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn remove_custom_mcp_server_cmd(
+    server_id: String,
+) -> Result<Vec<crate::config::McpServerEntry>, String> {
+    tokio::task::spawn_blocking(move || crate::mcp_manager::remove_custom_mcp_server(&server_id))
+        .await
+        .map_err(|e| format!("Remove MCP server task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn toggle_custom_mcp_client_cmd(
+    server_id: String,
+    client_id: String,
+    connect: bool,
+) -> Result<Vec<crate::config::McpServerEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::mcp_manager::toggle_custom_mcp_client(&server_id, &client_id, connect)
+    })
+    .await
+    .map_err(|e| format!("Toggle MCP client task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn start_mcp_http_cmd(
+    http_state: State<'_, crate::mcp_manager::SharedMcpHttp>,
+    port: Option<u16>,
+    regenerate_token: Option<bool>,
+) -> Result<crate::mcp_manager::McpHttpStatus, String> {
+    crate::mcp_manager::start_mcp_http(&http_state, port, regenerate_token.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn stop_mcp_http_cmd(
+    http_state: State<'_, crate::mcp_manager::SharedMcpHttp>,
+) -> Result<crate::mcp_manager::McpHttpStatus, String> {
+    Ok(crate::mcp_manager::stop_mcp_http(&http_state).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

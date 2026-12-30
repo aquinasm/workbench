@@ -108,16 +108,17 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Build & stage workbench-shim companion binary
+      - name: Build & stage companion sidecar binaries
         shell: bash
         run: |
-          cargo build --release --manifest-path src-tauri/Cargo.toml -p workbench-shim
+          cargo build --release --manifest-path src-tauri/Cargo.toml -p workbench-shim -p workbench-mcp
           TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
           EXT=""
           if [[ "$TRIPLE" == *windows* ]]; then EXT=".exe"; fi
           mkdir -p src-tauri/binaries
           cp "src-tauri/target/release/workbench-shim${EXT}" "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}"
-          ls -lh "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}"
+          cp "src-tauri/target/release/workbench-mcp${EXT}" "src-tauri/binaries/workbench-mcp-${TRIPLE}${EXT}"
+          ls -lh "src-tauri/binaries/workbench-shim-${TRIPLE}${EXT}" "src-tauri/binaries/workbench-mcp-${TRIPLE}${EXT}"
 
       - name: Sync bundle & RPM version from release tag
         shell: bash

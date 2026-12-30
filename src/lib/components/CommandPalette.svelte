@@ -35,6 +35,7 @@
 			{ id: 'nav-rt', group: 'Navigate', label: 'Runtimes (PHP, Node, Flutter, Git, Rust)', hint: '⌘6', action: () => goto('/runtimes') },
 			{ id: 'nav-git', group: 'Navigate', label: 'Git & Global Config (.gitconfig)', hint: 'user.name / email', action: () => goto('/runtimes?tab=git') },
 			{ id: 'nav-stor', group: 'Navigate', label: 'Storage & Caches', hint: '⌘7', action: () => goto('/storage') },
+			{ id: 'nav-mcp', group: 'Navigate', label: 'MCPs & AI Agents', hint: 'Claude, Gemini, ChatGPT, Codex', action: () => goto('/mcp') },
 			{ id: 'nav-set', group: 'Navigate', label: 'Settings', hint: '⌘8', action: () => goto('/settings') },
 			{ id: 'nav-about', group: 'Navigate', label: 'About Workbench', hint: '⌘9', action: () => goto('/about') },
 			{
