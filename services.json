@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-10T10:49:21.090Z",
+  "generated_at": "2026-12-30T08:00:53.218Z",
   "services": [
     {
       "id": "caddy",
@@ -133,6 +133,84 @@
         },
         "windows-x86_64": {
           "url": "https://archive.mariadb.org/mariadb-11.4.14/winx64-packages/mariadb-11.4.14-winx64.zip",
+          "format": "zip",
+          "strip_components": 1
+        }
+      }
+    },
+    {
+      "id": "postgresql",
+      "name": "PostgreSQL",
+      "series": "18",
+      "version": "18.7",
+      "description": "PostgreSQL 18 object-relational database with isolated per-major data directory",
+      "default_port": 5432,
+      "size_hint_mb": 120,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/postgresql@18.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/postgresql@18.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "windows-x86_64": {
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-18.7-1-windows-x64-binaries.zip",
+          "format": "zip",
+          "strip_components": 1
+        }
+      }
+    },
+    {
+      "id": "postgresql",
+      "name": "PostgreSQL",
+      "series": "17",
+      "version": "17.12",
+      "description": "PostgreSQL 17 object-relational database with isolated per-major data directory",
+      "default_port": 5432,
+      "size_hint_mb": 115,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/postgresql@17.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/postgresql@17.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "windows-x86_64": {
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-17.12-1-windows-x64-binaries.zip",
+          "format": "zip",
+          "strip_components": 1
+        }
+      }
+    },
+    {
+      "id": "postgresql",
+      "name": "PostgreSQL",
+      "series": "16",
+      "version": "16.16",
+      "description": "PostgreSQL 16 object-relational database with isolated per-major data directory",
+      "default_port": 5432,
+      "size_hint_mb": 110,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://formulae.brew.sh/api/formula/postgresql@16.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "linux-x86_64": {
+          "url": "https://formulae.brew.sh/api/formula/postgresql@16.json",
+          "format": "homebrew-bottle",
+          "strip_components": 2
+        },
+        "windows-x86_64": {
+          "url": "https://get.enterprisedb.com/postgresql/postgresql-16.16-1-windows-x64-binaries.zip",
           "format": "zip",
           "strip_components": 1
         }
