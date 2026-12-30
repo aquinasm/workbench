@@ -120,6 +120,7 @@
 	const activeServer = $derived(servers.find((s) => s.id === activeServerId) ?? servers[0]);
 	const activeEngine = $derived(engineOf(activeServer));
 	const isPostgresActive = $derived(activeEngine === 'postgresql');
+	const isRedisActive = $derived(activeEngine === 'redis');
 	const userDatabases = $derived((inspection?.databases ?? []).filter((d) => !d.is_system));
 	const filteredDatabases = $derived.by(() => {
 		const q = query.trim().toLowerCase();
@@ -161,6 +162,7 @@
 			if (res?.server) {
 				quickUser = res.server.username;
 				quickPass = res.server.password;
+				if ((res.server.engine ?? '').toLowerCase() === 'redis') activeTab = 'databases';
 				if ((res.server.engine ?? '').toLowerCase() === 'postgresql') {
 					newDbCharset = 'UTF8';
 					newUserHost = '';
@@ -589,6 +591,7 @@
 					</div>
 
 					<div class="flex shrink-0 items-center gap-0.5">
+						{#if eng !== 'redis'}
 						<button
 							type="button"
 							title="Import SQL dump into {srv.name}"
@@ -615,6 +618,7 @@
 						>
 							<Download class="h-3.5 w-3.5" />
 						</button>
+						{/if}
 						<button
 							type="button"
 							title="Edit server connection"
@@ -808,6 +812,7 @@
 					<Database class="h-3.5 w-3.5" />
 					Databases ({userDatabases.length})
 				</button>
+				{#if !isRedisActive}
 				<button
 					type="button"
 					onclick={() => (activeTab = 'users')}
@@ -820,6 +825,7 @@
 					<Users class="h-3.5 w-3.5" />
 					Users ({inspection.users.length})
 				</button>
+				{/if}
 				{#if activeTab === 'databases'}
 					<button
 						type="button"
@@ -832,6 +838,7 @@
 					>
 						System
 					</button>
+					{#if !isRedisActive}
 					<button
 						type="button"
 						onclick={() => (showCreateDb = !showCreateDb)}
@@ -840,6 +847,7 @@
 						<Plus class="h-3.5 w-3.5" />
 						New Database
 					</button>
+					{/if}
 				{:else}
 					<button
 						type="button"
@@ -984,7 +992,7 @@
 								<div class="flex items-center gap-3 font-mono text-xs" style="color: var(--text-secondary);">
 									<span class="inline-flex items-center gap-1">
 										<Table2 class="h-3.5 w-3.5" style="color: var(--text-muted);" />
-										{db.table_count} {db.table_count === 1 ? 'table' : 'tables'}
+										{db.table_count} {isRedisActive ? (db.table_count === 1 ? 'key' : 'keys') : db.table_count === 1 ? 'table' : 'tables'}
 									</span>
 									<span style="color: var(--text-muted);">·</span>
 									<span>{formatBytes(db.size_bytes)}</span>
@@ -993,9 +1001,10 @@
 
 							<div class="mt-3 flex items-center justify-between pt-1">
 								<span class="font-mono text-[11px]" style="color: var(--accent);">
-									View Tables
+									{isRedisActive ? 'View Keys' : 'View Tables'}
 								</span>
 								<div class="flex items-center gap-1">
+									{#if !isRedisActive}
 									<button
 										type="button"
 										title="Import SQL"
@@ -1036,6 +1045,7 @@
 										>
 											<Trash2 class="h-3.5 w-3.5" />
 										</button>
+									{/if}
 									{/if}
 								</div>
 							</div>

@@ -172,6 +172,10 @@ fn is_postgres(server: &DbServerProfile) -> bool {
     server.engine == "postgresql"
 }
 
+fn is_redis(server: &DbServerProfile) -> bool {
+    server.engine == "redis"
+}
+
 fn is_mysql_compatible(server: &DbServerProfile) -> bool {
     matches!(server.engine.as_str(), "mariadb" | "mysql")
 }
@@ -640,10 +644,383 @@ fn ensure_sql_supported(server: &DbServerProfile) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Engine '{}' is not yet supported for SQL inspection/management (supported: MariaDB, MySQL, PostgreSQL).",
+            "Engine '{}' is not yet supported for SQL inspection/management (supported: MariaDB, MySQL, PostgreSQL; Redis supports read-only key browsing).",
             server.engine
         ))
     }
+}
+
+// --- Redis (read-only inspection via redis-cli) ---
+
+const REDIS_MAX_KEYS: usize = 1000;
+const REDIS_DEFAULT_DB_COUNT: u32 = 16;
+
+fn find_redis_cli() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    let managed = &["redis-cli.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let managed = &["redis-cli"];
+
+    find_cli_binary_for_service("redis", managed, &["redis-cli"]).ok_or_else(|| {
+        "No redis-cli found. Install Redis in Services or via Homebrew/apt.".to_string()
+    })
+}
+
+fn redis_command(server: &DbServerProfile, db: u32) -> Result<Command, String> {
+    let bin = find_redis_cli()?;
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.arg("-h")
+        .arg(&server.host)
+        .arg("-p")
+        .arg(server.port.to_string())
+        .arg("-n")
+        .arg(db.to_string());
+    if !server.username.is_empty() {
+        cmd.arg("--user").arg(&server.username);
+    }
+    if !server.password.is_empty() {
+        cmd.env("REDISCLI_AUTH", &server.password);
+    }
+    Ok(cmd)
+}
+
+fn redis_check_reply(out: String) -> Result<String, String> {
+    let first = out.lines().next().unwrap_or("").trim();
+    if first.starts_with("(error)") || first.starts_with("ERR ") || first.starts_with("NOAUTH") || first.starts_with("WRONGPASS") {
+        return Err(first.trim_start_matches("(error)").trim().to_string());
+    }
+    Ok(out)
+}
+
+fn run_redis(server: &DbServerProfile, db: u32, args: &[&str]) -> Result<String, String> {
+    let mut cmd = redis_command(server, db)?;
+    let out = cmd
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed executing redis-cli: {}", e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("redis-cli exited with status {}", out.status)
+        } else {
+            err
+        });
+    }
+    redis_check_reply(stdout)
+}
+
+/// Quote a key for redis-cli's stdin command parser.
+fn redis_quote(raw: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Runs many commands over a single redis-cli process (one command per stdin line).
+fn run_redis_batch(server: &DbServerProfile, db: u32, lines: &[String]) -> Result<Vec<String>, String> {
+    let mut cmd = redis_command(server, db)?;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed executing redis-cli: {}", e))?;
+    let input = lines.join("\n") + "\n";
+    let mut stdin = child.stdin.take().ok_or("Failed opening redis-cli stdin")?;
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("redis-cli failed: {}", e))?;
+    let _ = writer.join();
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.to_string())
+        .collect())
+}
+
+fn parse_redis_db(database: &str) -> Result<u32, String> {
+    database
+        .strip_prefix("db")
+        .and_then(|n| n.parse::<u32>().ok())
+        .ok_or_else(|| format!("Invalid Redis database '{}' (expected db0, db1, ...)", database))
+}
+
+fn validate_redis_key(raw: &str) -> Result<&str, String> {
+    if raw.is_empty() || raw.len() > 512 || raw.chars().any(|c| c.is_control()) {
+        return Err("Invalid Redis key.".to_string());
+    }
+    Ok(raw)
+}
+
+fn parse_info_field(info: &str, field: &str) -> Option<String> {
+    info.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix(field)
+            .and_then(|r| r.strip_prefix(':'))
+            .map(|v| v.trim().to_string())
+    })
+}
+
+fn inspect_redis_server(server: DbServerProfile) -> Result<DbServerInspection, String> {
+    let info = match run_redis(&server, 0, &["INFO", "server"]) {
+        Ok(v) => v,
+        Err(err) => {
+            return Ok(DbServerInspection {
+                server,
+                connected: false,
+                server_version: None,
+                error: Some(err),
+                databases: vec![],
+                users: vec![],
+            });
+        }
+    };
+    let version = parse_info_field(&info, "redis_version");
+
+    let db_count = run_redis(&server, 0, &["CONFIG", "GET", "databases"])
+        .ok()
+        .and_then(|o| o.lines().nth(1).and_then(|l| l.trim().parse::<u32>().ok()))
+        .unwrap_or(REDIS_DEFAULT_DB_COUNT);
+
+    let keyspace = run_redis(&server, 0, &["INFO", "keyspace"]).unwrap_or_default();
+    let mut counts: HashMap<u32, u64> = HashMap::new();
+    for line in keyspace.lines() {
+        let line = line.trim();
+        if let Some((name, rest)) = line.split_once(':') {
+            if let Ok(idx) = parse_redis_db(name) {
+                let keys = rest
+                    .split(',')
+                    .find_map(|kv| kv.strip_prefix("keys="))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                counts.insert(idx, keys);
+            }
+        }
+    }
+
+    // Always show db0; show other logical DBs only when they hold keys.
+    let databases = (0..db_count.max(1))
+        .filter(|i| *i == 0 || counts.contains_key(i))
+        .map(|i| DatabaseInfo {
+            name: format!("db{}", i),
+            table_count: counts.get(&i).copied().unwrap_or(0),
+            size_bytes: 0,
+            charset: String::new(),
+            collation: String::new(),
+            is_system: false,
+        })
+        .collect();
+
+    Ok(DbServerInspection {
+        server,
+        connected: true,
+        server_version: version,
+        error: None,
+        databases,
+        users: vec![],
+    })
+}
+
+fn list_redis_keys(server: &DbServerProfile, database: &str) -> Result<Vec<DbTableInfo>, String> {
+    let db = parse_redis_db(database)?;
+    let raw = run_redis(server, db, &["--scan", "--count", "500"])?;
+    let mut keys: Vec<String> = raw
+        .lines()
+        .filter(|k| !k.is_empty() && !k.chars().any(|c| c.is_control()))
+        .take(REDIS_MAX_KEYS)
+        .map(|k| k.to_string())
+        .collect();
+    keys.sort();
+
+    let mut lines = Vec::with_capacity(keys.len() * 2);
+    for k in &keys {
+        lines.push(format!("TYPE {}", redis_quote(k)));
+        lines.push(format!("MEMORY USAGE {}", redis_quote(k)));
+    }
+    let replies = if lines.is_empty() {
+        vec![]
+    } else {
+        run_redis_batch(server, db, &lines)?
+    };
+
+    let types: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, _)| replies.get(i * 2).map(|s| s.trim().to_string()).unwrap_or_default())
+        .collect();
+
+    // Element counts need a type-specific command.
+    let len_lines: Vec<String> = keys
+        .iter()
+        .zip(types.iter())
+        .map(|(k, t)| {
+            let cmd = match t.as_str() {
+                "list" => "LLEN",
+                "set" => "SCARD",
+                "zset" => "ZCARD",
+                "hash" => "HLEN",
+                "stream" => "XLEN",
+                _ => "STRLEN",
+            };
+            format!("{} {}", cmd, redis_quote(k))
+        })
+        .collect();
+    let len_replies = if len_lines.is_empty() {
+        vec![]
+    } else {
+        run_redis_batch(server, db, &len_lines)?
+    };
+
+    Ok(keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| DbTableInfo {
+            name,
+            table_type: types[i].clone(),
+            engine: "redis".to_string(),
+            row_count: len_replies
+                .get(i)
+                .and_then(|s| s.trim().trim_start_matches("(integer) ").parse().ok())
+                .unwrap_or(0),
+            size_bytes: replies
+                .get(i * 2 + 1)
+                .and_then(|s| s.trim().trim_start_matches("(integer) ").parse().ok())
+                .unwrap_or(0),
+            collation: String::new(),
+        })
+        .collect())
+}
+
+fn inspect_redis_key(
+    server: &DbServerProfile,
+    database: &str,
+    key: &str,
+    limit: u32,
+    offset: u64,
+) -> Result<DbTablePreview, String> {
+    let db = parse_redis_db(database)?;
+    let key = validate_redis_key(key)?;
+    let limit = limit.clamp(1, 200);
+    let ktype = run_redis(server, db, &["TYPE", key])?.trim().to_string();
+    if ktype == "none" {
+        return Err(format!("Key '{}' does not exist.", key));
+    }
+    let col = |name: &str| DbColumnInfo {
+        name: name.to_string(),
+        col_type: ktype.clone(),
+        nullable: false,
+        key: String::new(),
+        default_value: None,
+        extra: String::new(),
+    };
+    let lines = |s: String| -> Vec<String> { s.lines().map(|l| l.to_string()).collect() };
+    let page = |items: Vec<String>, per: usize| -> Vec<Vec<String>> {
+        items
+            .chunks(per)
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|c| c.to_vec())
+            .collect()
+    };
+    let lim_end = (offset + limit as u64 - 1).to_string();
+    let off = offset.to_string();
+    let count = |cmd: &str| -> u64 {
+        run_redis(server, db, &[cmd, key])
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+
+    let (columns, rows, total) = match ktype.as_str() {
+        "string" => {
+            let v = run_redis(server, db, &["GET", key])?;
+            let v = v.strip_suffix('\n').unwrap_or(&v).to_string();
+            (vec![col("value")], vec![vec![v]], 1)
+        }
+        "list" => {
+            let out = run_redis(server, db, &["LRANGE", key, &off, &lim_end])?;
+            let rows = lines(out)
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| vec![(offset + i as u64).to_string(), v])
+                .collect();
+            (vec![col("index"), col("value")], rows, count("LLEN"))
+        }
+        "set" => {
+            let out = run_redis(server, db, &["SMEMBERS", key])?;
+            let all = lines(out);
+            let total = all.len() as u64;
+            let rows = all
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(|m| vec![m])
+                .collect();
+            (vec![col("member")], rows, total)
+        }
+        "zset" => {
+            let out = run_redis(server, db, &["ZRANGE", key, &off, &lim_end, "WITHSCORES"])?;
+            let rows = lines(out)
+                .chunks(2)
+                .filter(|c| c.len() == 2)
+                .map(|c| vec![c[0].clone(), c[1].clone()])
+                .collect();
+            (vec![col("member"), col("score")], rows, count("ZCARD"))
+        }
+        "hash" => {
+            let out = run_redis(server, db, &["HGETALL", key])?;
+            let all = lines(out);
+            let total = (all.len() / 2) as u64;
+            (vec![col("field"), col("value")], page(all, 2), total)
+        }
+        "stream" => {
+            let out = run_redis(server, db, &["XRANGE", key, "-", "+", "COUNT", &(offset + limit as u64).to_string()])?;
+            let rows = lines(out)
+                .into_iter()
+                .skip(offset as usize)
+                .map(|l| vec![l])
+                .take(limit as usize)
+                .collect();
+            (vec![col("entry")], rows, count("XLEN"))
+        }
+        other => return Err(format!("Unsupported Redis key type '{}'.", other)),
+    };
+
+    let ttl = run_redis(server, db, &["TTL", key])
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let mut columns = columns;
+    if let (Some(t), Some(first)) = (ttl, columns.first_mut()) {
+        first.extra = match t {
+            -1 => "no expiry".to_string(),
+            t if t >= 0 => format!("TTL {}s", t),
+            _ => String::new(),
+        };
+    }
+
+    Ok(DbTablePreview {
+        table: key.to_string(),
+        columns,
+        rows,
+        total_rows: total,
+        limit,
+        offset,
+    })
 }
 
 fn inspect_pg_server(server: DbServerProfile) -> Result<DbServerInspection, String> {
@@ -755,6 +1132,9 @@ fn inspect_pg_server(server: DbServerProfile) -> Result<DbServerInspection, Stri
 
 pub fn inspect_db_server(server_id: &str) -> Result<DbServerInspection, String> {
     let server = get_server_by_id(server_id)?;
+    if is_redis(&server) {
+        return inspect_redis_server(server);
+    }
     if let Err(err) = ensure_sql_supported(&server) {
         return Ok(DbServerInspection {
             server,
@@ -2666,6 +3046,9 @@ pub fn import_server(app: &AppHandle, server_id: &str, input_path: &str) -> Resu
 
 pub fn list_database_tables(server_id: &str, database: &str) -> Result<Vec<DbTableInfo>, String> {
     let server = get_server_by_id(server_id)?;
+    if is_redis(&server) {
+        return list_redis_keys(&server, database);
+    }
     ensure_sql_supported(&server)?;
     let clean_db = validate_identifier(database, "Database name")?;
     if is_postgres(&server) {
@@ -2737,6 +3120,9 @@ pub fn inspect_table(
     offset: u64,
 ) -> Result<DbTablePreview, String> {
     let server = get_server_by_id(server_id)?;
+    if is_redis(&server) {
+        return inspect_redis_key(&server, database, table, limit, offset);
+    }
     ensure_sql_supported(&server)?;
     let clean_db = validate_identifier(database, "Database name")?;
     let capped_limit = limit.clamp(1, 200);

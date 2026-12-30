@@ -60,7 +60,40 @@ pub struct WakeDoneEvent {
 
 #[tauri::command]
 pub fn get_config() -> Result<WorkbenchConfig, String> {
+    ensure_local_db_profiles();
     load_config().map(crate::config::sanitize_config_for_frontend)
+}
+
+/// Adds a Databases-tab profile for each installed Workbench-managed PostgreSQL/Redis
+/// when none exists for that engine yet (profiles are otherwise only created on first start).
+fn ensure_local_db_profiles() {
+    use crate::config::{workbench_home, DbServerProfile};
+    let _ = modify_config(|c| {
+        let mut changed = false;
+        for (engine, label, default_port, user) in [
+            ("postgresql", "PostgreSQL", 5432u16, "postgres"),
+            ("redis", "Redis", 6379u16, ""),
+        ] {
+            let installed = std::fs::read_dir(workbench_home().join("runtimes/services").join(engine))
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false);
+            if !installed || c.db_servers.iter().any(|s| s.engine == engine) {
+                continue;
+            }
+            let port = c.service_ports.get(engine).copied().unwrap_or(default_port);
+            c.db_servers.push(DbServerProfile {
+                id: format!("local-{}", engine),
+                name: format!("Local {} ({})", label, port),
+                engine: engine.to_string(),
+                host: "127.0.0.1".to_string(),
+                port,
+                username: user.to_string(),
+                password: String::new(),
+            });
+            changed = true;
+        }
+        Ok(((), changed))
+    });
 }
 
 #[tauri::command]

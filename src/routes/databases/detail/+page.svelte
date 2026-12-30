@@ -43,6 +43,7 @@
 
 	let busy = $state(false);
 	let confirmDropOpen = $state(false);
+	const isRedis = $derived((serverProfile?.engine ?? '').toLowerCase() === 'redis');
 
 	const filteredTables = $derived.by(() => {
 		const q = query.trim().toLowerCase();
@@ -199,7 +200,7 @@
 					{dbName || 'Database'}
 				</h1>
 				<div class="mt-0.5 font-mono text-[11px]" style="color: var(--text-muted);">
-					{tables.length} {tables.length === 1 ? 'table' : 'tables'} · {formatBytes(totalSizeBytes)}
+					{tables.length} {isRedis ? (tables.length === 1 ? 'key' : 'keys') : tables.length === 1 ? 'table' : 'tables'} · {formatBytes(totalSizeBytes)}
 				</div>
 			</div>
 
@@ -208,6 +209,7 @@
 					<RefreshCw class="h-3.5 w-3.5 {loadingTables ? 'animate-spin' : ''}" />
 					Refresh
 				</button>
+				{#if !isRedis}
 				<button type="button" disabled={busy} onclick={handleImport} class="wb-btn">
 					<Upload class="h-3.5 w-3.5" />
 					Import SQL
@@ -220,6 +222,7 @@
 					<Trash2 class="h-3.5 w-3.5" />
 					Drop
 				</button>
+				{/if}
 			</div>
 		</header>
 	</div>
