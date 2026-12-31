@@ -627,6 +627,45 @@ pub fn spawn_mcp_bridge(
     Some(token)
 }
 
+fn is_bridge_alive(meta: &BridgeMetadata) -> bool {
+    if meta.port == 0 || meta.pid == 0 {
+        return false;
+    }
+    if meta.pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &meta.pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            return false;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid_str = meta.pid.to_string();
+        let alive = std::process::Command::new("tasklist")
+            .creation_flags(0x08000000)
+            .args(["/FI", &format!("PID eq {}", pid_str), "/NH"])
+            .output()
+            .map(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains(&pid_str)
+            })
+            .unwrap_or(false);
+        if !alive {
+            return false;
+        }
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], meta.port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
 pub fn get_mcp_info() -> McpInfo {
     let bin_name = if cfg!(target_os = "windows") {
         "workbench-mcp.exe"
@@ -647,6 +686,7 @@ pub fn get_mcp_info() -> McpInfo {
     let (bridge_running, bridge_port) = fs::read_to_string(bridge_file_path())
         .ok()
         .and_then(|raw| serde_json::from_str::<BridgeMetadata>(&raw).ok())
+        .filter(is_bridge_alive)
         .map(|m| (true, Some(m.port)))
         .unwrap_or((false, None));
 

@@ -230,6 +230,7 @@ pub fn run() {
                     shell::upgrade_legacy_windows_shell_integration_if_needed();
                     runtimes::php_ext::ensure_all_managed_php_inis();
                     let _ = runtimes::sync_shims();
+                    let _ = mcp_manager::sync_mcp_binary_if_needed(true);
                     services::try_silent_hosts_sync();
                 })
                 .await;

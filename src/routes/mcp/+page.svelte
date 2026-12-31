@@ -378,7 +378,7 @@
 				MCPs & AI Agents
 			</h1>
 			<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
-				Install, connect, and sync Model Context Protocol servers across Claude, Gemini, Codex, Cursor, and ChatGPT.
+				Install, connect, and sync Model Context Protocol servers across Claude, Gemini, Antigravity, Codex, Cursor, and ChatGPT.
 			</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">

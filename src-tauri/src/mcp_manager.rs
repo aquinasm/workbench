@@ -9,8 +9,14 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
+
+static MCP_INSTALL_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+fn mcp_install_lock() -> &'static std::sync::Mutex<()> {
+    MCP_INSTALL_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -95,6 +101,13 @@ const CLIENT_SPECS: &[ClientSpec] = &[
         name: "Gemini CLI",
         format: "json",
         cli_bin: Some("gemini"),
+        supports_http: true,
+    },
+    ClientSpec {
+        id: "antigravity",
+        name: "Antigravity",
+        format: "json",
+        cli_bin: Some("agy"),
         supports_http: true,
     },
     ClientSpec {
@@ -219,29 +232,83 @@ pub fn resolve_mcp_binary_path() -> PathBuf {
     installed
 }
 
+fn bundled_mcp_binary_path() -> Option<PathBuf> {
+    let bin_name = mcp_binary_name();
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for cand in [
+        dir.join(bin_name),
+        dir.parent().map(|p| p.join(bin_name)).unwrap_or_default(),
+    ] {
+        if cand.is_file() && fs::metadata(&cand).map(|m| m.len() > 0).unwrap_or(false) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn files_differ(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return true;
+    };
+    if ma.len() != mb.len() {
+        return true;
+    }
+    match (file_sha256(a), file_sha256(b)) {
+        (Some(ha), Some(hb)) => ha != hb,
+        _ => true,
+    }
+}
+
+/// Refreshes `~/.workbench/shims/workbench-mcp` when a newer bundled copy sits beside Workbench.
+/// If `only_if_installed` is true, machines that have never installed the shim are left untouched.
+pub fn sync_mcp_binary_if_needed(only_if_installed: bool) -> Result<bool, String> {
+    let _guard = mcp_install_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dest = installed_mcp_binary_path();
+    let installed = is_mcp_binary_installed();
+    if only_if_installed && !installed {
+        return Ok(false);
+    }
+    let Some(src) = bundled_mcp_binary_path() else {
+        return Ok(false);
+    };
+    if installed && !files_differ(&src, &dest) {
+        return Ok(false);
+    }
+    install_mcp_binary_locked()?;
+    Ok(true)
+}
+
 pub fn install_mcp_binary() -> Result<String, String> {
+    let _guard = mcp_install_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    install_mcp_binary_locked()
+}
+
+fn install_mcp_binary_locked() -> Result<String, String> {
     let dest = installed_mcp_binary_path();
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating shims dir: {}", e))?;
     }
 
-    let bin_name = mcp_binary_name();
-    let mut source: Option<PathBuf> = None;
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for cand in [
-                dir.join(bin_name),
-                dir.parent().map(|p| p.join(bin_name)).unwrap_or_default(),
-            ] {
-                if cand.is_file() && fs::metadata(&cand).map(|m| m.len() > 0).unwrap_or(false) {
-                    source = Some(cand);
-                    break;
-                }
-            }
-        }
-    }
-
-    let Some(src) = source else {
+    let Some(src) = bundled_mcp_binary_path() else {
         if is_mcp_binary_installed() {
             return Ok(dest.to_string_lossy().to_string());
         }
@@ -251,9 +318,15 @@ pub fn install_mcp_binary() -> Result<String, String> {
         );
     };
 
-    let tmp = dest.with_extension("tmp");
+    let tmp = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".{}.{}.wb-tmp", mcp_binary_name(), std::process::id()));
     let _ = fs::remove_file(&tmp);
-    fs::copy(&src, &tmp).map_err(|e| format!("Failed copying workbench-mcp: {}", e))?;
+    if let Err(e) = fs::copy(&src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed copying workbench-mcp: {}", e));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -289,6 +362,7 @@ fn client_config_path(client_id: &str) -> Result<PathBuf, String> {
             }
         }
         "gemini_cli" => Ok(home.join(".gemini").join("settings.json")),
+        "antigravity" => Ok(home.join(".gemini").join("config").join("mcp_config.json")),
         "codex" => Ok(home.join(".codex").join("config.toml")),
         "cursor" => Ok(home.join(".cursor").join("mcp.json")),
         _ => Err(format!("Unknown MCP client '{}'.", client_id)),
@@ -607,14 +681,12 @@ fn remove_server_from_client(client_id: &str, server_id: &str) -> Result<(), Str
 
 pub fn connect_workbench_to_client(client_id: &str) -> Result<(), String> {
     let _ = find_spec(client_id)?;
-    // Ensure workbench-mcp binary is installed in ~/.workbench/shims if available alongside the app
+    // Ensure workbench-mcp binary is installed and matches the bundled version alongside the app
+    let _ = sync_mcp_binary_if_needed(false);
     let bin = if is_mcp_binary_installed() {
         installed_mcp_binary_path().to_string_lossy().to_string()
     } else {
-        match install_mcp_binary() {
-            Ok(p) => p,
-            Err(_) => resolve_mcp_binary_path().to_string_lossy().to_string(),
-        }
+        resolve_mcp_binary_path().to_string_lossy().to_string()
     };
     let entry = workbench_builtin_entry(&bin);
     write_server_to_client(client_id, &entry)
@@ -767,6 +839,7 @@ pub async fn start_mcp_http(
 ) -> Result<McpHttpStatus, String> {
     stop_mcp_http(state).await;
 
+    let _ = sync_mcp_binary_if_needed(false);
     let bin = if is_mcp_binary_installed() {
         installed_mcp_binary_path()
     } else {
@@ -871,6 +944,15 @@ pub async fn get_mcp_overview(http_state: &SharedMcpHttp) -> Result<McpOverview,
                     "claude_code" => info.snippets.claude_code.clone(),
                     "claude_desktop" => info.snippets.claude_desktop.clone(),
                     "gemini_cli" => info.snippets.gemini_cli.clone(),
+                    "antigravity" => serde_json::to_string_pretty(&json!({
+                        "mcpServers": {
+                            "workbench": {
+                                "command": bin_for_snippets,
+                                "args": []
+                            }
+                        }
+                    }))
+                    .unwrap_or_default(),
                     "codex" => info.snippets.codex.clone(),
                     "cursor" => serde_json::to_string_pretty(&json!({
                         "mcpServers": {
@@ -982,5 +1064,33 @@ mod tests {
         let path = tmp.path().join("broken.json");
         fs::write(&path, "{not json").unwrap();
         assert!(upsert_json_mcp_entry(&path, "fs", json!({"command": "npx"})).is_err());
+    }
+
+    #[test]
+    fn antigravity_uses_gemini_config_mcp_config_json_and_url_key() {
+        let path = client_config_path("antigravity").unwrap();
+        assert!(path.ends_with(".gemini/config/mcp_config.json"));
+
+        let stdio = workbench_builtin_entry("/usr/local/bin/workbench-mcp");
+        let stdio_val = json_entry_for_client("antigravity", &stdio).unwrap();
+        assert_eq!(stdio_val["command"], "/usr/local/bin/workbench-mcp");
+        assert_eq!(stdio_val["args"], json!([]));
+        assert!(stdio_val.get("type").is_none());
+
+        let http = McpServerEntry {
+            id: "remote".to_string(),
+            name: "Remote".to_string(),
+            transport: "http".to_string(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            headers: HashMap::new(),
+            enabled: true,
+            clients: vec!["antigravity".to_string()],
+        };
+        let http_val = json_entry_for_client("antigravity", &http).unwrap();
+        assert_eq!(http_val["url"], "https://mcp.example.com/mcp");
+        assert!(http_val.get("httpUrl").is_none());
     }
 }

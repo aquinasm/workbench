@@ -7,6 +7,8 @@ use std::time::Duration;
 
 const DEFAULT_HTTP_PORT: u16 = 48123;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const MAX_CHUNK_TRAILERS: usize = 64;
 
 enum Mode {
     Stdio,
@@ -150,11 +152,82 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<String>, &'static str> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_len + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|_| "Incomplete chunk header line")?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_len {
+        return Err("Chunk header line too long");
+    }
+    Ok(Some(line))
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let mut body = Vec::new();
+    loop {
+        let Some(size_line) = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES)? else {
+            return Err("Unexpected EOF in chunked body");
+        };
+        let hex = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(hex, 16).map_err(|_| "Invalid chunk size")?;
+        if chunk_len == 0 {
+            // Drain optional trailing headers up to the blank line
+            let mut trailer_count = 0usize;
+            loop {
+                let Some(trailer) = read_bounded_line(reader, MAX_CHUNK_LINE_BYTES)? else {
+                    return Err("Unexpected EOF in chunked trailer");
+                };
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+                trailer_count += 1;
+                if trailer_count > MAX_CHUNK_TRAILERS {
+                    return Err("Too many chunk trailers");
+                }
+            }
+            break;
+        }
+        if body.len().saturating_add(chunk_len) > max_bytes {
+            return Err("Request body too large");
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut body[start..])
+            .map_err(|_| "Incomplete chunk data")?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| "Missing CRLF after chunk")?;
+        if &crlf != b"\r\n" {
+            return Err("Invalid chunk terminator");
+        }
+    }
+    Ok(body)
+}
+
 fn handle_http_conn(mut stream: TcpStream, required_token: Option<&str>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-    let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| panic!("clone stream")));
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() || request_line.trim().is_empty() {
         return;
@@ -164,6 +237,7 @@ fn handle_http_conn(mut stream: TcpStream, required_token: Option<&str>) {
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
 
     let mut content_length: usize = 0;
+    let mut is_chunked = false;
     let mut auth_header: Option<String> = None;
     let mut header_count = 0usize;
     loop {
@@ -185,6 +259,8 @@ fn handle_http_conn(mut stream: TcpStream, required_token: Option<&str>) {
             let val = v.trim();
             if key == "content-length" {
                 content_length = val.parse::<usize>().unwrap_or(0);
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
             } else if key == "authorization" {
                 auth_header = Some(val.to_string());
             }
@@ -242,26 +318,50 @@ fn handle_http_conn(mut stream: TcpStream, required_token: Option<&str>) {
         return;
     }
 
-    if content_length > MAX_HTTP_BODY_BYTES {
-        write_http_response(
-            &mut stream,
-            "413 Payload Too Large",
-            "application/json",
-            r#"{"error":"Request body too large"}"#,
-        );
-        return;
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        write_http_response(
-            &mut stream,
-            "400 Bad Request",
-            "application/json",
-            r#"{"error":"Incomplete request body"}"#,
-        );
-        return;
-    }
+    let body = if is_chunked {
+        match read_chunked_body(&mut reader, MAX_HTTP_BODY_BYTES) {
+            Ok(b) => b,
+            Err("Request body too large") => {
+                write_http_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "application/json",
+                    r#"{"error":"Request body too large"}"#,
+                );
+                return;
+            }
+            Err(msg) => {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    &format!(r#"{{"error":"{}"}}"#, msg),
+                );
+                return;
+            }
+        }
+    } else {
+        if content_length > MAX_HTTP_BODY_BYTES {
+            write_http_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "application/json",
+                r#"{"error":"Request body too large"}"#,
+            );
+            return;
+        }
+        let mut b = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut b).is_err() {
+            write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"Incomplete request body"}"#,
+            );
+            return;
+        }
+        b
+    };
 
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -362,5 +462,50 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn decodes_chunked_body_and_enforces_size_limit() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        let mut reader = BufReader::new(Cursor::new(raw.as_slice()));
+        let body = read_chunked_body(&mut reader, 64).unwrap();
+        assert_eq!(body, b"hello world");
+
+        let mut reader2 = BufReader::new(Cursor::new(raw.as_slice()));
+        assert_eq!(
+            read_chunked_body(&mut reader2, 8).unwrap_err(),
+            "Request body too large"
+        );
+
+        let long_size_line = format!("5;{}\r\nhello\r\n0\r\n\r\n", "a".repeat(MAX_CHUNK_LINE_BYTES));
+        let mut reader3 = BufReader::new(Cursor::new(long_size_line.as_bytes()));
+        assert_eq!(
+            read_chunked_body(&mut reader3, 64).unwrap_err(),
+            "Chunk header line too long"
+        );
+
+        let mut many_trailers = String::from("5\r\nhello\r\n0\r\n");
+        for i in 0..=MAX_CHUNK_TRAILERS {
+            many_trailers.push_str(&format!("X-T{}: v\r\n", i));
+        }
+        many_trailers.push_str("\r\n");
+        let mut reader4 = BufReader::new(Cursor::new(many_trailers.as_bytes()));
+        assert_eq!(
+            read_chunked_body(&mut reader4, 64).unwrap_err(),
+            "Too many chunk trailers"
+        );
+
+        let eof_trailer = b"5\r\nhello\r\n0\r\nX-A: 1\r\n";
+        let mut reader5 = BufReader::new(Cursor::new(eof_trailer.as_slice()));
+        assert_eq!(
+            read_chunked_body(&mut reader5, 64).unwrap_err(),
+            "Unexpected EOF in chunked trailer"
+        );
     }
 }

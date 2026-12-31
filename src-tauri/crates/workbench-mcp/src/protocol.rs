@@ -687,6 +687,19 @@ fn jsonrpc_err(id: Value, code: i64, message: String) -> Value {
     })
 }
 
+fn format_tool_call_ok(data: Value) -> Value {
+    let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+    let mut result = json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    });
+    // MCP requires structuredContent to be a JSON object; array results are text-only.
+    if data.is_object() {
+        result["structuredContent"] = data;
+    }
+    result
+}
+
 /// Handles a single MCP JSON-RPC 2.0 message.
 /// Returns `None` for notifications (messages without an `id`).
 pub fn handle_message(msg: &Value) -> Option<Value> {
@@ -735,18 +748,7 @@ pub fn handle_message(msg: &Value) -> Option<Value> {
             };
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match execute_tool(tool_name, args) {
-                Ok(data) => {
-                    let text = serde_json::to_string_pretty(&data)
-                        .unwrap_or_else(|_| data.to_string());
-                    Some(jsonrpc_ok(
-                        req_id,
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": data,
-                            "isError": false
-                        }),
-                    ))
-                }
+                Ok(data) => Some(jsonrpc_ok(req_id, format_tool_call_ok(data))),
                 Err(err) => Some(jsonrpc_ok(
                     req_id,
                     json!({
@@ -801,6 +803,24 @@ pub fn config_snippets(bin_path: &str, http_port: u16) -> Value {
         }
     }))
     .unwrap_or_default();
+    let antigravity = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "workbench": {
+                "command": bin_path,
+                "args": []
+            }
+        }
+    }))
+    .unwrap_or_default();
+    let cursor = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "workbench": {
+                "command": bin_path,
+                "args": []
+            }
+        }
+    }))
+    .unwrap_or_default();
     let codex = format!(
         "[mcp_servers.workbench]\ncommand = \"{}\"\nargs = []",
         bin_path.replace('\\', "\\\\")
@@ -814,6 +834,8 @@ pub fn config_snippets(bin_path: &str, http_port: u16) -> Value {
         "claude_code": claude_code,
         "claude_desktop": claude_desktop,
         "gemini_cli": gemini_cli,
+        "antigravity": antigravity,
+        "cursor": cursor,
         "codex": codex,
         "chatgpt_http": chatgpt_http
     })
@@ -917,5 +939,18 @@ password = "super-secret-password"
         assert_eq!(pw, "***");
         assert!(!res.to_string().contains("super-secret-password"));
         std::env::remove_var("WORKBENCH_HOME");
+    }
+
+    #[test]
+    fn formats_structured_content_only_for_object_results() {
+        let obj = format_tool_call_ok(json!({ "ok": true }));
+        assert_eq!(obj["isError"], false);
+        assert_eq!(obj["structuredContent"], json!({ "ok": true }));
+        assert!(obj["content"][0]["text"].as_str().unwrap().contains("\"ok\": true"));
+
+        let arr = format_tool_call_ok(json!([{ "id": "caddy" }]));
+        assert_eq!(arr["isError"], false);
+        assert!(arr.get("structuredContent").is_none());
+        assert!(arr["content"][0]["text"].as_str().unwrap().contains("caddy"));
     }
 }
