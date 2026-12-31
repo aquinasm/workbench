@@ -44,6 +44,7 @@
 	let busy = $state(false);
 	let confirmDropOpen = $state(false);
 	const isRedis = $derived((serverProfile?.engine ?? '').toLowerCase() === 'redis');
+	const redisTruncated = $derived(isRedis && tables.some((t) => t.truncated === true));
 
 	const filteredTables = $derived.by(() => {
 		const q = query.trim().toLowerCase();
@@ -200,7 +201,7 @@
 					{dbName || 'Database'}
 				</h1>
 				<div class="mt-0.5 font-mono text-[11px]" style="color: var(--text-muted);">
-					{tables.length} {isRedis ? (tables.length === 1 ? 'key' : 'keys') : tables.length === 1 ? 'table' : 'tables'} · {formatBytes(totalSizeBytes)}
+					{tables.length} {isRedis ? (tables.length === 1 ? 'key' : 'keys') : tables.length === 1 ? 'table' : 'tables'} · {formatBytes(totalSizeBytes)}{#if redisTruncated} · first 1,000 shown{/if}
 				</div>
 			</div>
 

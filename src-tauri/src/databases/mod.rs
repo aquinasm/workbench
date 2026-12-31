@@ -79,6 +79,8 @@ pub struct DbTableInfo {
     pub row_count: u64,
     pub size_bytes: u64,
     pub collation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,8 +696,16 @@ fn redis_check_reply(out: String) -> Result<String, String> {
     Ok(out)
 }
 
-fn run_redis(server: &DbServerProfile, db: u32, args: &[&str]) -> Result<String, String> {
+fn run_redis_with_flags(
+    server: &DbServerProfile,
+    db: u32,
+    formatted: bool,
+    args: &[&str],
+) -> Result<String, String> {
     let mut cmd = redis_command(server, db)?;
+    if formatted {
+        cmd.arg("--no-raw");
+    }
     let out = cmd
         .args(args)
         .output()
@@ -710,6 +720,152 @@ fn run_redis(server: &DbServerProfile, db: u32, args: &[&str]) -> Result<String,
         });
     }
     redis_check_reply(stdout)
+}
+
+fn run_redis(server: &DbServerProfile, db: u32, args: &[&str]) -> Result<String, String> {
+    run_redis_with_flags(server, db, false, args)
+}
+
+fn run_redis_formatted(server: &DbServerProfile, db: u32, args: &[&str]) -> Result<String, String> {
+    run_redis_with_flags(server, db, true, args)
+}
+
+/// Decodes a single-line double-quoted string emitted by `redis-cli --no-raw`.
+fn unescape_redis_quoted(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "(nil)" {
+        return String::new();
+    }
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return trimmed.to_string();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('n') => bytes.push(b'\n'),
+            Some('r') => bytes.push(b'\r'),
+            Some('t') => bytes.push(b'\t'),
+            Some('a') => bytes.push(0x07),
+            Some('b') => bytes.push(0x08),
+            Some('\\') => bytes.push(b'\\'),
+            Some('"') => bytes.push(b'"'),
+            Some('x') => {
+                let h1 = chars.next();
+                let h2 = chars.next();
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    let mut hex = String::with_capacity(2);
+                    hex.push(a);
+                    hex.push(b);
+                    if let Ok(val) = u8::from_str_radix(&hex, 16) {
+                        bytes.push(val);
+                        continue;
+                    }
+                    bytes.extend_from_slice(b"\\x");
+                    bytes.extend_from_slice(hex.as_bytes());
+                } else {
+                    bytes.extend_from_slice(b"\\x");
+                    if let Some(a) = h1 {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(a.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+            Some(other) => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Strips one leading `<digits>) ` prefix from a `redis-cli --no-raw` line.
+fn strip_redis_index_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let idx = trimmed.find(") ")?;
+    if idx == 0 || !trimmed[..idx].chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(&trimmed[idx + 2..])
+}
+
+fn parse_redis_flat_array(out: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "(empty array)" || trimmed == "(empty list or set)" {
+            continue;
+        }
+        let val = strip_redis_index_prefix(trimmed).unwrap_or(trimmed);
+        if val == "(empty array)" || val == "(empty list or set)" {
+            continue;
+        }
+        items.push(unescape_redis_quoted(val));
+    }
+    items
+}
+
+/// Parses `redis-cli --no-raw XRANGE` output into `(entry_id, fields_json)` pairs.
+fn parse_redis_stream_entries(out: &str) -> Vec<(String, String)> {
+    // redis-cli right-aligns outer array indices (e.g. ` 1) 1) "1-0"` ... `10) 1) "10-0"`),
+    // so capture the outer `") "` column from the first non-empty line.
+    let Some(top_col) = out
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.find(") "))
+    else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.find(") ") == Some(top_col) {
+            let prefix = line[..top_col].trim();
+            let after_outer = &line[top_col + 2..];
+            if !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_digit())
+                && after_outer.starts_with("1) ")
+            {
+                let id_raw = after_outer[3..].trim();
+                entries.push((unescape_redis_quoted(id_raw), Vec::new()));
+                continue;
+            }
+        }
+        let mut rest = line.trim_start();
+        while let Some(next) = strip_redis_index_prefix(rest) {
+            rest = next;
+        }
+        let rest_trimmed = rest.trim();
+        if rest_trimmed == "(empty array)" || rest_trimmed == "(empty list or set)" {
+            continue;
+        }
+        if let Some((_, fields)) = entries.last_mut() {
+            fields.push(unescape_redis_quoted(rest_trimmed));
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(id, fields)| {
+            let mut map = serde_json::Map::new();
+            for pair in fields.chunks(2) {
+                let k = pair[0].clone();
+                let v = pair.get(1).cloned().unwrap_or_default();
+                map.insert(k, serde_json::Value::String(v));
+            }
+            let json = serde_json::to_string(&serde_json::Value::Object(map))
+                .unwrap_or_else(|_| "{}".to_string());
+            (id, json)
+        })
+        .collect()
 }
 
 /// Quote a key for redis-cli's stdin command parser.
@@ -839,12 +995,15 @@ fn inspect_redis_server(server: DbServerProfile) -> Result<DbServerInspection, S
 fn list_redis_keys(server: &DbServerProfile, database: &str) -> Result<Vec<DbTableInfo>, String> {
     let db = parse_redis_db(database)?;
     let raw = run_redis(server, db, &["--scan", "--count", "500"])?;
-    let mut keys: Vec<String> = raw
+    let mut valid_keys = raw
         .lines()
-        .filter(|k| !k.is_empty() && !k.chars().any(|c| c.is_control()))
+        .filter(|k| !k.is_empty() && !k.chars().any(|c| c.is_control()));
+    let mut keys: Vec<String> = valid_keys
+        .by_ref()
         .take(REDIS_MAX_KEYS)
         .map(|k| k.to_string())
         .collect();
+    let truncated = valid_keys.next().is_some();
     keys.sort();
 
     let mut lines = Vec::with_capacity(keys.len() * 2);
@@ -902,6 +1061,11 @@ fn list_redis_keys(server: &DbServerProfile, database: &str) -> Result<Vec<DbTab
                 .and_then(|s| s.trim().trim_start_matches("(integer) ").parse().ok())
                 .unwrap_or(0),
             collation: String::new(),
+            truncated: if truncated && i == 0 {
+                Some(true)
+            } else {
+                None
+            },
         })
         .collect())
 }
@@ -928,7 +1092,6 @@ fn inspect_redis_key(
         default_value: None,
         extra: String::new(),
     };
-    let lines = |s: String| -> Vec<String> { s.lines().map(|l| l.to_string()).collect() };
     let page = |items: Vec<String>, per: usize| -> Vec<Vec<String>> {
         items
             .chunks(per)
@@ -948,13 +1111,12 @@ fn inspect_redis_key(
 
     let (columns, rows, total) = match ktype.as_str() {
         "string" => {
-            let v = run_redis(server, db, &["GET", key])?;
-            let v = v.strip_suffix('\n').unwrap_or(&v).to_string();
-            (vec![col("value")], vec![vec![v]], 1)
+            let v = run_redis_formatted(server, db, &["GET", key])?;
+            (vec![col("value")], vec![vec![unescape_redis_quoted(&v)]], 1)
         }
         "list" => {
-            let out = run_redis(server, db, &["LRANGE", key, &off, &lim_end])?;
-            let rows = lines(out)
+            let out = run_redis_formatted(server, db, &["LRANGE", key, &off, &lim_end])?;
+            let rows = parse_redis_flat_array(&out)
                 .into_iter()
                 .enumerate()
                 .map(|(i, v)| vec![(offset + i as u64).to_string(), v])
@@ -962,8 +1124,8 @@ fn inspect_redis_key(
             (vec![col("index"), col("value")], rows, count("LLEN"))
         }
         "set" => {
-            let out = run_redis(server, db, &["SMEMBERS", key])?;
-            let all = lines(out);
+            let out = run_redis_formatted(server, db, &["SMEMBERS", key])?;
+            let all = parse_redis_flat_array(&out);
             let total = all.len() as u64;
             let rows = all
                 .into_iter()
@@ -974,8 +1136,8 @@ fn inspect_redis_key(
             (vec![col("member")], rows, total)
         }
         "zset" => {
-            let out = run_redis(server, db, &["ZRANGE", key, &off, &lim_end, "WITHSCORES"])?;
-            let rows = lines(out)
+            let out = run_redis_formatted(server, db, &["ZRANGE", key, &off, &lim_end, "WITHSCORES"])?;
+            let rows = parse_redis_flat_array(&out)
                 .chunks(2)
                 .filter(|c| c.len() == 2)
                 .map(|c| vec![c[0].clone(), c[1].clone()])
@@ -983,20 +1145,24 @@ fn inspect_redis_key(
             (vec![col("member"), col("score")], rows, count("ZCARD"))
         }
         "hash" => {
-            let out = run_redis(server, db, &["HGETALL", key])?;
-            let all = lines(out);
+            let out = run_redis_formatted(server, db, &["HGETALL", key])?;
+            let all = parse_redis_flat_array(&out);
             let total = (all.len() / 2) as u64;
             (vec![col("field"), col("value")], page(all, 2), total)
         }
         "stream" => {
-            let out = run_redis(server, db, &["XRANGE", key, "-", "+", "COUNT", &(offset + limit as u64).to_string()])?;
-            let rows = lines(out)
+            let out = run_redis_formatted(
+                server,
+                db,
+                &["XRANGE", key, "-", "+", "COUNT", &(offset + limit as u64).to_string()],
+            )?;
+            let rows = parse_redis_stream_entries(&out)
                 .into_iter()
                 .skip(offset as usize)
-                .map(|l| vec![l])
                 .take(limit as usize)
+                .map(|(id, fields)| vec![id, fields])
                 .collect();
-            (vec![col("entry")], rows, count("XLEN"))
+            (vec![col("id"), col("fields")], rows, count("XLEN"))
         }
         other => return Err(format!("Unsupported Redis key type '{}'.", other)),
     };
@@ -3078,6 +3244,7 @@ pub fn list_database_tables(server_id: &str, database: &str) -> Result<Vec<DbTab
                     row_count: parts[3].trim().parse().unwrap_or(0),
                     size_bytes: parts[4].trim().parse().unwrap_or(0),
                     collation: String::new(),
+                    truncated: None,
                 })
             })
             .collect();
@@ -3106,6 +3273,7 @@ pub fn list_database_tables(server_id: &str, database: &str) -> Result<Vec<DbTab
                 row_count: parts[3].trim().parse().unwrap_or(0),
                 size_bytes: parts[4].trim().parse().unwrap_or(0),
                 collation: parts[5].trim().to_string(),
+                truncated: None,
             })
         })
         .collect();
@@ -3589,5 +3757,57 @@ ERROR 1064 (42000) at line 12: You have an error in your SQL syntax
             errs,
             vec!["ERROR 1064 (42000) at line 12: You have an error in your SQL syntax"]
         );
+    }
+
+    #[test]
+    fn redis_formatted_parsers_handle_multiline_escapes_and_streams() {
+        assert_eq!(unescape_redis_quoted("\"line1\\nline2\""), "line1\nline2");
+        assert_eq!(unescape_redis_quoted("\"hello \\\"world\\\"\""), "hello \"world\"");
+        assert_eq!(
+            unescape_redis_quoted("\"caf\\xc3\\xa9 \\xf0\\x9f\\x9a\\x80\""),
+            "café 🚀"
+        );
+        assert_eq!(unescape_redis_quoted("\"\""), "");
+        assert_eq!(unescape_redis_quoted("(nil)"), "");
+
+        let hash_out = "1) \"f1\"\n2) \"a\\nb\"\n3) \"f2\"\n4) \"hello \\\"world\\\"\"\n5) \"f3\"\n6) \"\"\n";
+        assert_eq!(
+            parse_redis_flat_array(hash_out),
+            vec!["f1", "a\nb", "f2", "hello \"world\"", "f3", ""]
+        );
+        assert!(parse_redis_flat_array("(empty array)\n").is_empty());
+        assert!(parse_redis_stream_entries("(empty array)\n").is_empty());
+
+        let stream_out = "\
+1) 1) \"1-0\"
+   2) 1) \"k1\"
+      2) \"v1\\nv2\"
+      3) \"k2\"
+      4) \"v3\"
+2) 1) \"2-0\"
+   2) 1) \"k1\"
+      2) \"ok\"
+";
+        let entries = parse_redis_stream_entries(stream_out);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, "1-0");
+        assert_eq!(entries[0].1, r#"{"k1":"v1\nv2","k2":"v3"}"#);
+        assert_eq!(entries[1].0, "2-0");
+        assert_eq!(entries[1].1, r#"{"k1":"ok"}"#);
+
+        // Right-aligned 12-entry stream output (leading space on 1..=9)
+        let mut s12 = String::new();
+        for i in 1..=12 {
+            s12.push_str(&format!(
+                "{:>2}) 1) \"{}-0\"\n    2) 1) \"k\"\n       2) \"val{}\"\n",
+                i, i, i
+            ));
+        }
+        let entries12 = parse_redis_stream_entries(&s12);
+        assert_eq!(entries12.len(), 12);
+        for i in 1..=12 {
+            assert_eq!(entries12[i - 1].0, format!("{}-0", i));
+            assert_eq!(entries12[i - 1].1, format!(r#"{{"k":"val{}"}}"#, i));
+        }
     }
 }

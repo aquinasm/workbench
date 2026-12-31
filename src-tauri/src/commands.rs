@@ -60,24 +60,51 @@ pub struct WakeDoneEvent {
 
 #[tauri::command]
 pub fn get_config() -> Result<WorkbenchConfig, String> {
-    ensure_local_db_profiles();
-    load_config().map(crate::config::sanitize_config_for_frontend)
+    ensure_local_db_profiles().map(crate::config::sanitize_config_for_frontend)
 }
 
-/// Adds a Databases-tab profile for each installed Workbench-managed PostgreSQL/Redis
-/// when none exists for that engine yet (profiles are otherwise only created on first start).
-fn ensure_local_db_profiles() {
+/// Adds a Databases-tab profile once for each installed Workbench-managed PostgreSQL/Redis
+/// engine. Seeded engines are recorded so deleting an auto-added profile keeps it deleted.
+fn ensure_local_db_profiles() -> Result<WorkbenchConfig, String> {
     use crate::config::{workbench_home, DbServerProfile};
-    let _ = modify_config(|c| {
+    modify_config(|c| {
         let mut changed = false;
-        for (engine, label, default_port, user) in [
-            ("postgresql", "PostgreSQL", 5432u16, "postgres"),
-            ("redis", "Redis", 6379u16, ""),
+        let services_root = workbench_home().join("runtimes/services");
+        for (engine, label, default_port, user, bins) in [
+            (
+                "postgresql",
+                "PostgreSQL",
+                5432u16,
+                "postgres",
+                &["bin/postgres", "bin/postgres.exe"][..],
+            ),
+            (
+                "redis",
+                "Redis",
+                6379u16,
+                "",
+                &["redis-server", "redis-server.exe", "bin/redis-server"][..],
+            ),
         ] {
-            let installed = std::fs::read_dir(workbench_home().join("runtimes/services").join(engine))
-                .map(|mut d| d.next().is_some())
+            if c.auto_profiles_seeded.iter().any(|e| e == engine) {
+                continue;
+            }
+            // Require a real installed version directory containing the service binary
+            // (ignore empty leftover dirs or metadata like .DS_Store).
+            let installed = std::fs::read_dir(services_root.join(engine))
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        let p = entry.path();
+                        p.is_dir() && bins.iter().any(|rel| p.join(rel).is_file())
+                    })
+                })
                 .unwrap_or(false);
-            if !installed || c.db_servers.iter().any(|s| s.engine == engine) {
+            if !installed {
+                continue;
+            }
+            c.auto_profiles_seeded.push(engine.to_string());
+            changed = true;
+            if c.db_servers.iter().any(|s| s.engine == engine) {
                 continue;
             }
             let port = c.service_ports.get(engine).copied().unwrap_or(default_port);
@@ -90,10 +117,9 @@ fn ensure_local_db_profiles() {
                 username: user.to_string(),
                 password: String::new(),
             });
-            changed = true;
         }
-        Ok(((), changed))
-    });
+        Ok((c.clone(), changed))
+    })
 }
 
 #[tauri::command]

@@ -70,6 +70,7 @@ export interface WorkbenchConfig {
 	disabled_runtimes?: string[];
 	sites?: LocalSite[];
 	db_servers?: DbServerProfile[];
+	auto_profiles_seeded?: string[];
 	github_token?: string | null;
 	auto_check_updates?: boolean;
 	initial_setup_completed?: boolean;
@@ -494,6 +495,7 @@ export interface DbTableInfo {
 	row_count: number;
 	size_bytes: number;
 	collation: string;
+	truncated?: boolean;
 }
 
 export interface DbColumnInfo {

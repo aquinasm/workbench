@@ -107,6 +107,8 @@ pub struct WorkbenchConfig {
     #[serde(default = "default_db_servers")]
     pub db_servers: Vec<DbServerProfile>,
     #[serde(default)]
+    pub auto_profiles_seeded: Vec<String>,
+    #[serde(default)]
     pub mcp_servers: Vec<McpServerEntry>,
     #[serde(default)]
     pub github_token: Option<String>,
@@ -171,6 +173,7 @@ impl Default for WorkbenchConfig {
             disabled_runtimes: Vec::new(),
             sites: Vec::new(),
             db_servers: default_db_servers(),
+            auto_profiles_seeded: Vec::new(),
             mcp_servers: Vec::new(),
             github_token: None,
             auto_check_updates: true,
