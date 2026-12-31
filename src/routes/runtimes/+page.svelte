@@ -73,6 +73,7 @@
 
 	let rustupBusy = $state(false);
 	let customToolchain = $state('');
+	const rustupProgress = $derived(wb.downloadProgress['rust:rustup'] ?? null);
 
 	// PHP Extensions & php.ini inspector state
 	let phpInspectVersion = $state<string | null>(null);
@@ -142,6 +143,20 @@
 		const { tool, version } = pendingUninstall;
 		pendingUninstall = null;
 		await wb.uninstallRuntime(tool, version);
+	}
+
+	async function installRustup() {
+		rustupBusy = true;
+		try {
+			const status = await api.installRustup('stable');
+			wb.rustup = status;
+			await wb.refreshRustup();
+			wb.showToast('Installed Rust (rustup + stable toolchain)', 'success');
+		} catch (e) {
+			wb.showToast(`${e}`, 'error');
+		} finally {
+			rustupBusy = false;
+		}
 	}
 
 	async function installRustToolchain(name: string) {
@@ -435,9 +450,53 @@
 			</div>
 
 			{#if !wb.rustup.available}
-				<div class="rounded-lg border p-4 text-xs" style="border-color: var(--border-subtle); color: var(--text-secondary);">
-					<code class="font-mono">rustup</code> was not detected on your PATH. Install it from
-					<code class="font-mono">https://rustup.rs</code> to manage multiple Rust toolchains here.
+				<div
+					class="rounded-lg border p-4 space-y-3"
+					style="border-color: var(--border-subtle); background-color: var(--bg-app);"
+				>
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div class="space-y-1 text-xs" style="color: var(--text-secondary);">
+							<p class="font-medium" style="color: var(--text-primary);">
+								<code class="font-mono">rustup</code> was not detected on this machine.
+							</p>
+							<p>
+								Workbench can download the official <code class="font-mono">rustup-init</code>
+								installer, verify its SHA-256 checksum, and install <code class="font-mono">rustup</code>
+								with the <code class="font-mono">stable</code> toolchain into
+								<code class="font-mono">~/.cargo/bin</code>.
+							</p>
+						</div>
+						<button
+							type="button"
+							disabled={rustupBusy}
+							onclick={installRustup}
+							class="wb-btn-primary shrink-0 disabled:opacity-50"
+						>
+							<Download class="h-3.5 w-3.5" />
+							{rustupBusy ? 'Installing Rust...' : 'Install Rust (rustup)'}
+						</button>
+					</div>
+
+					{#if rustupProgress}
+						<div class="space-y-1">
+							<div
+								class="flex items-center justify-between font-mono text-[11px]"
+								style="color: var(--text-muted);"
+							>
+								<span class="capitalize">{rustupProgress.stage}</span>
+								<span>{rustupProgress.percent}%</span>
+							</div>
+							<div
+								class="h-1.5 w-full overflow-hidden rounded-full"
+								style="background-color: var(--bg-elevated);"
+							>
+								<div
+									class="h-full rounded-full transition-all duration-150"
+									style="width: {rustupProgress.percent}%; background-color: var(--accent);"
+								></div>
+							</div>
+						</div>
+					{/if}
 				</div>
 			{:else}
 				<div class="flex items-center gap-2">

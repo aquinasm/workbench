@@ -14,9 +14,9 @@ use crate::runtimes::php_ext::{
     PhpVersionDetails,
 };
 use crate::runtimes::{
-    get_project_pins, get_rustup_status, install_runtime, list_runtime_catalog, run_rustup_action,
-    set_default_runtime, set_project_pin, sync_shims, uninstall_runtime, RuntimeVersionEntry,
-    RustupStatus, ShimSyncReport,
+    get_project_pins, get_rustup_status, install_runtime, install_rustup, list_runtime_catalog,
+    run_rustup_action, set_default_runtime, set_project_pin, sync_shims, uninstall_runtime,
+    RuntimeVersionEntry, RustupStatus, ShimSyncReport,
 };
 use crate::services::{
     add_or_replace_local_site, clear_stale_vite_hot, generate_apache_conf, generate_caddyfile,
@@ -711,6 +711,18 @@ pub async fn get_rustup_status_cmd() -> Result<RustupStatus, String> {
     tokio::task::spawn_blocking(get_rustup_status)
         .await
         .map_err(|e| format!("Failed checking rustup: {}", e))
+}
+
+#[tauri::command]
+pub async fn install_rustup_cmd(
+    app: AppHandle,
+    toolchain: Option<String>,
+) -> Result<RustupStatus, String> {
+    let tc = match toolchain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_rustup_toolchain(raw)?),
+        None => None,
+    };
+    install_rustup(&app, tc.as_deref()).await
 }
 
 fn validate_rustup_toolchain(raw: &str) -> Result<String, String> {

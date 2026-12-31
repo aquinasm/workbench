@@ -109,6 +109,8 @@ export const api = {
 	syncShims: () => invoke<ShimSyncReport>('sync_shims_cmd'),
 
 	getRustupStatus: () => invoke<RustupStatus>('get_rustup_status_cmd'),
+	installRustup: (toolchain?: string) =>
+		invoke<RustupStatus>('install_rustup_cmd', { toolchain: toolchain ?? null }),
 	installRustupToolchain: (toolchain: string) =>
 		invoke<string>('install_rustup_toolchain_cmd', { toolchain }),
 	setDefaultRustupToolchain: (toolchain: string) =>

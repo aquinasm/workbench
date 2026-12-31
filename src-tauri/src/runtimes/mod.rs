@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use tar::Archive;
 use tauri::{AppHandle, Emitter};
@@ -1461,16 +1461,91 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
 
 // --- Rustup Delegation ---
 
-pub fn get_rustup_status() -> RustupStatus {
-    let mut cmd = Command::new("rustup");
+static RUSTUP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+pub fn find_rustup_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "rustup.exe"
+    } else {
+        "rustup"
+    };
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(cargo_home).join("bin").join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    crate::shell::find_binary_anywhere(&["rustup"]).map(PathBuf::from)
+}
+
+fn rustup_command() -> Result<Command, String> {
+    let bin = find_rustup_binary()
+        .ok_or_else(|| "rustup was not found on your system.".to_string())?;
+    let mut cmd = Command::new(&bin);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let output = cmd
-        .args(["toolchain", "list"])
-        .output();
+    if let Some(bin_dir) = bin.parent() {
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        let existing = std::env::var("PATH").unwrap_or_default();
+        let next = if existing.is_empty() {
+            bin_dir.display().to_string()
+        } else {
+            format!("{}{}{}", bin_dir.display(), sep, existing)
+        };
+        cmd.env("PATH", next);
+    }
+    Ok(cmd)
+}
+
+fn rustup_init_target() -> Result<(&'static str, &'static str), String> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Ok(("aarch64-apple-darwin", "rustup-init"));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Ok(("x86_64-apple-darwin", "rustup-init"));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Ok(("x86_64-unknown-linux-gnu", "rustup-init"));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return Ok(("aarch64-unknown-linux-gnu", "rustup-init"));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Ok(("x86_64-pc-windows-msvc", "rustup-init.exe"));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        return Ok(("aarch64-pc-windows-msvc", "rustup-init.exe"));
+    }
+    #[allow(unreachable_code)]
+    Err("Unsupported platform for automatic rustup installation.".to_string())
+}
+
+fn parse_sha256_file(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?.to_ascii_lowercase();
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+pub fn get_rustup_status() -> RustupStatus {
+    let Ok(mut cmd) = rustup_command() else {
+        return RustupStatus {
+            available: false,
+            toolchains: vec![],
+        };
+    };
+    let output = cmd.args(["toolchain", "list"]).output();
 
     let Ok(out) = output else {
         return RustupStatus {
@@ -1505,12 +1580,7 @@ pub fn get_rustup_status() -> RustupStatus {
 }
 
 pub fn run_rustup_action(args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("rustup");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
+    let mut cmd = rustup_command()?;
     let out = cmd
         .args(args)
         .output()
@@ -1526,6 +1596,183 @@ pub fn run_rustup_action(args: &[&str]) -> Result<String, String> {
     } else {
         Err(format!("rustup failed: {}", combined.trim()))
     }
+}
+
+pub async fn install_rustup(
+    app: &AppHandle,
+    default_toolchain: Option<&str>,
+) -> Result<RustupStatus, String> {
+    let _lock = RUSTUP_INSTALL_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .try_lock()
+        .map_err(|_| "Rust (rustup) installation is already in progress.".to_string())?;
+
+    if find_rustup_binary().is_some() {
+        return tokio::task::spawn_blocking(get_rustup_status)
+            .await
+            .map_err(|e| format!("Failed checking rustup status: {}", e));
+    }
+
+    let (triple, filename) = rustup_init_target()?;
+    let toolchain = default_toolchain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("stable")
+        .to_string();
+    let emit = |stage: &str, percent: u8, downloaded_bytes: u64, total_bytes: u64| {
+        let _ = app.emit(
+            "runtime-progress",
+            RuntimeProgressEvent {
+                tool: "rust".to_string(),
+                version: "rustup".to_string(),
+                stage: stage.to_string(),
+                percent,
+                downloaded_bytes,
+                total_bytes,
+            },
+        );
+    };
+
+    let staging_dir = workbench_home()
+        .join("cache")
+        .join(format!("rustup-init-{}", std::process::id()));
+    let _staging_guard = RuntimeStagingGuard::new(staging_dir.clone());
+
+    let res: Result<RustupStatus, String> = async {
+        emit("downloading", 0, 0, 0);
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("Failed creating rustup staging dir: {}", e))?;
+
+        let client = reqwest::Client::builder()
+            .user_agent("Workbench/0.1.0")
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("HTTP client error: {}", e))?;
+
+        let base_url = format!("https://static.rust-lang.org/rustup/dist/{}/{}", triple, filename);
+        let sha_url = format!("{}.sha256", base_url);
+        let sha_resp = client
+            .get(&sha_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading rustup checksum: {}", e))?;
+        if !sha_resp.status().is_success() {
+            return Err(format!(
+                "Failed downloading rustup checksum (HTTP {}).",
+                sha_resp.status()
+            ));
+        }
+        let sha_text = sha_resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading rustup checksum: {}", e))?;
+        let expected_sha = parse_sha256_file(&sha_text)
+            .ok_or_else(|| "Invalid SHA-256 checksum received for rustup-init.".to_string())?;
+
+        let resp = client
+            .get(&base_url)
+            .send()
+            .await
+            .map_err(|e| format!("Failed downloading rustup-init: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Failed downloading rustup-init (HTTP {}).",
+                resp.status()
+            ));
+        }
+        let total_bytes = resp.content_length().unwrap_or(0);
+        let installer_path = staging_dir.join(filename);
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_percent = 0u8;
+        {
+            let mut file = File::create(&installer_path)
+                .map_err(|e| format!("Failed creating {}: {}", installer_path.display(), e))?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk =
+                    chunk_res.map_err(|e| format!("Download interrupted for rustup-init: {}", e))?;
+                file.write_all(&chunk)
+                    .map_err(|e| format!("Failed writing rustup-init: {}", e))?;
+                hasher.update(&chunk);
+                downloaded += chunk.len() as u64;
+                if total_bytes > 0 {
+                    let pct = ((downloaded as f64 / total_bytes as f64) * 80.0).round() as u8;
+                    let pct = pct.min(80);
+                    if pct >= last_percent + 2 || pct >= 80 {
+                        last_percent = pct;
+                        emit("downloading", pct, downloaded, total_bytes);
+                    }
+                }
+            }
+            file.flush()
+                .map_err(|e| format!("Failed flushing rustup-init: {}", e))?;
+        }
+
+        emit("verifying", 82, downloaded, total_bytes);
+        let actual_sha: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "SHA-256 verification failed for rustup-init (expected {}, got {}).",
+                expected_sha, actual_sha
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&installer_path, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Failed marking rustup-init executable: {}", e))?;
+        }
+
+        emit("installing", 85, downloaded, total_bytes);
+        let installer_clone = installer_path.clone();
+        let tc_clone = toolchain.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = Command::new(&installer_clone);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd.args(["-y", "--default-toolchain", &tc_clone])
+                .stdin(Stdio::null())
+                .output()
+        })
+        .await
+        .map_err(|e| format!("rustup-init task failed: {}", e))?
+        .map_err(|e| format!("Failed executing rustup-init: {}", e))?;
+
+        if !out.status.success() {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Err(format!("rustup-init failed: {}", combined.trim()));
+        }
+
+        let status = tokio::task::spawn_blocking(get_rustup_status)
+            .await
+            .map_err(|e| format!("Failed checking rustup status: {}", e))?;
+        if !status.available {
+            return Err(
+                "rustup-init finished, but the rustup binary was not found in ~/.cargo/bin or CARGO_HOME."
+                    .to_string(),
+            );
+        }
+        Ok(status)
+    }
+    .await;
+
+    emit("done", 100, 0, 0);
+    drop(_staging_guard);
+    res
 }
 
 // --- Per-Project .workbench.toml Pinning ---
@@ -1767,5 +2014,30 @@ mod tests {
             let _guard = RuntimeStagingGuard::new(staging.clone());
         }
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn parses_rustup_sha256_and_resolves_target() {
+        let unix_fmt = "217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8 *./rustup-init\n";
+        assert_eq!(
+            parse_sha256_file(unix_fmt).as_deref(),
+            Some("217d1f3386b158fa54c14e234bf59b060abfb955d511e2603e94ace0467796f8")
+        );
+        let win_fmt = "0DC87B5146CAE6CC2F7DD73BA0C44D5937CDBB50B3937D6A5BB3B9A8F303876B\n";
+        assert_eq!(
+            parse_sha256_file(win_fmt).as_deref(),
+            Some("0dc87b5146cae6cc2f7dd73ba0c44d5937cdbb50b3937d6a5bb3b9a8f303876b")
+        );
+        assert!(parse_sha256_file("not-a-hash").is_none());
+        assert!(parse_sha256_file("").is_none());
+        assert!(parse_sha256_file(&"z".repeat(64)).is_none());
+
+        let (triple, filename) = rustup_init_target().unwrap();
+        assert!(!triple.is_empty());
+        if cfg!(target_os = "windows") {
+            assert_eq!(filename, "rustup-init.exe");
+        } else {
+            assert_eq!(filename, "rustup-init");
+        }
     }
 }

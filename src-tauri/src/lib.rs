@@ -272,6 +272,7 @@ pub fn run() {
             commands::set_default_runtime_cmd,
             commands::sync_shims_cmd,
             commands::get_rustup_status_cmd,
+            commands::install_rustup_cmd,
             commands::install_rustup_toolchain_cmd,
             commands::set_default_rustup_toolchain_cmd,
             commands::uninstall_rustup_toolchain_cmd,
