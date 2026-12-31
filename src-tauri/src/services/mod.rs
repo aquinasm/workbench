@@ -348,73 +348,119 @@ fn probe_service_version(id: &str, bin: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn find_pid_listening_on_port(port: u16) -> Option<u32> {
-    let out = std::process::Command::new("lsof")
+fn find_pids_listening_on_port(port: u16) -> Vec<u32> {
+    let Ok(out) = std::process::Command::new("lsof")
         .args(["-ti", &format!("tcp:{}", port), "-sTCP:LISTEN"])
         .output()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    let mut pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .next()
-        .and_then(|l| l.trim().parse::<u32>().ok())
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 #[cfg(not(unix))]
-fn find_pid_listening_on_port(_port: u16) -> Option<u32> {
-    None
+fn find_pids_listening_on_port(_port: u16) -> Vec<u32> {
+    Vec::new()
 }
 
-#[cfg(unix)]
-fn find_pid_by_process_names(names: &[&str]) -> Option<u32> {
-    let current_user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty());
-    for name in names {
-        let mut cmd = std::process::Command::new("pgrep");
-        if let Some(ref user) = current_user {
-            cmd.args(["-u", user]);
-        }
-        if let Ok(out) = cmd.args(["-x", name]).output() {
-            if out.status.success() {
-                if let Some(pid) = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .and_then(|l| l.trim().parse::<u32>().ok())
-                {
-                    return Some(pid);
-                }
-            }
-        }
-    }
-    None
+fn find_pid_listening_on_port(port: u16) -> Option<u32> {
+    find_pids_listening_on_port(port).into_iter().next()
 }
 
-#[cfg(not(unix))]
-fn find_pid_by_process_names(_names: &[&str]) -> Option<u32> {
-    None
-}
-
-fn find_external_service_pid(service_id: &str, port: u16) -> Option<u32> {
-    // 1. Check exact process names first (catches services on IPv6, Unix sockets, or ports 80/443)
-    let proc_names: &[&str] = match service_id {
+fn service_process_names(service_id: &str) -> &'static [&'static str] {
+    match service_id {
         "mariadb" => &["mariadbd", "mysqld"],
         "postgresql" => &["postgres", "postmaster"],
         "redis" => &["redis-server"],
         "caddy" => &["caddy"],
         "apache" => &["httpd", "apache2"],
         _ => &[],
+    }
+}
+
+#[cfg(unix)]
+fn match_managed_process_line(line: &str, names: &[&str], home_prefix: &str) -> Option<u32> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || home_prefix.is_empty() {
+        return None;
+    }
+    let (pid_str, rest) = trimmed.split_once(char::is_whitespace)?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let args = rest.trim();
+    if !args.contains(home_prefix) {
+        return None;
+    }
+    let exe_token = if args.starts_with(home_prefix) {
+        let tail = &args[home_prefix.len()..];
+        let end = tail
+            .find(char::is_whitespace)
+            .map(|i| home_prefix.len() + i)
+            .unwrap_or(args.len());
+        &args[..end]
+    } else {
+        args.split_whitespace().next().unwrap_or("")
     };
-    if !proc_names.is_empty() {
-        if let Some(pid) = find_pid_by_process_names(proc_names) {
-            return Some(pid);
-        }
+    let exe_name = Path::new(exe_token)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(exe_token);
+    if names.iter().any(|n| *n == exe_name) {
+        Some(pid)
+    } else {
+        None
     }
-    // 2. Fallback to port check
-    if !check_port_available(port) {
-        return find_pid_listening_on_port(port).or(Some(0));
+}
+
+#[cfg(unix)]
+fn find_managed_pid_by_process_names(names: &[&str]) -> Option<u32> {
+    if names.is_empty() {
+        return None;
     }
+    let home_prefix = workbench_home().to_string_lossy().to_string();
+    let current_user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty());
+    let mut cmd = std::process::Command::new("ps");
+    if let Some(ref user) = current_user {
+        cmd.args(["-u", user]);
+    }
+    let out = cmd.args(["-o", "pid=,args="]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| match_managed_process_line(line, names, &home_prefix))
+}
+
+#[cfg(not(unix))]
+fn find_managed_pid_by_process_names(_names: &[&str]) -> Option<u32> {
     None
+}
+
+fn find_external_service_pid(service_id: &str, port: u16) -> Option<u32> {
+    // 1. Check the service's configured port first (covers IPv4 and IPv6 listeners without
+    //    mistaking unrelated instances running on other ports for this service).
+    if let Some(pid) = find_pid_listening_on_port(port) {
+        return Some(pid);
+    }
+    if !check_port_available(port) {
+        return Some(0);
+    }
+    // 2. Fallback: only match orphaned daemons owned by Workbench's own data/runtime directory
+    //    (e.g. a managed Unix-socket instance), never bare process names on arbitrary ports.
+    find_managed_pid_by_process_names(service_process_names(service_id))
 }
 
 fn managed_binary_for_service(id: &str, version: &str) -> Option<PathBuf> {
@@ -1279,8 +1325,51 @@ pub async fn upgrade_service(
     switch_service_version(app, sup, service_id, &installed_ver).await
 }
 
+/// Ensures `link` points at `target`, replacing a dangling symlink or a symlink pointing to a
+/// different managed version under `managed_root`. Real files/dirs and external symlinks are kept.
+#[cfg(unix)]
+fn ensure_symlink_target(
+    link: &Path,
+    target: &Path,
+    managed_root: Option<&Path>,
+) -> Result<bool, String> {
+    if let Ok(meta) = fs::symlink_metadata(link) {
+        if !meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        if link.exists() {
+            let Ok(current) = fs::read_link(link) else {
+                return Ok(false);
+            };
+            if current == target {
+                return Ok(false);
+            }
+            if !managed_root.is_some_and(|mr| current.starts_with(mr)) {
+                return Ok(false);
+            }
+        }
+        fs::remove_file(link).map_err(|e| {
+            format!(
+                "Failed removing stale symlink {} ({}). Remove it manually and retry.",
+                link.display(),
+                e
+            )
+        })?;
+    }
+    std::os::unix::fs::symlink(target, link).map_err(|e| {
+        format!(
+            "PostgreSQL needs {} but it could not be created ({}). Create it manually: ln -s {} {}",
+            link.display(),
+            e,
+            target.display(),
+            link.display()
+        )
+    })?;
+    Ok(true)
+}
+
 /// Homebrew PostgreSQL bottles bake absolute `sharedir`/`pkglibdir` paths (e.g. `/opt/homebrew/share/postgresql@18`)
-/// into the binaries and do not relocate them. If those paths are missing, symlink them to the managed install.
+/// into the binaries and do not relocate them. If those paths are missing or dangling, symlink them to the managed install.
 #[cfg(unix)]
 fn ensure_pg_prefix_links(postgres_bin: &Path) -> Result<(), String> {
     let Some(bin_dir) = postgres_bin.parent() else { return Ok(()) };
@@ -1289,12 +1378,16 @@ fn ensure_pg_prefix_links(postgres_bin: &Path) -> Result<(), String> {
     if !pg_config.is_file() {
         return Ok(());
     }
+    let managed_root = workbench_home()
+        .join("runtimes")
+        .join("services")
+        .join("postgresql");
     for (flag, rel) in [("--sharedir", "share/postgresql"), ("--pkglibdir", "lib/postgresql")] {
         let out = std::process::Command::new(&pg_config).arg(flag).output();
         let Ok(out) = out else { continue };
         let configured = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
         let actual = root.join(rel);
-        if !configured.is_absolute() || configured.exists() || !actual.is_dir() {
+        if !configured.is_absolute() || !actual.is_dir() {
             continue;
         }
         // Already points at the managed install (relocation worked).
@@ -1305,15 +1398,7 @@ fn ensure_pg_prefix_links(postgres_bin: &Path) -> Result<(), String> {
         if !parent.is_dir() {
             continue;
         }
-        std::os::unix::fs::symlink(&actual, &configured).map_err(|e| {
-            format!(
-                "PostgreSQL needs {} but it could not be created ({}). Create it manually: ln -s {} {}",
-                configured.display(),
-                e,
-                actual.display(),
-                configured.display()
-            )
-        })?;
+        ensure_symlink_target(&configured, &actual, Some(&managed_root))?;
     }
     Ok(())
 }
@@ -2795,6 +2880,8 @@ async fn start_service_unlocked(
                     })?
             };
             let mut c = Command::new(php_bin);
+            #[cfg(unix)]
+            c.process_group(0);
             c.env("PHP_CLI_SERVER_WORKERS", "4")
                 .args([
                     "-d",
@@ -3001,6 +3088,13 @@ async fn start_service_unlocked(
                         .to_string()
                 })?;
 
+            // Run before every start (not just initdb) so upgraded/removed patch versions or
+            // deleted prefix links are repaired automatically.
+            let bin_for_links = bin.clone();
+            tokio::task::spawn_blocking(move || ensure_pg_prefix_links(&bin_for_links))
+                .await
+                .map_err(|e| format!("PostgreSQL prefix link task failed: {}", e))??;
+
             let pg_version_file = data_dir.join("PG_VERSION");
             if !pg_version_file.is_file() {
                 // Clean any partial files from an aborted earlier startup before running initdb
@@ -3029,7 +3123,6 @@ async fn start_service_unlocked(
                     })?;
 
                 let data_clone = data_dir.clone();
-                ensure_pg_prefix_links(&bin)?;
                 #[cfg(target_os = "linux")]
                 let install_clone = managed_install.clone();
                 let out = tokio::task::spawn_blocking(move || {
@@ -3092,11 +3185,14 @@ async fn start_service_unlocked(
                         local.name = format!("Local PostgreSQL ({})", port);
                         changed = true;
                     }
-                } else if !c.db_servers.iter().any(|s| {
-                    s.engine == "postgresql"
-                        && (s.host == "127.0.0.1" || s.host == "localhost")
-                        && s.port == port
-                }) {
+                } else if !c.auto_profiles_seeded.iter().any(|e| e == "postgresql")
+                    && !c.db_servers.iter().any(|s| {
+                        s.engine == "postgresql"
+                            && (s.host == "127.0.0.1" || s.host == "localhost")
+                            && s.port == port
+                    })
+                {
+                    c.auto_profiles_seeded.push("postgresql".to_string());
                     c.db_servers.push(DbServerProfile {
                         id: "local-postgresql".to_string(),
                         name: format!("Local PostgreSQL ({})", port),
@@ -3460,9 +3556,16 @@ async fn stop_service_unlocked(sup: &SharedSupervisor, service_id: &str) -> Resu
                 } else {
                     "-TERM"
                 };
+                // phpMyAdmin runs with PHP_CLI_SERVER_WORKERS in its own process group (process_group(0)),
+                // so signal -pid to stop all forked workers along with the master process.
+                let target = if service_id == "phpmyadmin" {
+                    format!("-{}", pid)
+                } else {
+                    pid.to_string()
+                };
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = std::process::Command::new("kill")
-                        .args([sig, &pid.to_string()])
+                        .args([sig, &target])
                         .status();
                 })
                 .await;
@@ -3481,6 +3584,18 @@ async fn stop_service_unlocked(sup: &SharedSupervisor, service_id: &str) -> Resu
         let mode_msg = match graceful {
             Ok(_) => format!("Stopped {} gracefully.", service_id),
             Err(_) => {
+                #[cfg(unix)]
+                if service_id == "phpmyadmin" {
+                    if let Some(pid) = proc_info.pid {
+                        let pgid = format!("-{}", pid);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = std::process::Command::new("kill")
+                                .args(["-KILL", &pgid])
+                                .status();
+                        })
+                        .await;
+                    }
+                }
                 #[cfg(target_os = "windows")]
                 if let Some(pid) = proc_info.pid {
                     let _ = tokio::task::spawn_blocking(move || {
@@ -3509,22 +3624,42 @@ async fn stop_service_unlocked(sup: &SharedSupervisor, service_id: &str) -> Resu
             .get(service_id)
             .copied()
             .unwrap_or(meta.default_port);
-        // Prefer the exact PID listening on this service's configured port to avoid killing unrelated instances
-        let ext_pid = find_pid_listening_on_port(port)
-            .or_else(|| find_external_service_pid(service_id, port))
-            .filter(|&p| p > 0);
-        if let Some(ext_pid) = ext_pid {
+        // Stop every PID listening on this service's configured port (e.g. forked PHP_CLI_SERVER_WORKERS
+        // that share the listening socket), falling back directly to Workbench-owned process lookup.
+        let mut ext_pids = find_pids_listening_on_port(port);
+        if ext_pids.is_empty() {
+            if let Some(pid) =
+                find_managed_pid_by_process_names(service_process_names(service_id))
+                    .filter(|&p| p > 0)
+            {
+                ext_pids.push(pid);
+            }
+        }
+        if !ext_pids.is_empty() {
+            let pid_label = ext_pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             #[cfg(unix)]
             {
+                // PostgreSQL uses SIGINT for fast shutdown; SIGTERM waits indefinitely for open connections.
+                let sig = if service_id == "postgresql" {
+                    "-INT"
+                } else {
+                    "-TERM"
+                };
+                let pid_args: Vec<String> = ext_pids.iter().map(|p| p.to_string()).collect();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &ext_pid.to_string()])
-                        .status();
+                    let mut cmd = std::process::Command::new("kill");
+                    cmd.arg(sig).args(&pid_args);
+                    let _ = cmd.status();
                 })
                 .await;
             }
             #[cfg(target_os = "windows")]
             {
+                let ext_pid = ext_pids[0];
                 let sid = service_id.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
                     attempt_windows_graceful_stop(&sid, port, Some(ext_pid))
@@ -3548,7 +3683,7 @@ async fn stop_service_unlocked(sup: &SharedSupervisor, service_id: &str) -> Resu
                 service_id,
                 format!(
                     "Sent graceful shutdown signal to external {} process (PID {}).",
-                    meta.name, ext_pid
+                    meta.name, pid_label
                 ),
             );
         }
@@ -6037,5 +6172,81 @@ load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"
         assert_eq!(stale.port, Some(port));
         assert!(stale.upstream_addr.is_none());
         assert!(live_after.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_process_matching_ignores_unrelated_daemons() {
+        let home = "/Users/dev/.workbench";
+        // Realistic `ps -o pid=,args=` output with leading spaces and multi-space padding
+        assert_eq!(
+            match_managed_process_line(
+                "  7536 /opt/homebrew/bin/postgres -D /tmp/leadly -p 54329",
+                &["postgres", "postmaster"],
+                home
+            ),
+            None
+        );
+        assert_eq!(
+            match_managed_process_line(
+                " 99488   /Users/dev/.workbench/runtimes/services/postgresql/18.7/bin/postgres -D /Users/dev/.workbench/data/postgresql/18 -p 5432",
+                &["postgres", "postmaster"],
+                home
+            ),
+            Some(99488)
+        );
+        assert_eq!(
+            match_managed_process_line(
+                "1234 redis-server 127.0.0.1:6379",
+                &["redis-server"],
+                home
+            ),
+            None
+        );
+        // Managed home path containing spaces
+        let spaced_home = "/Users/Jane Doe/.workbench";
+        assert_eq!(
+            match_managed_process_line(
+                "  4210 /Users/Jane Doe/.workbench/runtimes/services/redis/8.12.2/bin/redis-server /Users/Jane Doe/.workbench/data/redis/redis.conf",
+                &["redis-server"],
+                spaced_home
+            ),
+            Some(4210)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_symlink_target_replaces_dangling_and_keeps_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed_root = dir.path().join("managed");
+        let target_missing = managed_root.join("18.6");
+        let target_old_managed = managed_root.join("18.7");
+        let target_new_managed = managed_root.join("18.8");
+        let external_target = dir.path().join("homebrew-pg");
+        let link = dir.path().join("postgresql@18");
+        fs::create_dir_all(&target_old_managed).unwrap();
+        fs::create_dir_all(&target_new_managed).unwrap();
+        fs::create_dir_all(&external_target).unwrap();
+
+        // Dangling symlink gets replaced
+        std::os::unix::fs::symlink(&target_missing, &link).unwrap();
+        assert!(ensure_symlink_target(&link, &target_new_managed, Some(&managed_root)).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), target_new_managed);
+
+        // Same valid target is a no-op
+        assert!(!ensure_symlink_target(&link, &target_new_managed, Some(&managed_root)).unwrap());
+
+        // Valid symlink pointing to another managed version gets retargeted
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target_old_managed, &link).unwrap();
+        assert!(ensure_symlink_target(&link, &target_new_managed, Some(&managed_root)).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), target_new_managed);
+
+        // Valid external symlink outside managed_root is kept untouched
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&external_target, &link).unwrap();
+        assert!(!ensure_symlink_target(&link, &target_new_managed, Some(&managed_root)).unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), external_target);
     }
 }
