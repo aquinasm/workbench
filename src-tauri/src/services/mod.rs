@@ -3052,6 +3052,7 @@ async fn start_service_unlocked(
                             init_cmd.env("LD_LIBRARY_PATH", next);
                         }
                     }
+                    init_cmd.env("LC_ALL", "C");
                     init_cmd
                         .arg("-D")
                         .arg(&data_clone)
@@ -3115,6 +3116,8 @@ async fn start_service_unlocked(
             if let Some(ref dir) = managed_install {
                 apply_managed_linux_ld_path(&mut c, dir);
             }
+            // GUI-launched apps have no locale env; macOS postmaster then aborts ("became multithreaded").
+            c.env("LC_ALL", "C");
             c.arg("-D")
                 .arg(&data_dir)
                 .args(["-p", &port.to_string(), "-h", "127.0.0.1"]);
