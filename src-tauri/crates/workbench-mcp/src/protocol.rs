@@ -410,7 +410,7 @@ pub fn tools_list() -> Value {
             },
             {
                 "name": "runtimes_list",
-                "description": "List installed and available PHP, Node.js, Composer, Flutter, and Git runtimes with default status.",
+                "description": "List installed and available PHP, Node.js, pnpm, Composer, Flutter, and Git runtimes with default status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -433,7 +433,7 @@ pub fn tools_list() -> Value {
             },
             {
                 "name": "project_pin_set",
-                "description": "Pin or unpin a runtime tool version (e.g. php, node, composer, flutter) in a project's .workbench.toml. Pass null/omit version to unpin.",
+                "description": "Pin or unpin a runtime tool version (e.g. php, node, pnpm, composer, flutter) in a project's .workbench.toml. Pass null/omit version to unpin.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -583,7 +583,7 @@ pub fn resources_list() -> Value {
             {
                 "uri": "workbench://runtimes",
                 "name": "Runtimes",
-                "description": "Installed and available PHP, Node.js, Composer, Flutter, and Git runtimes",
+                "description": "Installed and available PHP, Node.js, pnpm, Composer, Flutter, and Git runtimes",
                 "mimeType": "application/json"
             }
         ]
@@ -732,7 +732,7 @@ pub fn handle_message(msg: &Value) -> Option<Value> {
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION
                     },
-                    "instructions": "Control and inspect Workbench local dev environment: services (Caddy, Apache, MariaDB, PostgreSQL, Redis, phpMyAdmin), .test domains, Cloudflare shares, PHP/Node/Composer/Flutter/Git runtimes, project pins, workspace scans, and database schemas/tables."
+                    "instructions": "Control and inspect Workbench local dev environment: services (Caddy, Apache, MariaDB, PostgreSQL, Redis, phpMyAdmin), .test domains, Cloudflare shares, PHP/Node/pnpm/Composer/Flutter/Git runtimes, project pins, workspace scans, and database schemas/tables."
                 }),
             ))
         }

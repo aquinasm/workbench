@@ -102,7 +102,7 @@ fn load_manifest() -> RuntimesManifestFile {
 
 pub fn validate_runtime_tool(tool: &str) -> Result<(), String> {
     match tool {
-        "php" | "composer" | "node" | "flutter" | "git" => Ok(()),
+        "php" | "composer" | "node" | "pnpm" | "flutter" | "git" => Ok(()),
         _ => Err(format!("Unsupported runtime tool: {}", tool)),
     }
 }
@@ -287,7 +287,7 @@ pub fn list_runtime_catalog() -> Result<Vec<RuntimeVersionEntry>, String> {
 
     // Also include any manually-placed or older managed versions found on disk not in the manifest
     let runtimes_root = workbench_home().join("runtimes");
-    for tool in ["php", "composer", "node", "flutter", "git"] {
+    for tool in ["php", "composer", "node", "pnpm", "flutter", "git"] {
         let tool_dir = runtimes_root.join(tool);
         if let Ok(entries) = fs::read_dir(&tool_dir) {
             for entry in entries.flatten() {
@@ -422,14 +422,96 @@ fn extract_tar<R: std::io::Read>(
         let Some(rel) = sanitize_archive_rel_path(&raw_path, strip_components) else {
             continue;
         };
-        if entry_type.is_symlink() || entry_type.is_hard_link() {
+        if entry_type.is_hard_link() {
             let link_name = entry
                 .link_name()
                 .map_err(|e| format!("Invalid tar link target: {}", e))?;
             let Some(target) = link_name else {
                 continue;
             };
-            if !link_target_stays_within_dest(&target, &rel, entry_type.is_hard_link()) {
+            let Some(target_rel) = sanitize_archive_rel_path(&target, strip_components) else {
+                return Err(format!(
+                    "Blocked unsafe tar hard link escaping archive root: {} -> {}",
+                    rel.display(),
+                    target.display()
+                ));
+            };
+            if target_rel == rel {
+                continue;
+            }
+            if has_symlink_ancestor(dest, &target_rel) {
+                return Err(format!(
+                    "Blocked tar hard link through symlinked source directory: {} -> {}",
+                    rel.display(),
+                    target.display()
+                ));
+            }
+            if let Some(parent_rel) = rel.parent() {
+                if has_symlink_ancestor(dest, parent_rel) {
+                    return Err(format!(
+                        "Blocked tar extraction through symlinked parent directory: {}",
+                        rel.display()
+                    ));
+                }
+            }
+            let link_src = dest.join(&target_rel);
+            let src_meta = fs::symlink_metadata(&link_src).map_err(|e| {
+                format!(
+                    "Failed resolving tar hard link source {} for {}: {}",
+                    link_src.display(),
+                    rel.display(),
+                    e
+                )
+            })?;
+            if src_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Blocked tar hard link targeting symlink: {} -> {}",
+                    rel.display(),
+                    target.display()
+                ));
+            }
+            let canonical_dest = fs::canonicalize(dest)
+                .map_err(|e| format!("Failed canonicalizing extract dir {}: {}", dest.display(), e))?;
+            let canonical_src = fs::canonicalize(&link_src).map_err(|e| {
+                format!(
+                    "Failed canonicalizing tar hard link source {}: {}",
+                    link_src.display(),
+                    e
+                )
+            })?;
+            if !canonical_src.starts_with(&canonical_dest) {
+                return Err(format!(
+                    "Blocked unsafe tar hard link escaping archive root: {} -> {}",
+                    rel.display(),
+                    target.display()
+                ));
+            }
+            let out_path = dest.join(&rel);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+            }
+            let _ = fs::remove_file(&out_path);
+            if fs::hard_link(&link_src, &out_path).is_err() {
+                fs::copy(&link_src, &out_path).map_err(|e| {
+                    format!(
+                        "Failed materializing tar hard link {} -> {}: {}",
+                        out_path.display(),
+                        link_src.display(),
+                        e
+                    )
+                })?;
+            }
+            continue;
+        }
+        if entry_type.is_symlink() {
+            let link_name = entry
+                .link_name()
+                .map_err(|e| format!("Invalid tar link target: {}", e))?;
+            let Some(target) = link_name else {
+                continue;
+            };
+            if !link_target_stays_within_dest(&target, &rel, false) {
                 return Err(format!(
                     "Blocked unsafe tar link escaping archive root: {} -> {}",
                     rel.display(),
@@ -582,6 +664,8 @@ fn ensure_executable_bins(dir: &Path) {
         dir.join("bin/node"),
         dir.join("bin/npm"),
         dir.join("bin/npx"),
+        dir.join("pnpm"),
+        dir.join("bin/pnpm"),
         dir.join("bin/flutter"),
         dir.join("bin/dart"),
         dir.join("bin/git"),
@@ -1241,7 +1325,8 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
     sync_mcp_binary(&sdir);
 
     let shim_names = [
-        "php", "composer", "node", "npm", "npx", "corepack", "flutter", "dart", "git",
+        "php", "composer", "node", "npm", "npx", "corepack", "pnpm", "pnpx", "flutter", "dart",
+        "git",
     ];
     let mut created = Vec::new();
 
@@ -1297,6 +1382,7 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
             "php" => "php",
             "composer" => "composer",
             "node" | "npm" | "npx" | "corepack" => "node",
+            "pnpm" | "pnpx" => "pnpm",
             "flutter" | "dart" => "flutter",
             "git" => "git",
             _ => continue,
@@ -1340,8 +1426,18 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         #[cfg(not(target_os = "windows"))]
         {
             let sq = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+            let is_pnpm_dlx = |bin: &Path| {
+                name == "pnpx"
+                    && bin
+                        .file_stem()
+                        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("pnpm"))
+            };
             let script = if let Some(ext_bin) = external_bin {
-                format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&ext_bin))
+                if is_pnpm_dlx(&ext_bin) {
+                    format!("#!/usr/bin/env sh\nexec {} dlx \"$@\"\n", sq(&ext_bin))
+                } else {
+                    format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&ext_bin))
+                }
             } else if name == "composer" {
                 let phar = base.join("composer.phar");
                 format!(
@@ -1350,7 +1446,15 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                     sq(&phar)
                 )
             } else {
-                let bin = if base.join("bin").join(name).is_file() {
+                let bin = if matches!(name, "pnpm" | "pnpx") {
+                    if base.join("pnpm").is_file() {
+                        base.join("pnpm")
+                    } else if base.join("bin/pnpm").is_file() {
+                        base.join("bin/pnpm")
+                    } else {
+                        base.join("pnpm")
+                    }
+                } else if base.join("bin").join(name).is_file() {
                     base.join("bin").join(name)
                 } else {
                     base.join(name)
@@ -1378,6 +1482,8 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                         ));
                     }
                     format!("#!/usr/bin/env sh\n{}exec {} \"$@\"\n", env_prefix, sq(&bin))
+                } else if is_pnpm_dlx(&bin) {
+                    format!("#!/usr/bin/env sh\nexec {} dlx \"$@\"\n", sq(&bin))
                 } else {
                     format!("#!/usr/bin/env sh\nexec {} \"$@\"\n", sq(&bin))
                 }
@@ -1388,8 +1494,18 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
         }
         #[cfg(target_os = "windows")]
         {
+            let is_pnpm_dlx = |bin: &Path| {
+                name == "pnpx"
+                    && bin
+                        .file_stem()
+                        .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("pnpm"))
+            };
             let script = if let Some(ext_bin) = external_bin {
-                format!("@echo off\r\ncall \"{}\" %*\r\n", ext_bin.display())
+                if is_pnpm_dlx(&ext_bin) {
+                    format!("@echo off\r\ncall \"{}\" dlx %*\r\n", ext_bin.display())
+                } else {
+                    format!("@echo off\r\ncall \"{}\" %*\r\n", ext_bin.display())
+                }
             } else if name == "composer" {
                 let phar = base.join("composer.phar");
                 format!("@echo off\r\ncall \"{}\\php.cmd\" \"{}\" %*\r\n", sdir.display(), phar.display())
@@ -1398,6 +1514,12 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                     "npm" | "npx" | "corepack" => vec![
                         base.join(format!("{}.cmd", name)),
                         base.join("bin").join(format!("{}.cmd", name)),
+                    ],
+                    "pnpm" | "pnpx" => vec![
+                        base.join("pnpm.exe"),
+                        base.join("bin").join("pnpm.exe"),
+                        base.join("pnpm.cmd"),
+                        base.join("bin").join("pnpm.cmd"),
                     ],
                     "flutter" | "dart" => vec![
                         base.join("bin").join(format!("{}.bat", name)),
@@ -1414,10 +1536,11 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                         base.join("bin").join(format!("{}.exe", name)),
                     ],
                 };
+                let fallback_stem = if name == "pnpx" { "pnpm" } else { name };
                 let bin = candidates
                     .into_iter()
                     .find(|p| p.is_file())
-                    .unwrap_or_else(|| base.join(format!("{}.exe", name)));
+                    .unwrap_or_else(|| base.join(format!("{}.exe", fallback_stem)));
                 if name == "php" {
                     format!(
                         "@echo off\r\nsetlocal\r\nset \"PHPRC={}\"\r\nset \"PATH={};%PATH%\"\r\ncall \"{}\" %*\r\n",
@@ -1442,6 +1565,8 @@ pub fn sync_shims() -> Result<ShimSyncReport, String> {
                             bin.display()
                         )
                     }
+                } else if is_pnpm_dlx(&bin) {
+                    format!("@echo off\r\ncall \"{}\" dlx %*\r\n", bin.display())
                 } else {
                     format!("@echo off\r\ncall \"{}\" %*\r\n", bin.display())
                 }
@@ -1886,6 +2011,7 @@ mod tests {
     fn validates_runtime_tool_and_version() {
         assert!(validate_runtime_tool("php").is_ok());
         assert!(validate_runtime_tool("node").is_ok());
+        assert!(validate_runtime_tool("pnpm").is_ok());
         assert!(validate_runtime_tool("git").is_ok());
         assert!(validate_runtime_tool("ruby").is_err());
 
@@ -2039,5 +2165,56 @@ mod tests {
         } else {
             assert_eq!(filename, "rustup-init");
         }
+    }
+
+    #[test]
+    fn extract_tar_resolves_hard_links_inside_dest_and_blocks_escapes() {
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("extracted");
+        fs::create_dir_all(&dest).unwrap();
+
+        // Build a tar archive with a stripped top-level folder and an in-archive hard link
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let payload = b"MIT License";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "pkg/dist/a/LICENSE", &payload[..])
+                .unwrap();
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Link);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o644);
+            builder
+                .append_link(&mut link_hdr, "pkg/dist/b/LICENSE", "pkg/dist/a/LICENSE")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        extract_tar(&tar_bytes[..], &dest, 1).unwrap();
+        assert_eq!(fs::read(dest.join("dist/a/LICENSE")).unwrap(), b"MIT License");
+        assert_eq!(fs::read(dest.join("dist/b/LICENSE")).unwrap(), b"MIT License");
+
+        // Escaping hard link must be rejected
+        let mut evil_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut evil_bytes);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Link);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o644);
+            builder
+                .append_link(&mut link_hdr, "dist/escape", "../outside-secret")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let evil_dest = tmp.path().join("evil-extracted");
+        fs::create_dir_all(&evil_dest).unwrap();
+        let err = extract_tar(&evil_bytes[..], &evil_dest, 0).unwrap_err();
+        assert!(err.contains("Blocked unsafe tar hard link"));
     }
 }

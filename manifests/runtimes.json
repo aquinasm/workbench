@@ -224,6 +224,90 @@
       }
     },
     {
+      "tool": "pnpm",
+      "version": "12.31.0",
+      "label": "pnpm 12 (Latest)",
+      "channel": "stable",
+      "size_hint_mb": 26,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v12.31.0/pnpm-darwin-arm64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 0,
+          "sha256": "c8163d4856716a7bd40c0048901d6203e139da62bc113339182fdfdeed9270f9"
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v12.31.0/pnpm-linux-x64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 0,
+          "sha256": "d944b01e5fd762fef32b70e8ffcfbf52ff59d3c4d68f3c0b0122a4d24ca07c6a"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v12.31.0/pnpm-win32-x64.zip",
+          "format": "zip",
+          "strip_components": 0,
+          "sha256": "2ea653d3624705a915eb0e3b142909c54fd0fd49ab0398e3e5fff78f464bff31"
+        }
+      }
+    },
+    {
+      "tool": "pnpm",
+      "version": "11.29.2",
+      "label": "pnpm 11",
+      "channel": "maintenance",
+      "size_hint_mb": 48,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v11.29.2/pnpm-darwin-arm64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 0,
+          "sha256": "2be72d9cd65e0e1a6f13996d1e93bddd6098cf37e9dc83a00d3ce26d2068ff46"
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v11.29.2/pnpm-linux-x64.tar.gz",
+          "format": "tar.gz",
+          "strip_components": 0,
+          "sha256": "43efa929aa4ca712c59212df67ef74521986f4f3ce09f48f7e691d371b9be852"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v11.29.2/pnpm-win32-x64.zip",
+          "format": "zip",
+          "strip_components": 0,
+          "sha256": "22f12caac26e3db45c1c8afd9ba9e1da0e9215a0129bd67a14b90662525ffbc7"
+        }
+      }
+    },
+    {
+      "tool": "pnpm",
+      "version": "10.34.11",
+      "label": "pnpm 10",
+      "channel": "maintenance",
+      "size_hint_mb": 87,
+      "targets": {
+        "macos-aarch64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v10.34.11/pnpm-macos-arm64",
+          "format": "raw",
+          "filename": "pnpm",
+          "strip_components": 0,
+          "sha256": "a4dea80c92d3cfba7ce08257b180494c8981a1ceffc3e1283ff4bd0ca0961106"
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v10.34.11/pnpm-linuxstatic-x64",
+          "format": "raw",
+          "filename": "pnpm",
+          "strip_components": 0,
+          "sha256": "afec3848ddcf8b5741709fd9bb1643b050c8f87facb7f2221459edcb920ba218"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/pnpm/pnpm/releases/download/v10.34.11/pnpm-win-x64.exe",
+          "format": "raw",
+          "filename": "pnpm.exe",
+          "strip_components": 0,
+          "sha256": "93a1a4085249e28d7fb36adcd4570f8fa7d155824f5ab6fa68402d52423bbd19"
+        }
+      }
+    },
+    {
       "tool": "flutter",
       "version": "3.50.1",
       "label": "Flutter 3.50 (Stable)",

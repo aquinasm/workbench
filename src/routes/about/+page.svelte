@@ -120,7 +120,7 @@
 			<p>
 				Workbench is a fast, native desktop local development environment built for managing your
 				projects, databases, local services, and language runtimes from one place. It handles
-				per-project runtime shims (PHP, Node, Composer, Flutter, and Rust), local
+				per-project runtime shims (PHP, Node, pnpm, Composer, Flutter, and Rust), local
 				<code class="font-mono text-xs">.test</code> domains with automatic HTTPS via Caddy,
 				MariaDB/MySQL database administration and backups, and workspace maintenance without getting
 				in your way.

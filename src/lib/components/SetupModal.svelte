@@ -374,7 +374,7 @@
 							PATH Shims
 						</div>
 						<p class="text-[11px] leading-snug" style="color: var(--text-muted);">
-							Auto-switch PHP, Node, Composer & Flutter versions per project folder.
+							Auto-switch PHP, Node, pnpm, Composer & Flutter versions per project folder.
 						</p>
 					</div>
 					<div class="rounded-xl p-3 space-y-1" style="background-color: var(--bg-app);">
@@ -447,7 +447,7 @@
 							Shell Integration & PATH Shims ({osMeta.name})
 						</h3>
 						<p class="mt-1 text-xs leading-relaxed" style="color: var(--text-secondary);">
-							Workbench prepends its shims folder to your <code class="font-mono">{osMeta.shellLabel}</code> PATH so running <code class="font-mono">php</code>, <code class="font-mono">node</code>, <code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, or <code class="font-mono">git</code> automatically resolves your configured version.
+							Workbench prepends its shims folder to your <code class="font-mono">{osMeta.shellLabel}</code> PATH so running <code class="font-mono">php</code>, <code class="font-mono">node</code>, <code class="font-mono">pnpm</code>, <code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, or <code class="font-mono">git</code> automatically resolves your configured version.
 						</p>
 					</div>
 					<span

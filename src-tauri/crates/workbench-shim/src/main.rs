@@ -70,17 +70,14 @@ fn is_self_or_shim(candidate: &Path, shims_dir: &Path, self_exe: Option<&Path>) 
             .unwrap_or(false)
 }
 
-fn resolve_external_binary(
-    wb_home: &Path,
+fn resolve_external_path_entry(
+    primary_str: &str,
     tool: &str,
-    requested: &str,
     bin_name: &str,
     shims_dir: &Path,
     self_exe: Option<&Path>,
 ) -> Option<PathBuf> {
-    let cfg = load_global_config(wb_home);
-    let key = format!("{}:{}", tool, requested);
-    let primary = PathBuf::from(cfg.external_paths.get(&key)?);
+    let primary = PathBuf::from(primary_str);
     if !primary.is_file() {
         return None;
     }
@@ -112,6 +109,169 @@ fn resolve_external_binary(
     }
 }
 
+fn resolve_external_binary(
+    wb_home: &Path,
+    tool: &str,
+    requested: &str,
+    bin_name: &str,
+    shims_dir: &Path,
+    self_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let cfg = load_global_config(wb_home);
+    let key = format!("{}:{}", tool, requested);
+    resolve_external_path_entry(cfg.external_paths.get(&key)?, tool, bin_name, shims_dir, self_exe)
+}
+
+fn extract_external_versions(cfg: &GlobalWorkbenchToml, tool: &str) -> Vec<(String, String)> {
+    let prefix = format!("{}:ext-", tool);
+    let mut entries: Vec<(String, String)> = cfg
+        .external_paths
+        .keys()
+        .filter_map(|k| {
+            let ver = k.strip_prefix(&prefix)?;
+            if ver.is_empty() {
+                None
+            } else {
+                Some((format!("ext-{}", ver), ver.to_string()))
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| compare_versions(&b.1, &a.1));
+    entries
+}
+
+fn resolve_external_for_request(
+    wb_home: &Path,
+    tool: &str,
+    requested: Option<&str>,
+    bin_name: &str,
+    shims_dir: &Path,
+    self_exe: Option<&Path>,
+    exact_or_prefix_only: bool,
+) -> Option<PathBuf> {
+    let cfg = load_global_config(wb_home);
+    let resolve_key = |ext_ver: &str| {
+        let key = format!("{}:{}", tool, ext_ver);
+        resolve_external_path_entry(
+            cfg.external_paths.get(&key)?,
+            tool,
+            bin_name,
+            shims_dir,
+            self_exe,
+        )
+    };
+
+    if let Some(req) = requested {
+        if req.starts_with("ext-") {
+            return resolve_key(req);
+        }
+        let candidates = extract_external_versions(&cfg, tool);
+        // 1. Exact semver match (e.g. "12.31.0" -> "ext-12.31.0")
+        if let Some((ext_ver, _)) = candidates.iter().find(|(_, semver)| semver == req) {
+            if let Some(p) = resolve_key(ext_ver) {
+                return Some(p);
+            }
+        }
+        // 2. Prefix match (e.g. "12" -> "ext-12.31.0")
+        let prefix_dot = format!("{}.", req);
+        for (ext_ver, _) in candidates.iter().filter(|(_, s)| s.starts_with(&prefix_dot)) {
+            if let Some(p) = resolve_key(ext_ver) {
+                return Some(p);
+            }
+        }
+        if exact_or_prefix_only {
+            return None;
+        }
+        // 3. Compatible major.minor / major fallback
+        if req.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            let numeric_parts: Vec<&str> = req
+                .split('.')
+                .map(|p| {
+                    let len = p.chars().take_while(|c| c.is_ascii_digit()).count();
+                    &p[..len]
+                })
+                .take_while(|p| !p.is_empty())
+                .collect();
+            if numeric_parts.len() >= 2 {
+                let minor_prefix = format!("{}.{}.", numeric_parts[0], numeric_parts[1]);
+                for (ext_ver, _) in candidates.iter().filter(|(_, s)| s.starts_with(&minor_prefix)) {
+                    if let Some(p) = resolve_key(ext_ver) {
+                        return Some(p);
+                    }
+                }
+            }
+            if let Some(major) = numeric_parts.first() {
+                let major_prefix = format!("{}.", major);
+                for (ext_ver, _) in candidates.iter().filter(|(_, s)| s.starts_with(&major_prefix)) {
+                    if let Some(p) = resolve_key(ext_ver) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    } else if exact_or_prefix_only {
+        return None;
+    }
+
+    // 4. Configured external default
+    if let Some(def) = cfg.defaults.get(tool).filter(|d| d.starts_with("ext-")) {
+        if let Some(p) = resolve_key(def) {
+            return Some(p);
+        }
+    }
+
+    // 5. Highest valid external version for this tool
+    for (ext_ver, _) in extract_external_versions(&cfg, tool) {
+        if let Some(p) = resolve_key(&ext_ver) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn has_exact_or_prefix_managed(wb_home: &Path, tool: &str, requested: &str) -> bool {
+    let tool_dir = wb_home.join("runtimes").join(tool);
+    let Ok(entries) = fs::read_dir(&tool_dir) else {
+        return false;
+    };
+    let prefix_dot = format!("{}.", requested);
+    entries.flatten().any(|e| {
+        if !e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            return false;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        !name.starts_with('.') && (name == requested || name.starts_with(&prefix_dot))
+    })
+}
+
+fn apply_path_for_exec(
+    cmd: &mut Command,
+    mut extra_path_dirs: Vec<PathBuf>,
+    tool: &str,
+    shims_dir: &Path,
+) {
+    let existing_path_os = env::var_os("PATH");
+    if tool == "pnpm" && shims_dir.is_dir() {
+        let already_in_path = existing_path_os
+            .as_deref()
+            .map(|pv| env::split_paths(pv).any(|d| is_same_path(&d, shims_dir)))
+            .unwrap_or(false);
+        if !already_in_path && !extra_path_dirs.iter().any(|d| is_same_path(d, shims_dir)) {
+            extra_path_dirs.push(shims_dir.to_path_buf());
+        }
+    }
+    if extra_path_dirs.is_empty() {
+        return;
+    }
+    let mut all_dirs = extra_path_dirs;
+    if let Some(existing) = existing_path_os {
+        all_dirs.extend(env::split_paths(&existing));
+    }
+    if let Ok(joined) = env::join_paths(all_dirs) {
+        cmd.env("PATH", joined);
+    }
+}
+
 fn workbench_home() -> PathBuf {
     if let Ok(custom) = env::var("WORKBENCH_HOME") {
         if !custom.trim().is_empty() {
@@ -135,10 +295,38 @@ fn tool_for_binary(bin_name: &str) -> &'static str {
         "php" | "php-fpm" | "php-cgi" => "php",
         "composer" => "composer",
         "node" | "npm" | "npx" | "corepack" => "node",
+        "pnpm" | "pnpx" => "pnpm",
         "flutter" | "dart" => "flutter",
         "git" => "git",
         _ => "unknown",
     }
+}
+
+fn is_pnpm_dlx(invoked: &str, bin: &Path) -> bool {
+    invoked == "pnpx"
+        && bin
+            .file_stem()
+            .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("pnpm"))
+}
+
+fn read_package_manager_version(path: &Path, manager: &str) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let pm = val.get("packageManager")?.as_str()?.trim();
+    let prefix = format!("{}@", manager);
+    let rest = pm.strip_prefix(&prefix)?;
+    let without_hash = rest.split('+').next()?.trim();
+    let cleaned = without_hash.trim_start_matches(['v', 'V', '^', '~', '=']);
+    if cleaned.is_empty() || !cleaned.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
 }
 
 /// Walks up from `start_dir` checking `.workbench.toml` and ecosystem version files.
@@ -165,6 +353,7 @@ pub fn resolve_requested_version(start_dir: &Path, tool: &str, wb_home: &Path) -
             "php" => read_first_line(&dir.join(".php-version")),
             "node" => read_first_line(&dir.join(".nvmrc"))
                 .or_else(|| read_first_line(&dir.join(".node-version"))),
+            "pnpm" => read_package_manager_version(&dir.join("package.json"), "pnpm"),
             "flutter" => read_fvmrc(&dir.join(".fvmrc")),
             _ => None,
         };
@@ -244,6 +433,29 @@ pub fn match_installed_version(
         if let Some(prefixed) = versions.iter().find(|v| v.starts_with(&prefix_dot)) {
             return Some(prefixed.clone());
         }
+        // Compatible major.minor / major fallback (e.g. packageManager "pnpm@10.28.0" -> "10.34.11")
+        if req.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            let numeric_parts: Vec<&str> = req
+                .split('.')
+                .map(|p| {
+                    let len = p.chars().take_while(|c| c.is_ascii_digit()).count();
+                    &p[..len]
+                })
+                .take_while(|p| !p.is_empty())
+                .collect();
+            if numeric_parts.len() >= 2 {
+                let minor_prefix = format!("{}.{}.", numeric_parts[0], numeric_parts[1]);
+                if let Some(m) = versions.iter().find(|v| v.starts_with(&minor_prefix)) {
+                    return Some(m.clone());
+                }
+            }
+            if let Some(major) = numeric_parts.first() {
+                let major_prefix = format!("{}.", major);
+                if let Some(m) = versions.iter().find(|v| v.starts_with(&major_prefix)) {
+                    return Some(m.clone());
+                }
+            }
+        }
     }
 
     versions.into_iter().next()
@@ -273,6 +485,12 @@ fn resolve_binary_path(wb_home: &Path, tool: &str, version: &str, bin_name: &str
         "npm" => vec![base.join("npm.cmd"), base.join("bin/npm.cmd")],
         "npx" => vec![base.join("npx.cmd"), base.join("bin/npx.cmd")],
         "corepack" => vec![base.join("corepack.cmd"), base.join("bin/corepack.cmd")],
+        "pnpm" | "pnpx" => vec![
+            base.join("pnpm.exe"),
+            base.join("bin/pnpm.exe"),
+            base.join("pnpm.cmd"),
+            base.join("bin/pnpm.cmd"),
+        ],
         "flutter" => vec![base.join("bin/flutter.bat"), base.join("flutter/bin/flutter.bat")],
         "dart" => vec![base.join("bin/dart.bat"), base.join("flutter/bin/dart.bat")],
         "git" => vec![
@@ -287,6 +505,7 @@ fn resolve_binary_path(wb_home: &Path, tool: &str, version: &str, bin_name: &str
     #[cfg(not(target_os = "windows"))]
     let candidates: Vec<PathBuf> = match bin_name {
         "composer" => vec![base.join("composer.phar")],
+        "pnpm" | "pnpx" => vec![base.join("pnpm"), base.join("bin/pnpm")],
         "flutter" | "dart" => vec![
             base.join("bin").join(bin_name),
             base.join("flutter/bin").join(bin_name),
@@ -339,6 +558,24 @@ fn find_host_fallback_in_dirs(
             if candidate.is_file() && !is_self_or_shim(&candidate, shims_dir, self_exe) {
                 return Some(candidate);
             }
+        }
+    }
+    None
+}
+
+fn find_host_fallback_for_invoked(
+    invoked: &str,
+    path_dirs: &[PathBuf],
+    shims_dir: &Path,
+    self_exe: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
+    if let Some(bin) = find_host_fallback_in_dirs(invoked, path_dirs, shims_dir, self_exe) {
+        return Some((bin, false));
+    }
+    if invoked == "pnpx" {
+        if let Some(bin) = find_host_fallback_in_dirs("pnpm", path_dirs, shims_dir, self_exe) {
+            let use_dlx = is_pnpm_dlx(invoked, &bin);
+            return Some((bin, use_dlx));
         }
     }
     None
@@ -512,26 +749,52 @@ fn main() {
         }
     } else if tool != "unknown" {
         let req = resolve_requested_version(&cwd, tool, &wb_home);
-        if let Some(ref req_ver) = req {
-            if let Some(ext_bin) = resolve_external_binary(
-                &wb_home,
-                tool,
-                req_ver,
-                &invoked,
-                &shims_dir,
-                self_exe.as_deref(),
-            ) {
-                let mut cmd = Command::new(&ext_bin);
-                if let Some(bin_parent) = ext_bin.parent() {
-                    if let Ok(existing_path) = env::var("PATH") {
-                        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
-                        cmd.env("PATH", format!("{}{}{}", bin_parent.display(), sep, existing_path));
-                    }
+        let run_external = |ext_bin: PathBuf| -> ! {
+            let mut cmd = Command::new(&ext_bin);
+            let mut extra_path_dirs: Vec<PathBuf> = Vec::new();
+            if let Some(bin_parent) = ext_bin.parent() {
+                if !bin_parent.as_os_str().is_empty() {
+                    extra_path_dirs.push(bin_parent.to_path_buf());
                 }
-                cmd.args(passthrough_args);
-                exec_command(cmd, next_depth);
+            }
+            apply_path_for_exec(&mut cmd, extra_path_dirs, tool, &shims_dir);
+            if tool == "pnpm" && is_pnpm_dlx(&invoked, &ext_bin) {
+                cmd.arg("dlx");
+            }
+            cmd.args(passthrough_args);
+            exec_command(cmd, next_depth);
+        };
+
+        // 1. Explicit ext-* request
+        if let Some(ref req_ver) = req {
+            if req_ver.starts_with("ext-") {
+                if let Some(ext_bin) = resolve_external_binary(
+                    &wb_home,
+                    tool,
+                    req_ver,
+                    &invoked,
+                    &shims_dir,
+                    self_exe.as_deref(),
+                ) {
+                    run_external(ext_bin);
+                }
+            } else if !has_exact_or_prefix_managed(&wb_home, tool, req_ver) {
+                // 2. Exact/prefix external match beats incompatible managed fallback
+                if let Some(ext_bin) = resolve_external_for_request(
+                    &wb_home,
+                    tool,
+                    Some(req_ver),
+                    &invoked,
+                    &shims_dir,
+                    self_exe.as_deref(),
+                    true,
+                ) {
+                    run_external(ext_bin);
+                }
             }
         }
+
+        // 3. Managed installation
         if let Some(ver) = match_installed_version(&wb_home, tool, req.as_deref()) {
             if let Some(target_bin) = resolve_binary_path(&wb_home, tool, &ver, &invoked) {
                 let mut cmd = Command::new(&target_bin);
@@ -550,7 +813,9 @@ fn main() {
                 }
                 let mut extra_path_dirs: Vec<PathBuf> = Vec::new();
                 if let Some(bin_parent) = target_bin.parent() {
-                    extra_path_dirs.push(bin_parent.to_path_buf());
+                    if !bin_parent.as_os_str().is_empty() {
+                        extra_path_dirs.push(bin_parent.to_path_buf());
+                    }
                 }
                 if tool == "git" {
                     for sub in ["cmd", "mingw64/bin", "usr/bin", "bin"] {
@@ -560,28 +825,55 @@ fn main() {
                         }
                     }
                 }
-                if !extra_path_dirs.is_empty() {
-                    if let Ok(existing_path) = env::var("PATH") {
-                        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
-                        let prefix = extra_path_dirs
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(sep);
-                        cmd.env("PATH", format!("{}{}{}", prefix, sep, existing_path));
-                    }
+                apply_path_for_exec(&mut cmd, extra_path_dirs, tool, &shims_dir);
+                if tool == "pnpm" && is_pnpm_dlx(&invoked, &target_bin) {
+                    cmd.arg("dlx");
                 }
                 cmd.args(passthrough_args);
                 exec_command(cmd, next_depth);
             }
         }
+
+        // 4. Fallback external: default ext-* first, then compatible/highest ext-*
+        let cfg = load_global_config(&wb_home);
+        if let Some(def_ext) = cfg.defaults.get(tool).filter(|d| d.starts_with("ext-")) {
+            if let Some(ext_bin) = resolve_external_binary(
+                &wb_home,
+                tool,
+                def_ext,
+                &invoked,
+                &shims_dir,
+                self_exe.as_deref(),
+            ) {
+                run_external(ext_bin);
+            }
+        }
+        if let Some(ext_bin) = resolve_external_for_request(
+            &wb_home,
+            tool,
+            req.as_deref(),
+            &invoked,
+            &shims_dir,
+            self_exe.as_deref(),
+            false,
+        ) {
+            run_external(ext_bin);
+        }
     }
 
     // Fallback to host PATH binary if not yet installed in Workbench
-    if let Some(fallback) = find_host_fallback(&invoked, &shims_dir, self_exe.as_deref()) {
-        let mut cmd = Command::new(fallback);
-        cmd.args(passthrough_args);
-        exec_command(cmd, next_depth);
+    if let Some(path_var) = env::var_os("PATH") {
+        let path_dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
+        if let Some((fallback, use_dlx)) =
+            find_host_fallback_for_invoked(&invoked, &path_dirs, &shims_dir, self_exe.as_deref())
+        {
+            let mut cmd = Command::new(fallback);
+            if use_dlx {
+                cmd.arg("dlx");
+            }
+            cmd.args(passthrough_args);
+            exec_command(cmd, next_depth);
+        }
     }
 
     eprintln!(
@@ -715,5 +1007,136 @@ mod tests {
             Some(&self_bin),
         );
         assert_eq!(resolved.as_deref(), Some(real_bin.as_path()));
+    }
+
+    #[test]
+    fn resolves_pnpm_package_manager_and_major_fallback() {
+        let tmp = tempdir().unwrap();
+        let wb_home = tmp.path().join(".workbench");
+        let app = tmp.path().join("web");
+        fs::create_dir_all(&wb_home).unwrap();
+        fs::create_dir_all(&app).unwrap();
+
+        assert_eq!(tool_for_binary("pnpm"), "pnpm");
+        assert_eq!(tool_for_binary("pnpx"), "pnpm");
+        assert!(is_pnpm_dlx("pnpx", Path::new("/opt/pnpm")));
+        assert!(!is_pnpm_dlx("pnpx", Path::new("/opt/pnpx")));
+        assert!(!is_pnpm_dlx("pnpm", Path::new("/opt/pnpm")));
+
+        fs::write(
+            app.join("package.json"),
+            r#"{"packageManager": "pnpm@12.31.0+sha512.abcdef"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_requested_version(&app, "pnpm", &wb_home).as_deref(),
+            Some("12.31.0")
+        );
+
+        fs::write(app.join("package.json"), r#"{"packageManager": "pnpm@^11.29.2"}"#).unwrap();
+        assert_eq!(
+            resolve_requested_version(&app, "pnpm", &wb_home).as_deref(),
+            Some("11.29.2")
+        );
+
+        fs::write(app.join("package.json"), r#"{"packageManager": "yarn@4.5.0"}"#).unwrap();
+        assert_eq!(resolve_requested_version(&app, "pnpm", &wb_home), None);
+
+        // .workbench.toml overrides package.json packageManager
+        fs::write(app.join("package.json"), r#"{"packageManager": "pnpm@11.29.2"}"#).unwrap();
+        fs::write(app.join(".workbench.toml"), "[runtimes]\npnpm = \"10.34.11\"\n").unwrap();
+        assert_eq!(
+            resolve_requested_version(&app, "pnpm", &wb_home).as_deref(),
+            Some("10.34.11")
+        );
+
+        // Same-major fallback beats highest overall version
+        fs::create_dir_all(wb_home.join("runtimes/pnpm/10.34.11")).unwrap();
+        fs::create_dir_all(wb_home.join("runtimes/pnpm/12.31.0")).unwrap();
+        assert_eq!(
+            match_installed_version(&wb_home, "pnpm", Some("10.28.0")).as_deref(),
+            Some("10.34.11")
+        );
+    }
+
+    #[test]
+    fn resolves_external_pnpm_for_package_manager_and_pnpx_host_fallback() {
+        let tmp = tempdir().unwrap();
+        let wb_home = tmp.path().join(".workbench");
+        let shims = wb_home.join("shims");
+        let ext_dir = tmp.path().join("ext-pnpm");
+        let host_dir = tmp.path().join("host-bin");
+        fs::create_dir_all(&shims).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(wb_home.join("runtimes/pnpm/10.34.11")).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let pnpm_name = "pnpm.exe";
+        #[cfg(not(target_os = "windows"))]
+        let pnpm_name = "pnpm";
+
+        let ext_pnpm = ext_dir.join(pnpm_name);
+        let host_pnpm = host_dir.join(pnpm_name);
+        fs::write(&ext_pnpm, b"").unwrap();
+        fs::write(&host_pnpm, b"").unwrap();
+
+        let cfg = format!(
+            "[defaults]\npnpm = \"ext-12.31.0\"\n\n[external_paths]\n\"pnpm:ext-12.31.0\" = \"{}\"\n",
+            ext_pnpm.to_string_lossy().replace('\\', "\\\\")
+        );
+        fs::write(wb_home.join("config.toml"), cfg).unwrap();
+
+        // Exact external match beats incompatible managed 10.34.11
+        assert!(!has_exact_or_prefix_managed(&wb_home, "pnpm", "12.31.0"));
+        assert!(has_exact_or_prefix_managed(&wb_home, "pnpm", "10.34.11"));
+        assert_eq!(
+            resolve_external_for_request(&wb_home, "pnpm", Some("12.31.0"), "pnpm", &shims, None, true)
+                .as_deref(),
+            Some(ext_pnpm.as_path())
+        );
+
+        // When no managed version exists, non-strict fallback picks configured ext default
+        let wb_home_ext_only = tmp.path().join(".workbench-ext-only");
+        fs::create_dir_all(&wb_home_ext_only).unwrap();
+        fs::write(
+            wb_home_ext_only.join("config.toml"),
+            format!(
+                "[defaults]\npnpm = \"ext-12.31.0\"\n\n[external_paths]\n\"pnpm:ext-12.31.0\" = \"{}\"\n",
+                ext_pnpm.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_external_for_request(
+                &wb_home_ext_only,
+                "pnpm",
+                Some("11.29.2"),
+                "pnpx",
+                &shims,
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_external_for_request(
+                &wb_home_ext_only,
+                "pnpm",
+                Some("11.29.2"),
+                "pnpx",
+                &shims,
+                None,
+                false
+            )
+            .as_deref(),
+            Some(ext_pnpm.as_path())
+        );
+
+        // pnpx host fallback finds pnpm and sets use_dlx = true when no pnpx binary exists
+        assert_eq!(
+            find_host_fallback_for_invoked("pnpx", &[shims.clone(), host_dir], &shims, None),
+            Some((host_pnpm, true))
+        );
     }
 }

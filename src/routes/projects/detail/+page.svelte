@@ -191,13 +191,19 @@
 
 	function relevantToolsFor(p: ProjectInfo): string[] {
 		const tools = new Set<string>();
+		const hasPnpm =
+			Boolean(p.version_hints.pnpm) ||
+			p.wake_commands.some((c) => c.startsWith('pnpm ')) ||
+			wb.runtimes.some((r) => r.tool === 'pnpm' && r.installed);
 		for (const k of [p.kind, ...p.secondary_kinds]) {
 			if (k === 'laravel' || k === 'php') {
 				tools.add('php');
 				tools.add('composer');
 				tools.add('node');
+				if (hasPnpm) tools.add('pnpm');
 			} else if (k === 'sveltekit' || k === 'node') {
 				tools.add('node');
+				tools.add('pnpm');
 			} else if (k === 'flutter') {
 				tools.add('flutter');
 			} else if (k === 'rust') {

@@ -73,7 +73,7 @@ async function urlExists(url) {
 function seriesOf(kind, version) {
 	const clean = String(version).replace(/^v/i, '');
 	const [major = clean, minor] = clean.split('.');
-	if (kind === 'node' || kind === 'caddy' || kind === 'redis' || kind === 'postgresql') return major;
+	if (kind === 'node' || kind === 'pnpm' || kind === 'caddy' || kind === 'redis' || kind === 'postgresql') return major;
 	return minor ? `${major}.${minor}` : major;
 }
 
@@ -148,6 +148,107 @@ async function refreshNodeRuntimes(existingRuntimes) {
 		console.warn(`[warn] Node.js refresh skipped: ${err.message}`);
 	}
 	return existingRuntimes;
+}
+
+async function refreshPnpmRuntimes(existingRuntimes) {
+	try {
+		const ghHeaders = process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {};
+		const releases = await fetchJson('https://api.github.com/repos/pnpm/pnpm/releases?per_page=100', ghHeaders);
+		if (!Array.isArray(releases)) return existingRuntimes;
+
+		const pnpmEntries = existingRuntimes.filter((r) => r.tool === 'pnpm');
+		if (pnpmEntries.length === 0) return existingRuntimes;
+
+		const compareSemverTuple = (a, b) => {
+			if (a[0] !== b[0]) return a[0] - b[0];
+			if (a[1] !== b[1]) return a[1] - b[1];
+			return a[2] - b[2];
+		};
+
+		const pickTarget = (assets, specs) => {
+			for (const spec of specs) {
+				const asset = (assets || []).find((a) => a?.name === spec.name);
+				if (asset?.browser_download_url) {
+					return {
+						url: asset.browser_download_url,
+						format: spec.format,
+						...(spec.filename ? { filename: spec.filename } : {}),
+						strip_components: 0,
+						sha256: assetSha256(assets, asset.name, ''),
+						size: asset.size || 0
+					};
+				}
+			}
+			return null;
+		};
+
+		const latestByMajor = new Map();
+		for (const rel of releases) {
+			if (rel?.prerelease || rel?.draft) continue;
+			const tag = String(rel?.tag_name || '').trim();
+			const m = tag.match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+			if (!m) continue;
+			const major = m[1];
+			const tuple = [Number.parseInt(m[1], 10), Number.parseInt(m[2], 10), Number.parseInt(m[3], 10)];
+			const assets = rel.assets || [];
+			const mac = pickTarget(assets, [
+				{ name: 'pnpm-darwin-arm64.tar.gz', format: 'tar.gz' },
+				{ name: 'pnpm-macos-arm64', format: 'raw', filename: 'pnpm' }
+			]);
+			const lin = pickTarget(assets, [
+				{ name: 'pnpm-linux-x64.tar.gz', format: 'tar.gz' },
+				{ name: 'pnpm-linuxstatic-x64', format: 'raw', filename: 'pnpm' }
+			]);
+			const win = pickTarget(assets, [
+				{ name: 'pnpm-win32-x64.zip', format: 'zip' },
+				{ name: 'pnpm-win-x64.exe', format: 'raw', filename: 'pnpm.exe' }
+			]);
+			if (!mac || !lin || !win) continue;
+
+			const prev = latestByMajor.get(major);
+			if (!prev || compareSemverTuple(tuple, prev.tuple) > 0) {
+				latestByMajor.set(major, {
+					ver: `${m[1]}.${m[2]}.${m[3]}`,
+					tuple,
+					mac,
+					lin,
+					win
+				});
+			}
+		}
+
+		const next = [];
+		for (const rt of existingRuntimes) {
+			if (rt.tool !== 'pnpm') {
+				next.push(rt);
+				continue;
+			}
+			const major = rt.series || seriesOf('pnpm', rt.version);
+			const match = latestByMajor.get(major);
+			if (!match) {
+				next.push(rt);
+				continue;
+			}
+			const stripSize = ({ size: _ignored, ...rest }) => rest;
+			next.push({
+				...rt,
+				series: major,
+				version: match.ver,
+				size_hint_mb: match.mac.size
+					? Math.max(1, Math.round(match.mac.size / (1024 * 1024)))
+					: (rt.size_hint_mb ?? 26),
+				targets: {
+					'macos-aarch64': stripSize(match.mac),
+					'linux-x86_64': stripSize(match.lin),
+					'windows-x86_64': stripSize(match.win)
+				}
+			});
+		}
+		return next;
+	} catch (err) {
+		console.warn(`[warn] pnpm refresh skipped: ${err.message}`);
+		return existingRuntimes;
+	}
 }
 
 async function refreshComposerRuntimes(existingRuntimes) {
@@ -569,6 +670,7 @@ async function main() {
 
 	let runtimes = runtimesManifest.runtimes || [];
 	runtimes = await refreshNodeRuntimes(runtimes);
+	runtimes = await refreshPnpmRuntimes(runtimes);
 	runtimes = await refreshComposerRuntimes(runtimes);
 	runtimes = await refreshPhpRuntimes(runtimes);
 	runtimes = await refreshFlutterRuntimes(runtimes);

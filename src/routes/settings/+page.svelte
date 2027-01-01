@@ -37,6 +37,7 @@
 	const allRuntimesMeta = [
 		{ id: 'php', label: 'PHP' },
 		{ id: 'node', label: 'Node.js & npm' },
+		{ id: 'pnpm', label: 'pnpm' },
 		{ id: 'composer', label: 'Composer' },
 		{ id: 'flutter', label: 'Flutter & Dart' },
 		{ id: 'git', label: 'Git' },
@@ -350,7 +351,8 @@
 							</h2>
 							<p class="mt-0.5 text-xs" style="color: var(--text-muted);">
 								Auto-resolves pinned <code class="font-mono">php</code>, <code class="font-mono">node</code>,
-								<code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, and
+								<code class="font-mono">pnpm</code>, <code class="font-mono">composer</code>,
+								<code class="font-mono">flutter</code>, and
 								<code class="font-mono">git</code> versions per project.
 							</p>
 						</div>

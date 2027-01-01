@@ -21,12 +21,13 @@
 		Eye
 	} from 'lucide-svelte';
 
-	type TabKey = 'php' | 'node' | 'composer' | 'flutter' | 'git' | 'rust';
+	type TabKey = 'php' | 'node' | 'pnpm' | 'composer' | 'flutter' | 'git' | 'rust';
 	let activeTab = $state<TabKey>('php');
 
 	const tabs: { key: TabKey; label: string }[] = [
 		{ key: 'php', label: 'PHP' },
 		{ key: 'node', label: 'Node.js & npm' },
+		{ key: 'pnpm', label: 'pnpm' },
 		{ key: 'composer', label: 'Composer' },
 		{ key: 'flutter', label: 'Flutter & Dart' },
 		{ key: 'git', label: 'Git' },
@@ -264,7 +265,8 @@
 			<span>
 				<strong>Shell integration is not enabled yet.</strong> Enable it so
 				<code class="font-mono">php</code>, <code class="font-mono">node</code>,
-				<code class="font-mono">composer</code>, <code class="font-mono">flutter</code>, and
+				<code class="font-mono">pnpm</code>, <code class="font-mono">composer</code>,
+				<code class="font-mono">flutter</code>, and
 				<code class="font-mono">git</code> automatically resolve in your terminal.
 			</span>
 			<a
@@ -293,8 +295,8 @@
 			</div>
 		</div>
 
-		<div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-			{#each ['php', 'node', 'composer', 'flutter', 'git'].filter((t) => !disabledRuntimeSet.has(t)) as tool}
+		<div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
+			{#each ['php', 'node', 'pnpm', 'composer', 'flutter', 'git'].filter((t) => !disabledRuntimeSet.has(t)) as tool}
 				{@const installed = wb.runtimes.filter((r) => r.tool === tool && r.installed)}
 				{@const currentDefault = installed.find((r) => r.is_default)?.version ?? ''}
 				<label class="space-y-1">
@@ -632,6 +634,8 @@
 										Download ~{rt.size_hint_mb} MB · Channel: {rt.channel}
 										{#if rt.tool === 'node'}
 											· Includes <code class="font-mono">npm</code>, <code class="font-mono">npx</code> & <code class="font-mono">corepack</code>
+										{:else if rt.tool === 'pnpm'}
+											· Includes <code class="font-mono">pnpm</code> & <code class="font-mono">pnpx</code> shims (standalone binary)
 										{:else if rt.tool === 'flutter'}
 											· Includes <code class="font-mono">flutter</code> & <code class="font-mono">dart</code>
 										{:else if rt.tool === 'git'}

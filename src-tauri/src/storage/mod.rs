@@ -191,7 +191,26 @@ pub fn detect_project_kinds(dir: &Path) -> Vec<ProjectKind> {
     kinds
 }
 
-fn detect_version_hints(dir: &Path) -> HashMap<String, String> {
+fn read_pnpm_package_manager_version(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join("package.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let pm = val.get("packageManager")?.as_str()?.trim();
+    let rest = pm.strip_prefix("pnpm@")?;
+    let without_hash = rest.split('+').next()?.trim();
+    let cleaned = without_hash.trim_start_matches(['v', 'V', '^', '~', '=']);
+    if cleaned.is_empty() || !cleaned.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn detect_version_hints(dir: &Path, pnpm_ver: Option<&str>) -> HashMap<String, String> {
     let mut hints = HashMap::new();
     let file_checks = [
         (".php-version", "php"),
@@ -230,6 +249,9 @@ fn detect_version_hints(dir: &Path) -> HashMap<String, String> {
             }
         }
     }
+    if let Some(ver) = pnpm_ver {
+        hints.insert("pnpm".to_string(), ver.to_string());
+    }
     // .workbench.toml overrides ecosystem hints
     let wb_toml = dir.join(".workbench.toml");
     if let Ok(raw) = fs::read_to_string(&wb_toml) {
@@ -246,7 +268,7 @@ fn detect_version_hints(dir: &Path) -> HashMap<String, String> {
     hints
 }
 
-fn detect_wake_commands(dir: &Path, kinds: &[ProjectKind]) -> Vec<String> {
+fn detect_wake_commands(dir: &Path, kinds: &[ProjectKind], pnpm_ver: Option<&str>) -> Vec<String> {
     let mut cmds = Vec::new();
     let has_composer = dir.join("composer.json").is_file();
     let has_package = dir.join("package.json").is_file();
@@ -255,7 +277,10 @@ fn detect_wake_commands(dir: &Path, kinds: &[ProjectKind]) -> Vec<String> {
         cmds.push("composer install".to_string());
     }
     if has_package {
-        if dir.join("pnpm-lock.yaml").is_file() {
+        if dir.join("pnpm-lock.yaml").is_file()
+            || dir.join("pnpm-workspace.yaml").is_file()
+            || pnpm_ver.is_some()
+        {
             cmds.push("pnpm install".to_string());
         } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
             cmds.push("bun install".to_string());
@@ -469,6 +494,8 @@ fn inspect_project_inner(dir: &Path, compute_sizes: bool) -> Option<ProjectInfo>
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| dir.to_string_lossy().to_string());
 
+    let pnpm_ver = read_pnpm_package_manager_version(dir);
+
     Some(ProjectInfo {
         name,
         path: dir.to_string_lossy().to_string(),
@@ -479,8 +506,8 @@ fn inspect_project_inner(dir: &Path, compute_sizes: bool) -> Option<ProjectInfo>
         last_modified_epoch,
         idle_days,
         hibernated,
-        version_hints: detect_version_hints(dir),
-        wake_commands: detect_wake_commands(dir, &kinds),
+        version_hints: detect_version_hints(dir, pnpm_ver.as_deref()),
+        wake_commands: detect_wake_commands(dir, &kinds, pnpm_ver.as_deref()),
     })
 }
 
@@ -1039,5 +1066,29 @@ mod tests {
         assert!(res.errors.is_empty());
         assert!(fs::symlink_metadata(proj.join("build")).is_err());
         assert!(proj.join("src/keep.txt").is_file());
+    }
+
+    #[test]
+    fn detects_pnpm_package_manager_hint_and_wake_command() {
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("pnpm-app");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name": "demo", "packageManager": "pnpm@12.31.0+sha512.deadbeef"}"#,
+        )
+        .unwrap();
+
+        let info = inspect_project(&proj).expect("should detect Node project");
+        assert_eq!(info.version_hints.get("pnpm").map(String::as_str), Some("12.31.0"));
+        assert!(info.wake_commands.contains(&"pnpm install".to_string()));
+
+        // .workbench.toml overrides packageManager hint
+        fs::write(proj.join(".workbench.toml"), "[runtimes]\npnpm = \"10.34.11\"\n").unwrap();
+        let overridden = inspect_project(&proj).unwrap();
+        assert_eq!(
+            overridden.version_hints.get("pnpm").map(String::as_str),
+            Some("10.34.11")
+        );
     }
 }

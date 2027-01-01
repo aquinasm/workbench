@@ -187,7 +187,7 @@ pub fn series_of(kind: &str, version: &str) -> String {
     let major = parts.next().unwrap_or(clean);
     let minor = parts.next();
     match kind {
-        "node" | "caddy" | "redis" | "postgresql" => major.to_string(),
+        "node" | "pnpm" | "caddy" | "redis" | "postgresql" => major.to_string(),
         _ => match minor {
             Some(m) if !m.is_empty() => format!("{}.{}", major, m),
             _ => major.to_string(),
@@ -568,6 +568,7 @@ mod tests {
         assert_eq!(series_of("mariadb", "12.3.4"), "12.3");
         assert_eq!(series_of("postgresql", "17.12"), "17");
         assert_eq!(series_of("node", "24.22.3"), "24");
+        assert_eq!(series_of("pnpm", "12.31.0"), "12");
         assert_eq!(series_of("caddy", "2.11.9"), "2");
         assert_eq!(
             compare_semver("8.4.24", "8.4.23"),

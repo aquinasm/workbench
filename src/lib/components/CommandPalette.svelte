@@ -32,7 +32,7 @@
 			{ id: 'nav-proj', group: 'Navigate', label: 'Projects', hint: '⌘2', action: () => goto('/projects') },
 			{ id: 'nav-db', group: 'Navigate', label: 'Databases', hint: '⌘3', action: () => goto('/databases') },
 			{ id: 'nav-svc', group: 'Navigate', label: 'Local Services', hint: '⌘4', action: () => goto('/services') },
-			{ id: 'nav-rt', group: 'Navigate', label: 'Runtimes (PHP, Node, Flutter, Git, Rust)', hint: '⌘6', action: () => goto('/runtimes') },
+			{ id: 'nav-rt', group: 'Navigate', label: 'Runtimes (PHP, Node, pnpm, Flutter, Git, Rust)', hint: '⌘6', action: () => goto('/runtimes') },
 			{ id: 'nav-git', group: 'Navigate', label: 'Git & Global Config (.gitconfig)', hint: 'user.name / email', action: () => goto('/runtimes?tab=git') },
 			{ id: 'nav-stor', group: 'Navigate', label: 'Storage & Caches', hint: '⌘7', action: () => goto('/storage') },
 			{ id: 'nav-mcp', group: 'Navigate', label: 'MCPs & AI Agents', hint: 'Claude, Gemini, ChatGPT, Codex', action: () => goto('/mcp') },

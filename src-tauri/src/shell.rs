@@ -520,6 +520,13 @@ pub fn extra_search_dirs() -> Vec<PathBuf> {
         }
     }
 
+    if let Some(pnpm_home) = std::env::var_os("PNPM_HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(pnpm_home);
+        if p.is_dir() {
+            dirs_list.push(p);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         for p in [
@@ -529,6 +536,7 @@ pub fn extra_search_dirs() -> Vec<PathBuf> {
             PathBuf::from("/usr/local/sbin"),
             PathBuf::from("/Applications/ServBay/bin"),
             PathBuf::from("/Applications/ServBay/script/alias"),
+            home.join("Library/pnpm"),
             home.join(".cargo/bin"),
             home.join("fvm/default/bin"),
             home.join("development/flutter/bin"),
@@ -566,6 +574,7 @@ pub fn extra_search_dirs() -> Vec<PathBuf> {
             home.join("flutter/bin"),
             home.join("fvm/default/bin"),
             home.join(".local/bin"),
+            home.join(".local/share/pnpm"),
         ] {
             if p.is_dir() {
                 dirs_list.push(p);
@@ -587,6 +596,7 @@ pub fn extra_search_dirs() -> Vec<PathBuf> {
         ];
         if let Some(local) = dirs::data_local_dir() {
             win_dirs.push(local.join("Programs\\Git\\cmd"));
+            win_dirs.push(local.join("pnpm"));
         }
         for p in win_dirs {
             if p.is_dir() {
@@ -621,6 +631,8 @@ pub fn classify_source(path: &Path) -> String {
         "rustup / Cargo".to_string()
     } else if s.contains("scoop") {
         "Scoop".to_string()
+    } else if s.contains("library/pnpm") || s.contains(".local/share/pnpm") || s.contains("\\local\\pnpm") {
+        "pnpm".to_string()
     } else {
         "System".to_string()
     }
@@ -666,13 +678,65 @@ pub fn find_binary_anywhere(names: &[&str]) -> Option<PathBuf> {
     find_binary_in_dirs(names, &search_dirs)
 }
 
+fn build_probe_path(
+    bin_parent: Option<&Path>,
+    search_dirs: &[PathBuf],
+    wb_shims: &Path,
+) -> Option<std::ffi::OsString> {
+    #[cfg(target_os = "windows")]
+    let wb_shims_norm = normalize_windows_path_entry(&wb_shims.to_string_lossy());
+    let is_shims = |p: &Path| {
+        #[cfg(target_os = "windows")]
+        {
+            normalize_windows_path_entry(&p.to_string_lossy()) == wb_shims_norm
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            p == wb_shims
+        }
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs_list: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |p: &Path| {
+        if p.as_os_str().is_empty() || is_shims(p) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let key = normalize_windows_path_entry(&p.to_string_lossy());
+        #[cfg(not(target_os = "windows"))]
+        let key = p.to_path_buf();
+        if seen.insert(key) {
+            dirs_list.push(p.to_path_buf());
+        }
+    };
+
+    if let Some(parent) = bin_parent {
+        push_dir(parent);
+    }
+    for dir in search_dirs {
+        push_dir(dir);
+    }
+
+    if dirs_list.is_empty() {
+        None
+    } else {
+        std::env::join_paths(dirs_list).ok()
+    }
+}
+
 fn probe_tool(bins: &[&str], args: &[&str]) -> (bool, Option<String>, Option<String>, Option<String>) {
-    let Some(bin_path) = find_binary_anywhere(bins) else {
+    let search_dirs = extra_search_dirs();
+    let wb_shims = shims_dir();
+    let Some(bin_path) = find_binary_in_dirs(bins, &search_dirs) else {
         return (false, None, None, None);
     };
 
     let source = Some(classify_source(&bin_path));
     let mut cmd = Command::new(&bin_path);
+    if let Some(probe_path) = build_probe_path(bin_path.parent(), &search_dirs, &wb_shims) {
+        cmd.env("PATH", probe_path);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -755,6 +819,7 @@ pub fn detect_runtime_tools() -> Vec<DetectedTool> {
         ("php", "PHP", "runtime", &["php"], &["-v"]),
         ("composer", "Composer", "runtime", &["composer"], &["--version"]),
         ("node", "Node.js", "runtime", &["node"], &["-v"]),
+        ("pnpm", "pnpm", "runtime", &["pnpm"], &["-v"]),
         ("flutter", "Flutter", "runtime", &["flutter"], &["--version"]),
         ("git", "Git", "runtime", &["git"], &["--version"]),
     ];
@@ -870,5 +935,23 @@ mod tests {
         let (stripped, changed) = strip_workbench_block(&combined);
         assert!(changed);
         assert_eq!(stripped, original);
+    }
+
+    #[test]
+    fn build_probe_path_prioritizes_bin_parent_and_excludes_shims() {
+        let shims = PathBuf::from("/Users/alice/.workbench/shims");
+        let brew = PathBuf::from("/opt/homebrew/bin");
+        let usr = PathBuf::from("/usr/bin");
+        let built = build_probe_path(Some(&brew), &[shims.clone(), usr.clone(), brew.clone()], &shims)
+            .expect("should build PATH");
+        let parts: Vec<PathBuf> = std::env::split_paths(&built).collect();
+        assert_eq!(parts, vec![brew, usr]);
+
+        assert_eq!(classify_source(Path::new("/Users/alice/Library/pnpm/pnpm")), "pnpm");
+        assert_eq!(classify_source(Path::new("/home/alice/.local/share/pnpm/pnpm")), "pnpm");
+        assert_eq!(
+            classify_source(Path::new(r"C:\Users\Alice\AppData\Local\pnpm\pnpm.exe")),
+            "pnpm"
+        );
     }
 }
